@@ -1546,6 +1546,43 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_zip_entry_during_cloud_extraction_leaves_existing_install_intact() {
+        let root = temp_workspace("cloud-extraction-corrupt-entry");
+        let (path, _) = cloud_extraction_fixture(&root);
+        let mut bytes = fs::read(&path).expect("read zip");
+        let offset = bytes
+            .windows(64)
+            .position(|window| window == [42; 64])
+            .expect("stored resource payload");
+        bytes[offset] ^= 1;
+        fs::write(&path, bytes).expect("write corrupt entry");
+        let hash = super::hash_file(&path).expect("hash of shipped ZIP");
+        let managed = root.join("managed-game");
+        fs::create_dir_all(managed.join("SaveData")).expect("existing save directory");
+        fs::write(managed.join("game.exe"), b"old game").expect("existing game");
+        fs::write(managed.join("SaveData/slot.dat"), b"current save").expect("existing save");
+        let staging = root.join("staging");
+        let error = BodyPackageService::extract_cloud_package(
+            &path,
+            &staging,
+            "version-1",
+            "game.exe",
+            &hash,
+            &hash,
+            |_, _| {},
+            || false,
+        )
+        .expect_err("corrupt entry must fail even with a matching outer hash");
+        assert!(error.contains("解压本体文件失败（large-resource.pak）"), "{error}");
+        assert!(!staging.exists());
+        assert_eq!(fs::read(managed.join("game.exe")).unwrap(), b"old game");
+        assert_eq!(
+            fs::read(managed.join("SaveData/slot.dat")).unwrap(),
+            b"current save"
+        );
+    }
+
+    #[test]
     fn a_preexisting_staging_directory_is_never_deleted_on_validation_failure() {
         let root = temp_workspace("cloud-extraction-existing-staging");
         let staging = root.join("staging");

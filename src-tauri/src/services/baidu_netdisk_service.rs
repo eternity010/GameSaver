@@ -910,13 +910,22 @@ impl BaiduNetdiskClient {
             .and_then(|list| list.into_iter().next())
             .and_then(|item| item.dlink)
             .ok_or_else(|| "百度未返回本体包下载地址".to_string())?;
-        let mut response = self.send_raw(
+        let response = self.send_raw(
             |client, token| client.get(&dlink).query(&[("access_token", token)]).send(),
             "下载百度本体包",
         )?;
         if !response.status().is_success() {
             return Err(format!("下载百度本体包失败：HTTP {}", response.status()));
         }
+        Self::write_download(response, remote.size, target_path, on_progress)
+    }
+
+    fn write_download(
+        mut response: impl Read,
+        expected_size: u64,
+        target_path: &Path,
+        on_progress: impl Fn(u8, &str) -> bool,
+    ) -> Result<String, String> {
         let parent = target_path
             .parent()
             .ok_or_else(|| "本体包下载路径无父目录".to_string())?;
@@ -940,17 +949,23 @@ impl BaiduNetdiskClient {
             if read == 0 {
                 break;
             }
+            let next_size = written.saturating_add(read as u64);
+            if next_size > expected_size {
+                return Err(format!(
+                    "本体包下载大小不匹配：超过预期的 {expected_size} 字节"
+                ));
+            }
             output
                 .write_all(&buffer[..read])
                 .map_err(|err| format!("写入本体包下载文件失败：{err}"))?;
             hasher.update(&buffer[..read]);
-            written = written.saturating_add(read as u64);
+            written = next_size;
             if !on_progress(
-                5 + ((written.min(remote.size) * 90 / remote.size.max(1)) as u8),
+                5 + ((u128::from(written) * 90) / u128::from(expected_size.max(1))) as u8,
                 &format!(
                     "正在下载本体包 {} / {} MB",
                     written / 1024 / 1024,
-                    remote.size / 1024 / 1024
+                    expected_size / 1024 / 1024
                 ),
             ) {
                 // `output` 先于守卫析构，Windows 上文件句柄关掉后才能删。
@@ -966,10 +981,10 @@ impl BaiduNetdiskClient {
             .sync_all()
             .map_err(|err| format!("同步本体包下载文件失败：{err}"))?;
         drop(output);
-        if written != remote.size {
+        if written != expected_size {
             return Err(format!(
                 "本体包下载大小不匹配：{} / {}",
-                written, remote.size
+                written, expected_size
             ));
         }
         fs::rename(&temporary, target_path)
@@ -1445,6 +1460,7 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
     use std::fs;
+    use std::io::{self, Read};
 
     #[test]
     fn cloud_save_directory_errors_are_never_an_empty_list() {
@@ -1643,6 +1659,76 @@ mod tests {
         drop(guard);
 
         assert!(path.is_file(), "已提交的文件不该被守卫删除");
+    }
+
+    #[test]
+    fn download_read_failure_after_partial_write_keeps_existing_target() {
+        struct BrokenStream;
+
+        impl Read for BrokenStream {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, "connection lost"))
+            }
+        }
+
+        let workspace = crate::test_support::TempWorkspace::new("download-interrupted");
+        let target = workspace.join("body.zip");
+        fs::write(&target, b"previous package").unwrap();
+        let stream = b"partial".as_slice().chain(BrokenStream);
+
+        let error = BaiduNetdiskClient::write_download(stream, 14, &target, |_, _| true)
+            .expect_err("read failure");
+
+        assert!(error.contains("connection lost"));
+        assert_eq!(fs::read(&target).unwrap(), b"previous package");
+        assert_eq!(fs::read_dir(workspace.to_path_buf()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn download_size_mismatch_never_publishes_a_zip() {
+        for expected_size in [3, 8] {
+            let workspace = crate::test_support::TempWorkspace::new("download-wrong-size");
+            let target = workspace.join("body.zip");
+            let error = BaiduNetdiskClient::write_download(
+                b"12345".as_slice(),
+                expected_size,
+                &target,
+                |_, _| true,
+            )
+            .expect_err("incorrect size");
+            assert!(error.contains("本体包下载大小不匹配"));
+            assert_eq!(fs::read_dir(workspace.to_path_buf()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn cancelled_download_cleans_up_and_does_not_publish_a_zip() {
+        let workspace = crate::test_support::TempWorkspace::new("download-cancelled");
+        let target = workspace.join("body.zip");
+        let error = BaiduNetdiskClient::write_download(b"data".as_slice(), 4, &target, |_, _| false)
+            .expect_err("cancelled");
+        assert_eq!(error, "任务已取消");
+        assert_eq!(fs::read_dir(workspace.to_path_buf()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn complete_download_publishes_the_zip_and_returns_its_sha256() {
+        let workspace = crate::test_support::TempWorkspace::new("download-complete");
+        let target = workspace.join("body.zip");
+        let bytes = b"complete ZIP payload";
+        let hash = BaiduNetdiskClient::write_download(
+            bytes.as_slice(),
+            bytes.len() as u64,
+            &target,
+            |progress, _| {
+                assert_eq!(target.is_file(), progress == 100);
+                true
+            },
+        )
+        .expect("write complete download");
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(hash, hex::encode(Sha256::digest(bytes)));
+        assert_eq!(fs::read_dir(workspace.to_path_buf()).unwrap().count(), 1);
     }
 
     #[test]

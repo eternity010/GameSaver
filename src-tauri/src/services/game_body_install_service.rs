@@ -3,12 +3,12 @@ use crate::{
         game::{CloudStatus, LaunchConfig},
         is_safe_path_segment,
         path_utils::normalize_path,
-        AppStore, Game, GameHealth, GameLifecycle, SaveProfile,
+        AppStore, Game, GameBodyVersion, GameHealth, GameLifecycle, SaveProfile,
     },
     repositories::store_file::atomic_replace,
     services::{
         cloud_manifest_service::{CloudBodyManifest, CloudBodyManifestVersion, CloudGameCatalog},
-        RemoteFile,
+        GameLibraryService, RemoteFile,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -174,7 +174,12 @@ impl GameBodyInstallService {
         game.game_key = target.game_key.clone();
         game.managed_path = target.managed_path.to_string_lossy().into_owned();
         game.lifecycle = GameLifecycle::Active;
-        game.health = GameHealth::NeedsAttention;
+        game.save_protection_skipped = game.save_profile_id.is_none();
+        game.health = if game.save_protection_skipped {
+            GameHealth::Ready
+        } else {
+            GameHealth::NeedsAttention
+        };
         game.cloud_status = CloudStatus::Synced;
         game.pending_body_upload = None;
         game.launch = LaunchConfig {
@@ -183,6 +188,60 @@ impl GameBodyInstallService {
             working_directory_relative_path: catalog.working_directory_relative_path.clone(),
         };
         game
+    }
+
+    pub(crate) fn record_install(
+        store: &mut AppStore,
+        target: &CloudInstallTarget,
+        game: Game,
+        body_version: GameBodyVersion,
+    ) -> Result<Option<String>, String> {
+        let local_uid = &target.game_uid;
+        if store
+            .games
+            .iter()
+            .any(|item| item.game_key == target.game_key && item.game_uid != *local_uid)
+        {
+            return Err("本地游戏关联已变化，已停止安装".to_string());
+        }
+        if let Some(existing) = store
+            .games
+            .iter_mut()
+            .find(|item| item.game_uid == *local_uid)
+        {
+            if target.existing.is_none()
+                || existing.game_key != target.game_key
+                || normalize_path(Path::new(&existing.managed_path))
+                    != normalize_path(&target.managed_path)
+            {
+                return Err("本地游戏记录已变化，已停止安装".to_string());
+            }
+            existing.lifecycle = game.lifecycle;
+            existing.health = game.health;
+            existing.cloud_status = game.cloud_status;
+            existing.pending_body_upload = None;
+            existing.save_protection_skipped = game.save_protection_skipped;
+            existing.launch = game.launch;
+            if existing.cover.is_none() {
+                existing.cover = game.cover;
+            }
+        } else {
+            if target.existing.is_some() {
+                return Err("本地游戏已被移除，已停止安装".to_string());
+            }
+            GameLibraryService::register_pending(store, game)?;
+        }
+        let matches_version = |version: &GameBodyVersion| {
+            version.game_uid == *local_uid && version.version_id == body_version.version_id
+        };
+        let previous_package = store
+            .body_versions
+            .iter()
+            .find(|version| matches_version(version))
+            .and_then(|version| version.package_path.clone());
+        store.body_versions.retain(|version| !matches_version(version));
+        store.body_versions.push(body_version);
+        Ok(previous_package)
     }
 
     pub fn install_package_path(
@@ -504,7 +563,9 @@ fn finalize_install(paths: &InstallPaths) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::{
-        domain::{GameBodyVersion, SaveScope},
+        app_state::AppState,
+        domain::SaveScope,
+        services::LaunchService,
         test_support::TempWorkspace,
     };
 
@@ -800,16 +861,112 @@ mod tests {
     }
 
     #[test]
+    fn fresh_install_and_repair_publish_a_launchable_library_entry() {
+        for repair in [false, true] {
+            let mut fixture = Fixture::new(false);
+            let paths = fixture.paths();
+            if repair {
+                let prepared_staging = fixture._workspace.join("prepared-staging");
+                fs::rename(&paths.staging, &prepared_staging).expect("set aside staging fixture");
+                let mut existing = Game::new_pending(
+                    "Local title",
+                    paths.managed.to_string_lossy(),
+                    "missing.exe",
+                );
+                existing.game_uid = fixture.target.game_uid.clone();
+                existing.game_key = fixture.target.game_key.clone();
+                existing.lifecycle = GameLifecycle::NeedsRepair;
+                fixture.store.games.push(existing);
+                fixture.target = GameBodyInstallService::resolve_target(
+                    &fixture.store,
+                    &fixture.games,
+                    "remote-game",
+                    "stable-key",
+                    false,
+                )
+                .expect("target of a game with no installed body");
+                fs::rename(&prepared_staging, &paths.staging).expect("stage downloaded files");
+                assert!(
+                    !LaunchService::precheck(&fixture.store, "remote-game")
+                        .unwrap()
+                        .can_launch
+                );
+            }
+            let state = AppState::new(
+                fixture.store.clone(),
+                fixture._workspace.to_path_buf(),
+                Default::default(),
+                fixture._workspace.join("tasks.json"),
+            );
+            let store_file = fixture._workspace.join("store.json");
+            let game = GameBodyInstallService::installed_game(&fixture.target, &catalog());
+            let cleanup_pending = fixture
+                .commit(|| {
+                    state.with_store_mut(|candidate| {
+                        GameBodyInstallService::record_install(
+                            candidate,
+                            &fixture.target,
+                            game,
+                            fixture.version(),
+                        )?;
+                        let bytes = serde_json::to_vec(candidate).unwrap();
+                        atomic_replace(&store_file, &bytes, "game library")
+                    })
+                })
+                .expect("install commits");
+            assert!(!cleanup_pending);
+            let persisted: AppStore = serde_json::from_slice(&fs::read(store_file).unwrap()).unwrap();
+            let listed = GameLibraryService::list(&persisted);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].lifecycle, GameLifecycle::Active);
+            assert_eq!(listed[0].health, GameHealth::Ready);
+            assert!(listed[0].save_protection_skipped);
+            assert_eq!(listed[0].game_uid, "remote-game");
+            if repair {
+                assert_eq!(listed[0].display_name, "Local title");
+            }
+            assert!(LaunchService::precheck(&persisted, "remote-game").unwrap().can_launch);
+            assert_eq!(persisted.body_versions.len(), 1);
+            assert!(paths.package.is_file());
+            assert!(!paths.journal.exists());
+            assert!(state.running_games.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn record_failure_rolls_back_new_and_replacement_installs() {
         for replace in [false, true] {
             let fixture = Fixture::new(replace);
             let paths = fixture.paths();
             let previous_zip = paths.package.with_file_name("previous-version.zip");
             fs::write(&previous_zip, b"previous-zip").expect("previous zip");
+            let state = AppState::new(
+                fixture.store.clone(),
+                fixture._workspace.to_path_buf(),
+                Default::default(),
+                fixture._workspace.join("tasks.json"),
+            );
+            let unavailable_store = previous_zip.join("store.json");
+            let game = GameBodyInstallService::installed_game(&fixture.target, &catalog());
             let error = fixture
-                .commit(|| Err("simulated store failure".to_string()))
+                .commit(|| {
+                    state.with_store_mut(|candidate| {
+                        GameBodyInstallService::record_install(
+                            candidate,
+                            &fixture.target,
+                            game,
+                            fixture.version(),
+                        )?;
+                        let bytes = serde_json::to_vec(candidate).unwrap();
+                        atomic_replace(&unavailable_store, &bytes, "test game library")
+                    })
+                })
                 .expect_err("persist failure");
-            assert!(error.contains("simulated store failure"));
+            assert!(error.contains("test game library"));
+            assert_eq!(
+                serde_json::to_value(&*state.store.lock().unwrap()).unwrap(),
+                serde_json::to_value(&fixture.store).unwrap()
+            );
             if replace {
                 assert_eq!(
                     fs::read(paths.managed.join("game.exe")).expect("original"),

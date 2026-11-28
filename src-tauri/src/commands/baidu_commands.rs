@@ -8,7 +8,7 @@ use crate::{
     repositories::GameRepository,
     services::{
         BaiduConnectionStatus, BaiduNetdiskClient, BaiduQuota, BodyPackageService, CloudGamePage,
-        CloudGameSummary, CloudManifestService, GameBodyInstallService, GameLibraryService,
+        CloudGameSummary, CloudManifestService, GameBodyInstallService,
         RemoteBodyPackageList, RemoteFile, TaskService,
     },
 };
@@ -1895,9 +1895,7 @@ fn install_cloud_game_task(
         remote_fs_id: Some(remote.fs_id),
         remote_size: Some(remote.size),
     };
-    if TaskService::is_cancelled(&state, task_id) {
-        return Err("任务已取消".to_string());
-    }
+    TaskService::begin_commit(&state, task_id)?;
     let mut previous_package = None;
     TaskService::update(
         &state,
@@ -1914,55 +1912,14 @@ fn install_cloud_game_task(
         &transaction_id,
         &version_id,
         || {
-            state.with_store_mut(|candidate| {
-                if candidate
-                    .games
-                    .iter()
-                    .any(|item| item.game_key == target.game_key && item.game_uid != local_uid)
-                {
-                    return Err("本地游戏关联已变化，已停止安装".to_string());
-                }
-                if let Some(existing_game) = candidate
-                    .games
-                    .iter_mut()
-                    .find(|item| item.game_uid == local_uid)
-                {
-                    if target.existing.is_none()
-                        || existing_game.game_key != target.game_key
-                        || crate::domain::path_utils::normalize_path(Path::new(
-                            &existing_game.managed_path,
-                        )) != crate::domain::path_utils::normalize_path(&managed_path)
-                    {
-                        return Err("本地游戏记录已变化，已停止安装".to_string());
-                    }
-                    existing_game.lifecycle = game.lifecycle.clone();
-                    existing_game.health = game.health.clone();
-                    existing_game.cloud_status = game.cloud_status.clone();
-                    existing_game.pending_body_upload = None;
-                    existing_game.launch = game.launch.clone();
-                    if existing_game.cover.is_none() {
-                        existing_game.cover = game.cover.clone();
-                    }
-                } else {
-                    if target.existing.is_some() {
-                        return Err("本地游戏已被移除，已停止安装".to_string());
-                    }
-                    GameLibraryService::register_pending(candidate, game.clone())?;
-                }
-                previous_package = candidate
-                    .body_versions
-                    .iter()
-                    .find(|version| {
-                        version.game_uid == local_uid && version.version_id == version_id
-                    })
-                    .and_then(|version| version.package_path.clone());
-                candidate.body_versions.retain(|version| {
-                    !(version.game_uid == local_uid && version.version_id == version_id)
-                });
-                candidate.body_versions.push(body_version);
+            previous_package = state.with_store_mut(|candidate| {
+                let previous_package =
+                    GameBodyInstallService::record_install(candidate, target, game, body_version)?;
                 GameRepository::persist(app, candidate)
-                    .map_err(|error| format!("保存已安装游戏记录失败：{error}"))
-            })
+                    .map_err(|error| format!("保存已安装游戏记录失败：{error}"))?;
+                Ok(previous_package)
+            })?;
+            Ok(())
         },
     )?;
     staging_guard.path = None;
