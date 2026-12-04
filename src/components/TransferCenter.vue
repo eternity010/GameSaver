@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, type Component } from "vue";
-import { CheckCircle2, CloudDownload, CloudUpload, History, LoaderCircle, Play, RefreshCw, Trash2, XCircle } from "@lucide/vue";
+import { ArrowUpRight, CheckCircle2, CloudDownload, CloudUpload, History, LoaderCircle, Play, RefreshCw, RotateCcw, Search, Trash2, XCircle } from "@lucide/vue";
 import { cancelTask, confirmAction, deleteRemoteBodyPackage, deleteTasks, downloadGameBodyPackage, installCloudGame, repairCloudBodyManifest, retryGameBodyUpdate, retryGameRemoval, startRestoreCloudSaveTask, startUploadSaveVersionTask, type AppTask, type CloudGameSummary, type TaskCategory, uploadGameBodyPackage } from "../api";
 import type { Game } from "../domain/game";
 import { taskCancelHint, taskCategoryOf, taskPolicyOf, useTaskFeed } from "../taskFeed";
 
 const props = defineProps<{ games: Game[]; cloudGames: CloudGameSummary[] }>();
+const emit = defineEmits<{
+  openGame: [gameUid: string];
+  openStoreGame: [keyword: string];
+}>();
 
 // 任务数据来自全应用共享的任务流：后端推送 `task-changed`，轮询只作兜底。此前
 // 这里自建 700ms 定时器，与 App.vue 的根轮询各拉一遍同一份 `listTasks`。
@@ -15,10 +19,12 @@ const loading = taskFeed.loading;
 const refresh = taskFeed.refresh;
 // 这里只放操作（取消/重试/删除）产生的错误；读取失败由任务流自己持有，两者合并展示。
 const actionError = ref("");
+const actionNotice = ref("");
 const error = computed(() => actionError.value || taskFeed.error.value);
 const cancelling = ref("");
 const retrying = ref("");
 const deleting = ref("");
+const searchQuery = ref("");
 const sortMode = ref<"newest" | "oldest" | "status" | "game">("newest");
 const statusFilter = ref<"all" | "active" | "success" | "failed" | "cancelled" | "interrupted">("all");
 
@@ -26,10 +32,15 @@ const statusFilter = ref<"all" | "active" | "success" | "failed" | "cancelled" |
 const allTransferTasks = computed(() => tasks.value.filter((task) => taskPolicyOf(task).visible));
 
 const transferTasks = computed(() => {
+  const keyword = searchQuery.value.trim().toLocaleLowerCase();
   const filtered = allTransferTasks.value.filter((task) => {
-    if (statusFilter.value === "all") return true;
-    if (statusFilter.value === "active") return isActive(task);
-    return task.status === statusFilter.value;
+    if (statusFilter.value === "active" && !isActive(task)) return false;
+    if (statusFilter.value !== "all" && statusFilter.value !== "active" && task.status !== statusFilter.value) return false;
+    if (keyword) {
+      const hay = `${gameName(task.gameUid)} ${taskTitle(task)} ${task.message || ""} ${task.error || ""}`.toLocaleLowerCase();
+      if (!hay.includes(keyword)) return false;
+    }
+    return true;
   });
   return [...filtered].sort((left, right) => {
     if (sortMode.value === "status") {
@@ -47,6 +58,11 @@ const activeCount = computed(() => allTransferTasks.value.filter(isActive).lengt
 const failedCount = computed(() => allTransferTasks.value.filter((task) => task.status === "failed" || task.status === "interrupted").length);
 const successCount = computed(() => allTransferTasks.value.filter((task) => task.status === "success").length);
 const finishedTransferTasks = computed(() => allTransferTasks.value.filter((task) => !isActive(task)));
+const retryableFailedTasks = computed(() =>
+  allTransferTasks.value.filter(
+    (task) => (task.status === "failed" || task.status === "interrupted") && Boolean(task.retry),
+  ),
+);
 const activeDisplayTasks = computed(() => transferTasks.value.filter(isActive));
 const historyDisplayTasks = computed(() => transferTasks.value.filter((task) => !isActive(task)));
 const filterOptions = computed(() => [
@@ -73,52 +89,97 @@ async function cancel(task: AppTask) {
   }
 }
 
-async function retry(task: AppTask) {
+async function submitRetryTask(task: AppTask, confirmReplace: boolean): Promise<boolean> {
   const retryInfo = task.retry;
-  if (!retryInfo || retrying.value) return;
+  if (!retryInfo) throw new Error("该任务缺少可重试参数");
+  let newTaskId = "";
+  if (retryInfo.operation === "upload_game_body_package" && retryInfo.versionId) {
+    newTaskId = await uploadGameBodyPackage(retryInfo.gameUid, retryInfo.versionId);
+  } else if (retryInfo.operation === "install_cloud_game" && retryInfo.remotePath) {
+    const localGame = props.games.find((game) => retryInfo.gameKey
+      ? game.gameKey === retryInfo.gameKey : game.gameUid === retryInfo.gameUid);
+    const replaceExisting = Boolean(localGame);
+    if (replaceExisting && confirmReplace && !(await confirmAction(
+      `重试将重新下载并替换“${localGame!.displayName}”的本地游戏本体。已配置的受保护存档会保留，其他游戏文件会被替换。确定继续吗？`,
+    ))) return false;
+    newTaskId = await installCloudGame(retryInfo.gameUid, retryInfo.gameKey, retryInfo.remotePath, retryInfo.remoteFsId, replaceExisting);
+  } else if (retryInfo.operation === "download_game_body_package" && retryInfo.remotePath) {
+    newTaskId = await downloadGameBodyPackage(retryInfo.gameUid, retryInfo.remotePath, retryInfo.remoteFsId);
+  } else if (retryInfo.operation === "delete_remote_body_package" && retryInfo.remotePath) {
+    if (!retryInfo.gameKey) throw new Error("该删除任务缺少云端游戏标识，无法重试");
+    newTaskId = await deleteRemoteBodyPackage(retryInfo.gameUid, retryInfo.gameKey, retryInfo.remotePath, retryInfo.remoteFsId);
+  } else if (retryInfo.operation === "repair_cloud_body_manifest") {
+    newTaskId = await repairCloudBodyManifest(retryInfo.gameUid);
+  } else if (retryInfo.operation === "retry_game_removal") {
+    newTaskId = await retryGameRemoval(retryInfo.gameUid);
+  } else if (retryInfo.operation === "retry_game_body_update") {
+    newTaskId = await retryGameBodyUpdate(retryInfo.gameUid);
+  } else if (retryInfo.operation === "sync_cloud_save" && retryInfo.versionId) {
+    newTaskId = await startUploadSaveVersionTask(retryInfo.gameUid, retryInfo.versionId);
+  } else if (retryInfo.operation === "restore_cloud_save" && retryInfo.versionId) {
+    newTaskId = await startRestoreCloudSaveTask(retryInfo.gameUid, retryInfo.versionId);
+  } else {
+    throw new Error("该任务缺少可重试参数");
+  }
+  if (newTaskId && newTaskId !== task.taskId) {
+    try {
+      await deleteTasks([task.taskId]);
+    } catch (reason) {
+      // 新任务已经创建并会继续执行；旧记录清理失败不应让用户误以为重试没有启动。
+      actionError.value = `重试已启动，但旧任务记录清理失败：${String(reason)}`;
+    }
+  }
+  return true;
+}
+
+async function retry(task: AppTask) {
+  if (!task.retry || retrying.value) return;
   retrying.value = task.taskId;
   actionError.value = "";
+  actionNotice.value = "";
   try {
-    let newTaskId = "";
-    if (retryInfo.operation === "upload_game_body_package" && retryInfo.versionId) {
-      newTaskId = await uploadGameBodyPackage(retryInfo.gameUid, retryInfo.versionId);
-    } else if (retryInfo.operation === "install_cloud_game" && retryInfo.remotePath) {
-      const localGame = props.games.find((game) => retryInfo.gameKey
-        ? game.gameKey === retryInfo.gameKey : game.gameUid === retryInfo.gameUid);
-      const replaceExisting = Boolean(localGame);
-      if (replaceExisting && !(await confirmAction(
-        `重试将重新下载并替换“${localGame!.displayName}”的本地游戏本体。已配置的受保护存档会保留，其他游戏文件会被替换。确定继续吗？`,
-      ))) return;
-      newTaskId = await installCloudGame(retryInfo.gameUid, retryInfo.gameKey, retryInfo.remotePath, retryInfo.remoteFsId, replaceExisting);
-    } else if (retryInfo.operation === "download_game_body_package" && retryInfo.remotePath) {
-      newTaskId = await downloadGameBodyPackage(retryInfo.gameUid, retryInfo.remotePath, retryInfo.remoteFsId);
-    } else if (retryInfo.operation === "delete_remote_body_package" && retryInfo.remotePath) {
-      if (!retryInfo.gameKey) throw new Error("该删除任务缺少云端游戏标识，无法重试");
-      newTaskId = await deleteRemoteBodyPackage(retryInfo.gameUid, retryInfo.gameKey, retryInfo.remotePath, retryInfo.remoteFsId);
-    } else if (retryInfo.operation === "repair_cloud_body_manifest") {
-      newTaskId = await repairCloudBodyManifest(retryInfo.gameUid);
-    } else if (retryInfo.operation === "retry_game_removal") {
-      newTaskId = await retryGameRemoval(retryInfo.gameUid);
-    } else if (retryInfo.operation === "retry_game_body_update") {
-      newTaskId = await retryGameBodyUpdate(retryInfo.gameUid);
-    } else if (retryInfo.operation === "sync_cloud_save" && retryInfo.versionId) {
-      newTaskId = await startUploadSaveVersionTask(retryInfo.gameUid, retryInfo.versionId);
-    } else if (retryInfo.operation === "restore_cloud_save" && retryInfo.versionId) {
-      newTaskId = await startRestoreCloudSaveTask(retryInfo.gameUid, retryInfo.versionId);
-    } else {
-      throw new Error("该任务缺少可重试参数");
-    }
-    if (newTaskId && newTaskId !== task.taskId) {
-      try {
-        await deleteTasks([task.taskId]);
-      } catch (reason) {
-        // 新任务已经创建并会继续执行；旧记录清理失败不应让用户误以为重试没有启动。
-        actionError.value = `重试已启动，但旧任务记录清理失败：${String(reason)}`;
-      }
-    }
+    await submitRetryTask(task, true);
     await refresh();
   } catch (reason) {
     actionError.value = String(reason);
+  } finally {
+    retrying.value = "";
+  }
+}
+
+async function retryAllFailed() {
+  const candidates = retryableFailedTasks.value;
+  if (!candidates.length || retrying.value) return;
+  const hasReplaceInstall = candidates.some((task) => {
+    const info = task.retry;
+    if (info?.operation !== "install_cloud_game") return false;
+    return props.games.some((game) => info.gameKey ? game.gameKey === info.gameKey : game.gameUid === info.gameUid);
+  });
+  const confirmMessage = hasReplaceInstall
+    ? `将批量重试 ${candidates.length} 项失败或中断的任务（包含会替换本地游戏本体的云端安装，受保护存档仍会保留）。确定继续吗？`
+    : `将批量重试 ${candidates.length} 项失败或中断的任务。确定继续吗？`;
+  if (!(await confirmAction(confirmMessage))) return;
+
+  retrying.value = "all";
+  actionError.value = "";
+  actionNotice.value = "";
+  let started = 0;
+  const failures: string[] = [];
+  try {
+    for (const task of candidates) {
+      try {
+        if (await submitRetryTask(task, false)) started++;
+      } catch (reason) {
+        failures.push(`${gameName(task.gameUid)}（${taskTitle(task)}）：${String(reason)}`);
+      }
+    }
+    await refresh();
+    if (started > 0) {
+      actionNotice.value = `已重新提交 ${started} 项失败任务。`;
+    }
+    if (failures.length) {
+      actionError.value = `以下任务重试失败：${failures.join("；")}`;
+    }
   } finally {
     retrying.value = "";
   }
@@ -229,6 +290,45 @@ function gameName(gameUid?: string): string {
     || "未知游戏";
 }
 
+function localGameForTask(task: AppTask): Game | undefined {
+  if (task.gameUid) {
+    const byUid = props.games.find((game) => game.gameUid === task.gameUid);
+    if (byUid) return byUid;
+  }
+  const key = task.retry?.gameKey;
+  if (key) {
+    return props.games.find((game) => game.gameKey === key);
+  }
+  return undefined;
+}
+
+function storeKeywordForTask(task: AppTask): string {
+  if (task.retry?.gameKey) return task.retry.gameKey;
+  if (task.gameUid) {
+    const cloud = props.cloudGames.find((game) => game.gameUid === task.gameUid);
+    if (cloud) return cloud.gameKey || cloud.displayName;
+  }
+  return "";
+}
+
+function taskGameTarget(task: AppTask): { kind: "local"; gameUid: string } | { kind: "store"; keyword: string } | null {
+  const local = localGameForTask(task);
+  if (local) return { kind: "local", gameUid: local.gameUid };
+  const keyword = storeKeywordForTask(task);
+  if (keyword) return { kind: "store", keyword };
+  return null;
+}
+
+function navigateToTaskGame(task: AppTask) {
+  const target = taskGameTarget(task);
+  if (!target) return;
+  if (target.kind === "local") {
+    emit("openGame", target.gameUid);
+  } else {
+    emit("openStoreGame", target.keyword);
+  }
+}
+
 function retryIcon(task: AppTask) {
   const operation = task.retry?.operation;
   if (operation === "retry_game_body_update") return RefreshCw;
@@ -282,18 +382,18 @@ onUnmounted(() => {
       </div>
       <div class="downloads-hero-right">
         <div class="downloads-metrics">
-          <div class="downloads-metric is-active">
+          <button class="downloads-metric is-active" type="button" title="筛选进行中任务" @click="statusFilter = activeCount > 0 ? 'active' : 'all'">
             <strong>{{ activeCount }}</strong>
             <span>进行中</span>
-          </div>
-          <div class="downloads-metric" :class="{ 'is-alert': failedCount > 0 }">
+          </button>
+          <button class="downloads-metric" :class="{ 'is-alert': failedCount > 0 }" type="button" title="筛选失败任务" @click="statusFilter = failedCount > 0 ? 'failed' : 'all'">
             <strong>{{ failedCount }}</strong>
             <span>需关注</span>
-          </div>
-          <div class="downloads-metric is-done">
+          </button>
+          <button class="downloads-metric is-done" type="button" title="筛选已完成任务" @click="statusFilter = successCount > 0 ? 'success' : 'all'">
             <strong>{{ successCount }}</strong>
             <span>已完成</span>
-          </div>
+          </button>
         </div>
         <button class="icon-button" type="button" title="刷新任务列表" aria-label="刷新任务列表" :disabled="loading || !!deleting" @click="refresh">
           <RefreshCw :size="17" :class="{ spin: loading }" />
@@ -304,6 +404,7 @@ onUnmounted(() => {
     <div v-if="loading" class="state-panel transfer-state"><span class="loader"></span><strong>正在读取传输任务</strong></div>
     <div v-else-if="error && !transferTasks.length" class="state-panel error-state"><XCircle :size="25" /><strong>传输任务读取失败</strong><p>{{ error }}</p><button type="button" @click="refresh">重试</button></div>
     <template v-else>
+      <p v-if="actionNotice" class="notice-message transfer-batch-notice" role="status">{{ actionNotice }}</p>
       <p v-if="error" class="error-message" role="alert">{{ error }}</p>
 
       <div v-if="allTransferTasks.length" class="downloads-toolbar">
@@ -324,12 +425,28 @@ onUnmounted(() => {
         </div>
 
         <div class="downloads-toolbar-right">
+          <label class="downloads-search-input">
+            <Search :size="14" />
+            <input v-model="searchQuery" type="search" placeholder="筛选任务..." aria-label="筛选传输任务" />
+          </label>
           <select v-model="sortMode" class="sort-select" aria-label="任务排序方式">
             <option value="newest">最新创建</option>
             <option value="oldest">最早创建</option>
             <option value="status">按状态</option>
             <option value="game">按游戏</option>
           </select>
+          <button
+            v-if="retryableFailedTasks.length > 0"
+            class="secondary-button compact-button downloads-retry-all-btn"
+            type="button"
+            :disabled="Boolean(retrying)"
+            title="批量重试所有可重试的失败/中断任务"
+            @click="retryAllFailed"
+          >
+            <LoaderCircle v-if="retrying === 'all'" :size="14" class="spin" />
+            <RotateCcw v-else :size="14" />
+            <span>重试全部失败 ({{ retryableFailedTasks.length }})</span>
+          </button>
           <button class="secondary-button compact-button" type="button" :disabled="!finishedTransferTasks.length || deleting === 'all'" title="删除全部已结束的传输记录" @click="clearFinished">
             <LoaderCircle v-if="deleting === 'all'" :size="14" class="spin" />
             <Trash2 v-else :size="14" />清理已结束
@@ -340,7 +457,7 @@ onUnmounted(() => {
       <div v-if="!transferTasks.length" class="state-panel empty-state transfer-state">
         <div class="empty-icon"><CloudUpload :size="28" /></div>
         <strong>{{ allTransferTasks.length ? "没有符合条件的任务" : "还没有下载或传输任务" }}</strong>
-        <p>{{ allTransferTasks.length ? "可以切换上方状态筛选查看其他任务。" : "从游戏商店下载游戏、上传本体包或退出游戏自动同步存档时，任务会实时显示在这里。" }}</p>
+        <p>{{ allTransferTasks.length ? "可以切换上方状态筛选或清空搜索词查看其他任务。" : "从游戏商店下载游戏、上传本体包或退出游戏自动同步存档时，任务会实时显示在这里。" }}</p>
       </div>
 
       <template v-else>
@@ -350,7 +467,19 @@ onUnmounted(() => {
             <div class="transfer-icon"><component :is="taskIcon(task)" :size="20" /></div>
             <div class="transfer-copy">
               <div class="transfer-title"><strong>{{ taskTitle(task) }}</strong><span>{{ statusLabel(task.status) }}</span></div>
-              <p>{{ gameName(task.gameUid) }}</p>
+              <p>
+                <button
+                  v-if="taskGameTarget(task)"
+                  class="transfer-game-link"
+                  type="button"
+                  :title="taskGameTarget(task)?.kind === 'local' ? '前往游戏详情' : '在游戏商店中查看'"
+                  @click="navigateToTaskGame(task)"
+                >
+                  <span>{{ gameName(task.gameUid) }}</span>
+                  <ArrowUpRight :size="13" />
+                </button>
+                <span v-else>{{ gameName(task.gameUid) }}</span>
+              </p>
               <small>{{ task.message }} · {{ formatTaskTime(task.createdAt) }}</small>
             </div>
             <div class="transfer-progress">
@@ -375,7 +504,19 @@ onUnmounted(() => {
             <div class="transfer-icon"><component :is="taskIcon(task)" :size="20" /></div>
             <div class="transfer-copy">
               <div class="transfer-title"><strong>{{ taskTitle(task) }}</strong><span>{{ statusLabel(task.status) }}</span></div>
-              <p>{{ gameName(task.gameUid) }}</p>
+              <p>
+                <button
+                  v-if="taskGameTarget(task)"
+                  class="transfer-game-link"
+                  type="button"
+                  :title="taskGameTarget(task)?.kind === 'local' ? '前往游戏详情' : '在游戏商店中查看'"
+                  @click="navigateToTaskGame(task)"
+                >
+                  <span>{{ gameName(task.gameUid) }}</span>
+                  <ArrowUpRight :size="13" />
+                </button>
+                <span v-else>{{ gameName(task.gameUid) }}</span>
+              </p>
               <small>{{ task.message }} · {{ formatTaskTime(task.createdAt) }}</small>
               <p v-if="task.status === 'failed' || task.status === 'interrupted'" class="transfer-error">{{ formatError(task) }}</p>
             </div>

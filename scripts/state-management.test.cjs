@@ -291,6 +291,32 @@ async function navigationChecks() {
     assert.equal(app.selectedGame.value.gameUid, gameA.gameUid);
     app.dispose();
   });
+  await check("opening a game from transfers preserves transfers as back page and footer completion jumps to game", async () => {
+    const tasks = vue.ref([]);
+    const app = load("src/App.vue", ["activePage", "detailBackPage", "selectedGame", "games", "openTransferGame", "recentCompletedTransfer", "handleFooterTransferClick"], {
+      useTaskFeed: () => ({ tasks, release() {} }),
+      listGames: async () => [gameA],
+    });
+    app.games.value = [gameA];
+    app.activePage.value = "transfers";
+    await app.openTransferGame(gameA.gameUid);
+    assert.equal(app.activePage.value, "detail");
+    assert.equal(app.detailBackPage.value, "transfers");
+    assert.equal(app.selectedGame.value.gameUid, gameA.gameUid);
+
+    app.activePage.value = "library";
+    tasks.value = [{ taskId: "up-1", taskType: "upload_game_body_package", category: "body_transfer", gameUid: gameA.gameUid, status: "running", progress: 40, message: "上传中" }];
+    await flush();
+    assert.equal(app.recentCompletedTransfer.value, null);
+    tasks.value = [{ taskId: "up-1", taskType: "upload_game_body_package", category: "body_transfer", gameUid: gameA.gameUid, status: "success", progress: 100, message: "上传完成" }];
+    await flush();
+    assert.ok(app.recentCompletedTransfer.value?.label.includes(gameA.displayName));
+    await app.handleFooterTransferClick();
+    assert.equal(app.recentCompletedTransfer.value, null);
+    assert.equal(app.activePage.value, "detail");
+    assert.equal(app.selectedGame.value.gameUid, gameA.gameUid);
+    app.dispose();
+  });
 }
 
 async function searchAndPaginationChecks() {

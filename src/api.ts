@@ -410,6 +410,26 @@ export interface LibraryStorageOverview {
   games: GameStorageUsage[];
 }
 
+const STORAGE_OVERVIEW_FRESH_MS = 20_000;
+let cachedStorageOverview: { data: LibraryStorageOverview; measuredAt: string; fetchedAt: number } | null = null;
+
+export function getCachedLibraryStorageOverview(): { data: LibraryStorageOverview; measuredAt: string; stale: boolean } | null {
+  if (!cachedStorageOverview) return null;
+  return {
+    data: cachedStorageOverview.data,
+    measuredAt: cachedStorageOverview.measuredAt,
+    stale: Date.now() - cachedStorageOverview.fetchedAt >= STORAGE_OVERVIEW_FRESH_MS,
+  };
+}
+
+export function rememberLibraryStorageOverview(data: LibraryStorageOverview, measuredAt: string): void {
+  cachedStorageOverview = { data, measuredAt, fetchedAt: Date.now() };
+}
+
+export function invalidateLibraryStorageOverviewCache(): void {
+  cachedStorageOverview = null;
+}
+
 export function getLibraryStorageOverview(): Promise<LibraryStorageOverview> {
   return invokeCommand<LibraryStorageOverview>("get_library_storage_overview");
 }

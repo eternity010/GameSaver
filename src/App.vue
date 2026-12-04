@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { AlertTriangle, CloudDownload, CloudUpload, Gamepad2, HardDrive, LayoutGrid, Library, Play, Plus, RefreshCw, Settings, Search, ShieldCheck } from "@lucide/vue";
+import { AlertTriangle, CheckCircle2, CloudDownload, CloudUpload, Gamepad2, HardDrive, LayoutGrid, Library, Play, Plus, RefreshCw, Settings, Search, ShieldCheck } from "@lucide/vue";
 import { clearCloudGameCoverCache, confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getCachedCloudGames, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, restartAsAdmin } from "./api";
 import type { AppTask, ElevationStatus } from "./api";
 import type { CloudGamePage, CloudGameSummary, CloudGameVersion } from "./api";
@@ -29,7 +29,7 @@ const pendingStoreUploadKeys = computed(() =>
 const coverUrls = ref<Record<string, string>>({});
 const activePage = ref<AppPage>("library");
 const storageBackPage = ref<"library" | "settings">("library");
-const detailBackPage = ref<"library" | "storage">("library");
+const detailBackPage = ref<"library" | "storage" | "transfers">("library");
 const pendingSetupUid = ref<string>();
 const activeView = ref<LibraryView>("all");
 const activeSort = ref<LibrarySort>(validSorts.includes(savedSort) ? savedSort : "activity");
@@ -103,6 +103,29 @@ const activeTransferTasks = computed(
 );
 const activeTransferCount = computed(() => activeTransferTasks.value.length);
 const primaryTransferTask = computed(() => activeTransferTasks.value[0] ?? null);
+const recentCompletedTransfer = ref<{ taskId: string; gameUid?: string; label: string } | null>(null);
+let recentCompletedTransferTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearRecentCompletedTransfer() {
+  if (recentCompletedTransferTimer) clearTimeout(recentCompletedTransferTimer);
+  recentCompletedTransferTimer = undefined;
+  recentCompletedTransfer.value = null;
+}
+
+function showRecentCompletedTransfer(task: AppTask) {
+  clearRecentCompletedTransfer();
+  const matchedGame = task.gameUid
+    ? (games.value.find((g) => g.gameUid === task.gameUid)?.displayName
+      || cloudGames.value.find((g) => g.gameUid === task.gameUid)?.displayName)
+    : "";
+  const action = task.message || taskPolicyOf(task).label;
+  recentCompletedTransfer.value = {
+    taskId: task.taskId,
+    gameUid: task.gameUid,
+    label: matchedGame ? `已完成：${matchedGame} · ${action}` : `已完成：${action}`,
+  };
+  recentCompletedTransferTimer = setTimeout(clearRecentCompletedTransfer, 10_000);
+}
 const primaryTransferLabel = computed(() => {
   const task = primaryTransferTask.value;
   if (!task) return "";
@@ -426,8 +449,18 @@ watch(tasks, (nextTasks) => {
   let localRemovalChanged = false;
   let cloudStoreChanged = false;
   let cloudPublicationFinished = false;
+  let newlyCompletedTransfer: AppTask | null = null;
   for (const task of nextTasks) {
     const previousStatus = observedTaskStatuses.get(task.taskId);
+    if (
+      taskPolicyOf(task).badge
+      && task.category !== "session"
+      && task.status === "success"
+      && previousStatus
+      && isActiveTask({ ...task, status: previousStatus })
+    ) {
+      newlyCompletedTransfer = task;
+    }
     if (["upload_game_body_package", "delete_remote_body_package", "repair_cloud_body_manifest"].includes(task.taskType)
         && !isActiveTask(task) && previousStatus !== task.status) {
       cloudStoreChanged = true;
@@ -456,6 +489,11 @@ watch(tasks, (nextTasks) => {
       libraryMigrated = true;
     }
     observedTaskStatuses.set(task.taskId, task.status);
+  }
+  if (activeTransferCount.value > 0) {
+    clearRecentCompletedTransfer();
+  } else if (newlyCompletedTransfer) {
+    showRecentCompletedTransfer(newlyCompletedTransfer);
   }
   if (sessionFinished || installationFinished || accountRestored || libraryMigrated || localRemovalChanged || cloudPublicationFinished) {
     if (accountRestored || libraryMigrated || localRemovalChanged || cloudPublicationFinished) gamesLoadedAt = 0;
@@ -694,6 +732,7 @@ onMounted(() => {
 onUnmounted(() => {
   appDisposed = true;
   clearCloudInstallFeedback();
+  clearRecentCompletedTransfer();
   stopCoverCaptureRoute?.();
   stopExitGuard?.();
   stopStoreInvalidation?.();
@@ -736,7 +775,11 @@ function findGameInStore(game: Game) {
 }
 
 function openGame(game: Game, detailError = "") {
-  detailBackPage.value = activePage.value === "storage" ? "storage" : "library";
+  detailBackPage.value = activePage.value === "storage"
+    ? "storage"
+    : activePage.value === "transfers"
+      ? "transfers"
+      : "library";
   pendingCoverCapture.value = null;
   selectedGame.value = game;
   selectedGameError.value = detailError;
@@ -756,6 +799,43 @@ async function openStorageGame(gameUid: string) {
     game = games.value.find((item) => item.gameUid === gameUid);
   }
   if (game && activePage.value === "storage") openGame(game);
+}
+
+async function openTransferGame(gameUid: string) {
+  let game = games.value.find((item) => item.gameUid === gameUid);
+  if (!game) {
+    await loadGames(true);
+    game = games.value.find((item) => item.gameUid === gameUid);
+  }
+  if (game) openGame(game);
+}
+
+function openTransferStoreGame(keyword: string) {
+  activePage.value = "store";
+  if (storeSearch.value === keyword) {
+    void loadStore(false, 1, keyword);
+  } else {
+    storeSearch.value = keyword;
+  }
+}
+
+async function handleFooterTransferClick() {
+  const completed = recentCompletedTransfer.value;
+  if (!primaryTransferTask.value && completed) {
+    clearRecentCompletedTransfer();
+    if (completed.gameUid) {
+      let game = games.value.find((item) => item.gameUid === completed.gameUid);
+      if (!game) {
+        await loadGames(true);
+        game = games.value.find((item) => item.gameUid === completed.gameUid);
+      }
+      if (game) {
+        openGame(game);
+        return;
+      }
+    }
+  }
+  activePage.value = "transfers";
 }
 
 function finishPendingCoverCapture(captureId: string) {
@@ -1299,9 +1379,9 @@ async function finishAddGame(completedGame?: Game) {
 
         <AddGameWizard v-if="activePage === 'add'" :game-uid="pendingSetupUid" @pending="pendingSetupUid = $event" @back="leaveAddGame" @completed="finishAddGame" />
         <GameStorePage v-else-if="activePage === 'store'" :games="cloudGames" :pending-store-upload-keys="pendingStoreUploadKeys" :search="storeSearch" :loading="storeLoading" :loaded="storeLoaded" :syncing="storeSyncing" :load-error="storeError" :install-uid="cloudInstallUid" :install-progress="cloudInstallProgress" :install-message="cloudInstallMessage" :install-error="cloudInstallError" :install-notice="cloudInstallNotice" :feedback-game-key="cloudFeedbackGameKey" :page="storePage" :page-size="STORE_PAGE_SIZE" :total-count="storeTotalCount" :total-pages="storeTotalPages" :has-more="storeHasMore" @install="installAndLaunch" @delete-version="deleteCloudVersion" @retry="refreshStore" @refresh="refreshStore" @page-change="changeStorePage" />
-        <TransferCenter v-else-if="activePage === 'transfers'" :games="games" :cloud-games="cloudGames" />
+        <TransferCenter v-else-if="activePage === 'transfers'" :games="games" :cloud-games="cloudGames" @open-game="openTransferGame" @open-store-game="openTransferStoreGame" />
         <PlatformSettings v-else-if="activePage === 'settings'" @storage="openStorage('settings')" />
-        <LibraryStoragePage v-else-if="activePage === 'storage'" @back="activePage = storageBackPage" @open-game="openStorageGame" />
+        <LibraryStoragePage v-else-if="activePage === 'storage'" :games="games" :cover-urls="coverUrls" :running-game-uids="runningGameUids" @back="activePage = storageBackPage" @open-game="openStorageGame" @refresh-library="loadGames(true)" />
       </template>
     </section>
 
@@ -1315,18 +1395,28 @@ async function finishAddGame(completedGame?: Game) {
 
       <button
         class="steam-transfer-bar"
-        :class="{ active: activePage === 'transfers', 'is-busy': activeTransferCount > 0, 'has-alert': activeTransferCount === 0 && syncAttentionCount > 0 }"
+        :class="{
+          active: activePage === 'transfers',
+          'is-busy': activeTransferCount > 0,
+          'is-completed': activeTransferCount === 0 && Boolean(recentCompletedTransfer),
+          'has-alert': activeTransferCount === 0 && !recentCompletedTransfer && syncAttentionCount > 0,
+        }"
         type="button"
-        title="打开下载与传输中心"
-        @click="activePage = 'transfers'"
+        :title="recentCompletedTransfer && activeTransferCount === 0 ? '点击查看对应游戏或传输记录' : '打开下载与传输中心'"
+        @click="handleFooterTransferClick"
       >
-        <CloudUpload :size="15" />
+        <CheckCircle2 v-if="activeTransferCount === 0 && recentCompletedTransfer" :size="15" />
+        <CloudUpload v-else :size="15" />
         <template v-if="primaryTransferTask">
           <span class="steam-transfer-bar-text">{{ primaryTransferLabel }}</span>
           <span class="steam-transfer-bar-track" aria-hidden="true">
             <span :style="{ width: `${primaryTransferTask.progress}%` }"></span>
           </span>
           <span class="steam-transfer-bar-pct">{{ primaryTransferTask.progress }}%</span>
+        </template>
+        <template v-else-if="recentCompletedTransfer">
+          <span class="steam-transfer-bar-text">{{ recentCompletedTransfer.label }}</span>
+          <span class="steam-transfer-bar-cta">{{ recentCompletedTransfer.gameUid ? "前往游戏" : "查看记录" }}</span>
         </template>
         <template v-else-if="syncAttentionCount > 0">
           <span class="steam-transfer-bar-text">{{ syncAttentionCount }} 个游戏存档未能同步到网盘 · 点击处理</span>

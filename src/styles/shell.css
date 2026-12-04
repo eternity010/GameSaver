@@ -298,6 +298,27 @@
   border-color: var(--brand-soft-border);
 }
 
+.steam-transfer-bar.is-completed {
+  color: #d6ffe9;
+  background: linear-gradient(90deg, rgba(77, 216, 158, 0.18), rgba(26, 86, 62, 0.16));
+  border-color: rgba(77, 216, 158, 0.45);
+}
+
+.steam-transfer-bar.is-completed svg {
+  color: var(--success);
+  flex-shrink: 0;
+}
+
+.steam-transfer-bar-cta {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(77, 216, 158, 0.22);
+  color: #e2ffef;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
 .steam-transfer-bar.has-alert {
   color: #f8b4b9;
   background: var(--danger-soft);
