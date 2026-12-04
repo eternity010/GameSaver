@@ -52,7 +52,7 @@ pub struct CloudBodyManifestVersion {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteBodyPackage {
     pub version_id: String,
@@ -80,7 +80,7 @@ pub struct RemoteBodyPackageList {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudGameSummary {
     pub game_key: String,

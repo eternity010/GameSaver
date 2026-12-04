@@ -519,6 +519,9 @@ impl AppState {
 
     pub(crate) fn invalidate_cloud_store(&self, reset: bool) {
         self.cloud_store_cache.invalidate();
+        if let Some(data_dir) = self.tasks_path.parent() {
+            crate::services::cloud_store_cache::CloudStoreCache::clear_snapshot(data_dir);
+        }
         self.broadcast(
             "cloud-store-invalidated",
             serde_json::json!({ "reset": reset }),

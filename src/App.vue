@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AlertTriangle, CloudDownload, CloudUpload, Gamepad2, HardDrive, LayoutGrid, Library, Play, Plus, RefreshCw, Settings, Search, ShieldCheck } from "@lucide/vue";
-import { confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, restartAsAdmin } from "./api";
+import { clearCloudGameCoverCache, confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getCachedCloudGames, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, restartAsAdmin } from "./api";
 import type { AppTask, ElevationStatus } from "./api";
 import type { CloudGamePage, CloudGameSummary, CloudGameVersion } from "./api";
 import { gameStatusLabel, needsStoreUpload, type Game } from "./domain/game";
@@ -52,6 +52,8 @@ const cloudInstallError = ref("");
 const cloudInstallNotice = ref("");
 const cloudFeedbackGameKey = ref("");
 const storeLoading = ref(false);
+const storeLoaded = ref(false);
+const storeSyncing = ref(false);
 const storeError = ref("");
 const storePage = ref(1);
 const storeTotalCount = ref(0);
@@ -304,7 +306,6 @@ watch(storeSearch, () => {
   storePage.value = 1;
   storeLoadGeneration++;
   if (activePage.value !== "store" || appDisposed) return;
-  storeLoading.value = true;
   storeSearchTimer = setTimeout(() => {
     storeSearchTimer = undefined;
     if (activePage.value === "store" && !appDisposed) void loadStore(false, 1);
@@ -479,13 +480,17 @@ function invalidateStoreCache() {
   storeCacheEpoch++;
   storeLoadGeneration++;
   storeLoading.value = false;
+  storeSyncing.value = false;
 }
 
 function handleStoreInvalidated(payload: { reset?: boolean } | undefined) {
   if (appDisposed) return;
   invalidateStoreCache();
   if (payload?.reset) {
+    clearCloudGameCoverCache();
     cloudGames.value = [];
+    storeLoaded.value = false;
+    storeSyncing.value = false;
     storePage.value = 1;
     storeTotalCount.value = 0;
     storeTotalPages.value = 1;
@@ -516,10 +521,32 @@ async function loadStore(force = false, page = storePage.value, keyword = storeS
   const cached = storePageCache.get(key);
   if (cached && Date.now() < cached.expiresAt) {
     applyStorePage(cached.page);
+    storeLoaded.value = true;
     storeLoading.value = false;
+    storeSyncing.value = false;
     return;
   }
   storeLoading.value = true;
+  let liveResolved = false;
+  if (!force && !storeLoaded.value) {
+    void getCachedCloudGames(page, STORE_PAGE_SIZE, normalizedKeyword)
+      .then((snapshot) => {
+        if (
+          !snapshot
+          || liveResolved
+          || epoch !== storeCacheEpoch
+          || generation !== storeLoadGeneration
+          || appDisposed
+        ) {
+          return;
+        }
+        applyStorePage(snapshot);
+        storeLoaded.value = true;
+        storeLoading.value = false;
+        storeSyncing.value = true;
+      })
+      .catch(() => {});
+  }
   const pending = storePageRequests.get(key);
   const requestedAt = Date.now();
   const request = pending?.epoch === epoch
@@ -528,6 +555,7 @@ async function loadStore(force = false, page = storePage.value, keyword = storeS
   storePageRequests.set(key, { epoch, promise: request });
   try {
     const result = await request;
+    liveResolved = true;
     if (epoch !== storeCacheEpoch || appDisposed) return;
     storePageCache.set(key, {
       expiresAt: requestedAt + Math.min(result.cacheTtlMs ?? STORE_CACHE_TTL_MS, STORE_CACHE_TTL_MS),
@@ -539,9 +567,12 @@ async function loadStore(force = false, page = storePage.value, keyword = storeS
     }
     if (generation !== storeLoadGeneration) return;
     applyStorePage(result);
+    storeLoaded.value = true;
+    storeSyncing.value = false;
   } catch (reason) {
+    liveResolved = true;
     if (generation !== storeLoadGeneration) return;
-    if (page === 1) {
+    if (!storeLoaded.value && page === 1) {
       cloudGames.value = [];
       storeTotalCount.value = 0;
       storeTotalPages.value = 1;
@@ -552,6 +583,7 @@ async function loadStore(force = false, page = storePage.value, keyword = storeS
     if (storePageRequests.get(key)?.promise === request) storePageRequests.delete(key);
     if (generation === storeLoadGeneration) {
       storeLoading.value = false;
+      storeSyncing.value = false;
     }
   }
 }
@@ -1266,7 +1298,7 @@ async function finishAddGame(completedGame?: Game) {
         </header>
 
         <AddGameWizard v-if="activePage === 'add'" :game-uid="pendingSetupUid" @pending="pendingSetupUid = $event" @back="leaveAddGame" @completed="finishAddGame" />
-        <GameStorePage v-else-if="activePage === 'store'" :games="cloudGames" :pending-store-upload-keys="pendingStoreUploadKeys" :search="storeSearch" :loading="storeLoading" :load-error="storeError" :install-uid="cloudInstallUid" :install-progress="cloudInstallProgress" :install-message="cloudInstallMessage" :install-error="cloudInstallError" :install-notice="cloudInstallNotice" :feedback-game-key="cloudFeedbackGameKey" :page="storePage" :page-size="STORE_PAGE_SIZE" :total-count="storeTotalCount" :total-pages="storeTotalPages" :has-more="storeHasMore" @install="installAndLaunch" @delete-version="deleteCloudVersion" @retry="refreshStore" @refresh="refreshStore" @page-change="changeStorePage" />
+        <GameStorePage v-else-if="activePage === 'store'" :games="cloudGames" :pending-store-upload-keys="pendingStoreUploadKeys" :search="storeSearch" :loading="storeLoading" :loaded="storeLoaded" :syncing="storeSyncing" :load-error="storeError" :install-uid="cloudInstallUid" :install-progress="cloudInstallProgress" :install-message="cloudInstallMessage" :install-error="cloudInstallError" :install-notice="cloudInstallNotice" :feedback-game-key="cloudFeedbackGameKey" :page="storePage" :page-size="STORE_PAGE_SIZE" :total-count="storeTotalCount" :total-pages="storeTotalPages" :has-more="storeHasMore" @install="installAndLaunch" @delete-version="deleteCloudVersion" @retry="refreshStore" @refresh="refreshStore" @page-change="changeStorePage" />
         <TransferCenter v-else-if="activePage === 'transfers'" :games="games" :cloud-games="cloudGames" />
         <PlatformSettings v-else-if="activePage === 'settings'" @storage="openStorage('settings')" />
         <LibraryStoragePage v-else-if="activePage === 'storage'" @back="activePage = storageBackPage" @open-game="openStorageGame" />

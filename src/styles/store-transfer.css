@@ -46,10 +46,61 @@
   color: var(--brand);
 }
 
+.steam-store-syncing {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(102, 192, 244, 0.1);
+  border: 1px solid rgba(102, 192, 244, 0.24);
+  color: var(--brand-bright);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.store-refresh-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: rgba(235, 87, 87, 0.12);
+  border: 1px solid rgba(235, 87, 87, 0.32);
+  color: #ffd0d0;
+  font-size: 13px;
+}
+
+.store-refresh-error span {
+  flex: 1;
+  min-width: 0;
+}
+
+.store-refresh-error button {
+  flex-shrink: 0;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 208, 208, 0.35);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.store-refresh-error button:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
 .steam-store-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(276px, 1fr));
   gap: 20px;
+  transition: opacity 160ms ease;
+}
+
+.steam-store-grid.is-refreshing {
+  opacity: 0.62;
 }
 
 .steam-store-card {

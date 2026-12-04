@@ -16,7 +16,7 @@ use crate::services::cloud_manifest_service::CloudBodyManifest;
 use crate::services::game_body_install_service::CloudInstallTarget;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use tauri::{AppHandle, Manager, State};
@@ -186,6 +186,82 @@ pub fn get_cloud_game_cover_paths(
     Ok(map)
 }
 
+/// 纯本地读取商店内存缓存或磁盘快照，用于重启应用后秒开商店界面（后台随后静默刷新）。
+/// 绝不发起网络请求或 Token 刷新。
+#[tauri::command]
+pub async fn get_cached_cloud_games(
+    app: AppHandle,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    search: Option<String>,
+) -> Result<Option<CloudGamePage>, String> {
+    run_blocking(move || get_cached_cloud_games_blocking(app, page, page_size, search)).await
+}
+
+fn get_cached_cloud_games_blocking(
+    app: AppHandle,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    search: Option<String>,
+) -> Result<Option<CloudGamePage>, String> {
+    let started = std::time::Instant::now();
+    let data_dir = app_data_dir(&app)?;
+    let Some(authorization) = BaiduNetdiskClient::local_store_cache_scope(&data_dir) else {
+        return Ok(None);
+    };
+    let state = app.state::<AppState>();
+    let (games, cache_ttl_ms, source) =
+        if let Some((games, remaining)) = state.cloud_store_cache.get(&authorization) {
+            (games, Some(remaining.as_millis() as u64), "内存缓存")
+        } else if let Some(games) =
+            crate::services::cloud_store_cache::CloudStoreCache::load_snapshot(
+                &data_dir,
+                &authorization,
+            )
+        {
+            (games, None, "磁盘快照")
+        } else {
+            return Ok(None);
+        };
+    let mut result = CloudGamePage::from_games(
+        games,
+        page.unwrap_or(1),
+        page_size.unwrap_or(9),
+        search.as_deref(),
+    );
+    result.cache_ttl_ms = cache_ttl_ms;
+    apply_installed_flags(&state, &mut result)?;
+    crate::logging::info(format!(
+        "商店本地快照命中（{}）：第 {} / {} 页，{} 个游戏，共 {} 个，耗时 {} ms",
+        source,
+        result.page,
+        result.total_pages,
+        result.games.len(),
+        result.total_count,
+        started.elapsed().as_millis()
+    ));
+    Ok(Some(result))
+}
+
+fn apply_installed_flags(state: &AppState, result: &mut CloudGamePage) -> Result<(), String> {
+    let local_games = state
+        .store
+        .lock()
+        .map_err(|_| "读取本地游戏信息失败".to_string())?
+        .games
+        .clone();
+    for summary in &mut result.games {
+        summary.installed = local_games.iter().any(|game| {
+            game.lifecycle == GameLifecycle::Active
+                && game.game_key == summary.game_key
+                && Path::new(&game.managed_path)
+                    .join(&game.launch.executable_relative_path)
+                    .is_file()
+        });
+    }
+    Ok(())
+}
+
 /// 列出云端游戏。
 ///
 /// `client.list(REMOTE_ROOT)` 会拉取整个远端根目录、再在本地分页，是这个文件里最重的
@@ -219,6 +295,17 @@ fn list_cloud_games_blocking(
         .cloud_store_cache
         .get_or_load(authorization, force, || read_cloud_store(&app, &state, &client))?;
     client.store_cache_scope()?;
+    if !cached {
+        if let Ok(data_dir) = app_data_dir(&app) {
+            if let Err(error) = crate::services::cloud_store_cache::CloudStoreCache::save_snapshot(
+                &data_dir,
+                authorization,
+                &games,
+            ) {
+                crate::logging::warn(format!("写入商店磁盘快照失败（不影响正常显示）：{error}"));
+            }
+        }
+    }
     let mut result = CloudGamePage::from_games(
         games,
         page.unwrap_or(1),
@@ -226,21 +313,7 @@ fn list_cloud_games_blocking(
         search.as_deref(),
     );
     result.cache_ttl_ms = Some(remaining.as_millis() as u64);
-    let local_games = state
-        .store
-        .lock()
-        .map_err(|_| "读取本地游戏信息失败".to_string())?
-        .games
-        .clone();
-    for summary in &mut result.games {
-        summary.installed = local_games.iter().any(|game| {
-            game.lifecycle == GameLifecycle::Active
-                && game.game_key == summary.game_key
-                && Path::new(&game.managed_path)
-                    .join(&game.launch.executable_relative_path)
-                    .is_file()
-        });
-    }
+    apply_installed_flags(&state, &mut result)?;
     crate::logging::info(format!(
         "商店分页加载：第 {} / {} 页，{} 个游戏，搜索后 {} 个，完整列表缓存命中 {}，总计 {} ms",
         result.page, result.total_pages, result.games.len(), result.total_count,
@@ -288,157 +361,65 @@ fn read_cloud_store(
         })
         .collect::<Vec<_>>();
 
+    const STORE_READ_CONCURRENCY: usize = 9;
     let cards_started = std::time::Instant::now();
-    let mut summaries = Vec::with_capacity(directories.len());
-    for batch in directories.chunks(9) {
-        let batch_summaries = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(batch.len());
-            for (remote_game_key, directory) in batch.iter().cloned() {
+    let summaries = if directories.is_empty() {
+        Vec::new()
+    } else {
+        let worker_count = directories.len().min(STORE_READ_CONCURRENCY);
+        let next_index = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let directories_ref = &directories;
+                let next_index_ref = &next_index;
+                let aborted_ref = &aborted;
                 let client_ref = client;
                 let temporary_root_ref = &temporary_root;
                 let cache_root_ref = &cache_root;
                 let local_games_ref = &local_games;
                 let local_body_versions_ref = &local_body_versions;
-
                 handles.push(
-                    scope.spawn(move || -> Result<Option<CloudGameSummary>, String> {
-                        let files = match client_ref.list(&directory) {
-                            Ok(files) => files,
-                            Err(error) if error.contains("(-9)") || error.contains("(-8)") => {
-                                return Ok(None);
+                    scope.spawn(move || -> Result<Vec<CloudGameSummary>, String> {
+                        let mut worker_summaries = Vec::new();
+                        while !aborted_ref.load(Ordering::Relaxed) {
+                            let index = next_index_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some((remote_game_key, directory)) = directories_ref.get(index)
+                            else {
+                                break;
+                            };
+                            match read_cloud_store_card(
+                                client_ref,
+                                remote_game_key,
+                                directory,
+                                temporary_root_ref,
+                                cache_root_ref,
+                                local_games_ref,
+                                local_body_versions_ref,
+                            ) {
+                                Ok(Some(summary)) => worker_summaries.push(summary),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    aborted_ref.store(true, Ordering::Relaxed);
+                                    return Err(error);
+                                }
                             }
-                            Err(error) => {
-                                return Err(format!(
-                                    "读取云端游戏 {remote_game_key} 失败：{error}"
-                                ));
-                            }
-                        };
-                        if !files.iter().any(|file| {
-                            !file.is_dir && file.path.to_ascii_lowercase().ends_with(".zip")
-                        }) {
-                            return Ok(None);
                         }
-                        let (manifest, catalog) = CloudManifestService::read_store_metadata(
-                            client_ref,
-                            &files,
-                            &directory,
-                            temporary_root_ref,
-                            cache_root_ref,
-                        );
-                        let catalog_game_key = catalog
-                            .as_ref()
-                            .map(|value| value.game_key.trim())
-                            .filter(|value| !value.is_empty());
-                        let manifest_game_key = manifest
-                            .as_ref()
-                            .map(|value| value.game_key.trim())
-                            .filter(|value| !value.is_empty());
-                        if catalog.is_none() && manifest.is_none() {
-                            return Ok(None);
-                        }
-                        if catalog_game_key.is_some_and(|key| key != remote_game_key)
-                            || manifest_game_key.is_some_and(|key| key != remote_game_key)
-                        {
-                            return Ok(None);
-                        }
-                        let cover_file = files
-                            .iter()
-                            .find(|file| {
-                                file.path == CloudManifestService::cover_path(&directory)
-                                    && !file.is_dir
-                            })
-                            .cloned();
-                        let has_cover = cover_file.is_some();
-                        let local = local_games_ref.iter().find(|game| {
-                            matches!(game.lifecycle, GameLifecycle::Active)
-                                && game.game_key == remote_game_key
-                        });
-                        let remote_game_uid = catalog
-                            .as_ref()
-                            .map(|value| value.game_uid.clone())
-                            .or_else(|| manifest.as_ref().map(|value| value.game_uid.clone()))
-                            .or_else(|| local.map(|game| game.game_uid.clone()))
-                            .unwrap_or_default();
-                        let local_versions = local_body_versions_ref
-                            .iter()
-                            .filter(|version| {
-                                local.is_some_and(|game| version.game_uid == game.game_uid)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        let packages = CloudManifestService::project(
-                            &files,
-                            manifest.as_ref(),
-                            &local_versions,
-                        )
-                        .packages;
-                        let Some(package) = packages
-                            .iter()
-                            .max_by(|left, right| {
-                                compare_optional_created_at(
-                                    left.created_at.as_deref(),
-                                    right.created_at.as_deref(),
-                                )
-                                .then_with(|| left.version_id.cmp(&right.version_id))
-                            })
-                            .cloned()
-                        else {
-                            return Ok(None);
-                        };
-                        Ok(Some(CloudGameSummary {
-                            game_key: remote_game_key.clone(),
-                            game_uid: remote_game_uid,
-                            display_name: catalog
-                                .as_ref()
-                                .map(|value| value.display_name.clone())
-                                .or_else(|| local.map(|game| game.display_name.clone()))
-                                .unwrap_or_else(|| remote_game_key.clone()),
-                            executable_relative_path: catalog
-                                .as_ref()
-                                .map(|value| value.executable_relative_path.clone())
-                                .or_else(|| {
-                                    local.map(|game| game.launch.executable_relative_path.clone())
-                                }),
-                            arguments: catalog
-                                .as_ref()
-                                .map(|value| value.arguments.clone())
-                                .or_else(|| local.map(|game| game.launch.arguments.clone()))
-                                .unwrap_or_default(),
-                            working_directory_relative_path: catalog
-                                .as_ref()
-                                .and_then(|value| value.working_directory_relative_path.clone())
-                                .or_else(|| {
-                                    local.and_then(|game| {
-                                        game.launch.working_directory_relative_path.clone()
-                                    })
-                                }),
-                            version_id: package.version_id,
-                            package_path: package.path,
-                            package_fs_id: package.fs_id,
-                            package_size: package.size,
-                            package_sha256: package.package_sha256,
-                            file_count: package.file_count,
-                            total_bytes: package.total_bytes,
-                            created_at: package.created_at,
-                            installed: false,
-                            versions: packages,
-                            has_cover,
-                            cover_file,
-                        }))
+                        Ok(worker_summaries)
                     }),
                 );
             }
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| "读取商店游戏的线程异常退出".to_string())?
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?;
-        summaries.extend(batch_summaries.into_iter().flatten());
-    }
+            let mut merged = Vec::with_capacity(directories.len());
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_| "读取商店游戏的线程异常退出".to_string())??;
+                merged.extend(part);
+            }
+            Ok::<Vec<CloudGameSummary>, String>(merged)
+        })?
+    };
     crate::logging::info(format!(
         "商店完整列表读取：目录 {} 个，有效游戏 {} 个，根目录 {} ms，卡片读取 {} ms；封面独立加载",
         directories.len(),
@@ -448,6 +429,119 @@ fn read_cloud_store(
     ));
 
     Ok(summaries)
+}
+
+fn read_cloud_store_card(
+    client_ref: &BaiduNetdiskClient,
+    remote_game_key: &str,
+    directory: &str,
+    temporary_root_ref: &Path,
+    cache_root_ref: &Path,
+    local_games_ref: &[Game],
+    local_body_versions_ref: &[GameBodyVersion],
+) -> Result<Option<CloudGameSummary>, String> {
+    let files = match client_ref.list(directory) {
+        Ok(files) => files,
+        Err(error) if error.contains("(-9)") || error.contains("(-8)") => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!("读取云端游戏 {remote_game_key} 失败：{error}"));
+        }
+    };
+    if !files
+        .iter()
+        .any(|file| !file.is_dir && file.path.to_ascii_lowercase().ends_with(".zip"))
+    {
+        return Ok(None);
+    }
+    let (manifest, catalog) = CloudManifestService::read_store_metadata(
+        client_ref,
+        &files,
+        directory,
+        temporary_root_ref,
+        cache_root_ref,
+    );
+    let catalog_game_key = catalog
+        .as_ref()
+        .map(|value| value.game_key.trim())
+        .filter(|value| !value.is_empty());
+    let manifest_game_key = manifest
+        .as_ref()
+        .map(|value| value.game_key.trim())
+        .filter(|value| !value.is_empty());
+    if catalog.is_none() && manifest.is_none() {
+        return Ok(None);
+    }
+    if catalog_game_key.is_some_and(|key| key != remote_game_key)
+        || manifest_game_key.is_some_and(|key| key != remote_game_key)
+    {
+        return Ok(None);
+    }
+    let cover_file = files
+        .iter()
+        .find(|file| file.path == CloudManifestService::cover_path(directory) && !file.is_dir)
+        .cloned();
+    let has_cover = cover_file.is_some();
+    let local = local_games_ref.iter().find(|game| {
+        matches!(game.lifecycle, GameLifecycle::Active) && game.game_key == remote_game_key
+    });
+    let remote_game_uid = catalog
+        .as_ref()
+        .map(|value| value.game_uid.clone())
+        .or_else(|| manifest.as_ref().map(|value| value.game_uid.clone()))
+        .or_else(|| local.map(|game| game.game_uid.clone()))
+        .unwrap_or_default();
+    let local_versions = local_body_versions_ref
+        .iter()
+        .filter(|version| local.is_some_and(|game| version.game_uid == game.game_uid))
+        .cloned()
+        .collect::<Vec<_>>();
+    let packages = CloudManifestService::project(&files, manifest.as_ref(), &local_versions).packages;
+    let Some(package) = packages
+        .iter()
+        .max_by(|left, right| {
+            compare_optional_created_at(left.created_at.as_deref(), right.created_at.as_deref())
+                .then_with(|| left.version_id.cmp(&right.version_id))
+        })
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(CloudGameSummary {
+        game_key: remote_game_key.to_string(),
+        game_uid: remote_game_uid,
+        display_name: catalog
+            .as_ref()
+            .map(|value| value.display_name.clone())
+            .or_else(|| local.map(|game| game.display_name.clone()))
+            .unwrap_or_else(|| remote_game_key.to_string()),
+        executable_relative_path: catalog
+            .as_ref()
+            .map(|value| value.executable_relative_path.clone())
+            .or_else(|| local.map(|game| game.launch.executable_relative_path.clone())),
+        arguments: catalog
+            .as_ref()
+            .map(|value| value.arguments.clone())
+            .or_else(|| local.map(|game| game.launch.arguments.clone()))
+            .unwrap_or_default(),
+        working_directory_relative_path: catalog
+            .as_ref()
+            .and_then(|value| value.working_directory_relative_path.clone())
+            .or_else(|| local.and_then(|game| game.launch.working_directory_relative_path.clone())),
+        version_id: package.version_id,
+        package_path: package.path,
+        package_fs_id: package.fs_id,
+        package_size: package.size,
+        package_sha256: package.package_sha256,
+        file_count: package.file_count,
+        total_bytes: package.total_bytes,
+        created_at: package.created_at,
+        installed: false,
+        versions: packages,
+        has_cover,
+        cover_file,
+    }))
 }
 
 #[tauri::command]

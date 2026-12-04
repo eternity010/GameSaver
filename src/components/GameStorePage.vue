@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { ChevronLeft, ChevronRight, CloudDownload, CloudUpload, Gamepad2, RefreshCw, Trash2, X } from "@lucide/vue";
-import { getCloudGameCoverPath, getCloudGameCoverUrl, type CloudGameSummary, type CloudGameVersion } from "../api";
+import { AlertTriangle, ChevronLeft, ChevronRight, CloudDownload, CloudUpload, Gamepad2, RefreshCw, Trash2, X } from "@lucide/vue";
+import { forgetCloudGameCoverUrl, getCloudGameCoverPath, getCloudGameCoverUrl, getVerifiedCloudGameCoverUrl, rememberCloudGameCoverUrl, type CloudGameSummary, type CloudGameVersion } from "../api";
 
 const props = defineProps<{
   games: CloudGameSummary[];
   pendingStoreUploadKeys: ReadonlySet<string>;
   search: string;
   loading: boolean;
+  loaded?: boolean;
+  syncing?: boolean;
   loadError: string;
   installUid: string;
   installProgress: number;
@@ -73,31 +75,53 @@ const detailFeedbackMatches = computed(() => {
 const storeCoverUrls = ref<Record<string, string>>({});
 let coverLoadGeneration = 0;
 
+const hasRenderedData = computed(() => Boolean(props.loaded) || props.games.length > 0);
+const initialLoading = computed(() => props.loading && !hasRenderedData.value);
+const refreshing = computed(() => (props.loading || Boolean(props.syncing)) && hasRenderedData.value);
+const blockingError = computed(() => Boolean(props.loadError) && !hasRenderedData.value);
+const inlineError = computed(() => Boolean(props.loadError) && hasRenderedData.value);
+
 async function loadStoreCovers(games: CloudGameSummary[]) {
   const generation = ++coverLoadGeneration;
   const pending = games.filter((game) => game.hasCover);
   const nextUrls: Record<string, string> = {};
+  const missing: CloudGameSummary[] = [];
   for (const game of pending) {
     const key = cloudGameKey(game);
     const url = getCloudGameCoverUrl(key, JSON.stringify(game.coverFile));
-    if (storeCoverUrls.value[key] === url) nextUrls[key] = url;
+    if (storeCoverUrls.value[key] === url || getVerifiedCloudGameCoverUrl(key) === url) {
+      nextUrls[key] = url;
+    } else {
+      missing.push(game);
+    }
   }
   storeCoverUrls.value = nextUrls;
+  if (!missing.length) return;
   let nextIndex = 0;
-  await Promise.all(Array.from({ length: Math.min(3, pending.length) }, async () => {
-    while (generation === coverLoadGeneration && nextIndex < pending.length) {
-      const game = pending[nextIndex++];
+  await Promise.all(Array.from({ length: Math.min(3, missing.length) }, async () => {
+    while (generation === coverLoadGeneration && nextIndex < missing.length) {
+      const game = missing[nextIndex++];
       const key = cloudGameKey(game);
+      const url = getCloudGameCoverUrl(key, JSON.stringify(game.coverFile));
       try {
         const path = await getCloudGameCoverPath(key, game.coverFile);
         if (generation !== coverLoadGeneration) return;
-        if (path) storeCoverUrls.value[key] = getCloudGameCoverUrl(key, JSON.stringify(game.coverFile));
+        if (path) {
+          rememberCloudGameCoverUrl(key, url);
+          storeCoverUrls.value[key] = url;
+        }
       } catch (reason) {
         if (generation !== coverLoadGeneration) return;
         console.warn("读取商店封面失败", key, reason);
       }
     }
   }));
+}
+
+function handleCoverError(game: CloudGameSummary) {
+  const key = cloudGameKey(game);
+  forgetCloudGameCoverUrl(key);
+  delete storeCoverUrls.value[key];
 }
 
 function cloudGameKey(game: CloudGameSummary): string {
@@ -213,26 +237,35 @@ onUnmounted(() => {
     <div class="steam-store-bar">
       <p class="steam-store-lead">从百度网盘下载游戏本体包，安装完成后自动加入本地游戏库。</p>
       <div class="steam-store-bar-actions">
+        <span v-if="syncing" class="steam-store-syncing" role="status">
+          <span class="loader loader-inline"></span>正在同步云端
+        </span>
         <div class="steam-store-stat">
           <CloudUpload :size="15" />
           <span v-if="search.trim()">搜索结果 {{ totalCount }} 款 · 第 {{ page }} / {{ totalPages }} 页</span>
           <span v-else>共 {{ totalCount }} 款云端游戏 · 第 {{ page }} / {{ totalPages }} 页</span>
         </div>
-        <button class="secondary-button compact-button" type="button" :disabled="loading" title="刷新云端游戏列表" @click="emit('refresh')">
-          <RefreshCw :size="14" :class="{ spin: loading }" />刷新
+        <button class="secondary-button compact-button" type="button" :disabled="loading || syncing" title="刷新云端游戏列表" @click="emit('refresh')">
+          <RefreshCw :size="14" :class="{ spin: loading || syncing }" />刷新
         </button>
       </div>
     </div>
 
-    <div v-if="loading" class="state-panel store-empty"><span class="loader"></span><strong>正在读取云端游戏</strong></div>
-    <div v-else-if="loadError" class="state-panel error-state store-empty"><strong>云端游戏读取失败</strong><p>{{ loadError }}</p><button type="button" @click="emit('retry')">重试</button></div>
-    <div v-else-if="!visibleGames.length" class="state-panel empty-state store-empty">
-      <div class="empty-icon"><Gamepad2 :size="28" /></div>
-      <strong>{{ totalCount ? "没有匹配的云端游戏" : "还没有可下载的游戏" }}</strong>
-      <p>{{ totalCount ? "调整搜索关键词后重试。" : "完成百度网盘授权并上传游戏本体后，云端游戏会显示在这里。" }}</p>
-    </div>
+    <div v-if="initialLoading" class="state-panel store-empty"><span class="loader"></span><strong>正在读取云端游戏</strong></div>
+    <div v-else-if="blockingError" class="state-panel error-state store-empty"><strong>云端游戏读取失败</strong><p>{{ loadError }}</p><button type="button" @click="emit('retry')">重试</button></div>
+    <template v-else>
+      <div v-if="inlineError" class="store-refresh-error" role="alert">
+        <AlertTriangle :size="16" />
+        <span>云端同步失败：{{ loadError }}</span>
+        <button type="button" @click="emit('retry')">重试</button>
+      </div>
+      <div v-if="!visibleGames.length" class="state-panel empty-state store-empty">
+        <div class="empty-icon"><Gamepad2 :size="28" /></div>
+        <strong>{{ totalCount ? "没有匹配的云端游戏" : "还没有可下载的游戏" }}</strong>
+        <p>{{ totalCount ? "调整搜索关键词后重试。" : "完成百度网盘授权并上传游戏本体后，云端游戏会显示在这里。" }}</p>
+      </div>
 
-    <div v-else class="steam-store-grid">
+      <div v-else class="steam-store-grid" :class="{ 'is-refreshing': refreshing && !syncing }">
       <article
         v-for="game in visibleGames"
         :key="game.gameKey || game.gameUid"
@@ -250,7 +283,7 @@ onUnmounted(() => {
             :src="storeCoverUrls[game.gameKey || game.gameUid]"
             :alt="`${game.displayName} 封面`"
             class="steam-store-cover-img"
-            @error="delete storeCoverUrls[game.gameKey || game.gameUid]"
+            @error="handleCoverError(game)"
           />
           <Gamepad2 v-else :size="38" />
           <div class="steam-store-cover-top">
@@ -289,11 +322,12 @@ onUnmounted(() => {
           </div>
         </div>
       </article>
-    </div>
+      </div>
+    </template>
 
     <p v-if="installNotice && !selectedGame" class="notice-message store-install-notice" role="status">{{ installNotice }}</p>
     <p v-if="installError && !selectedGame" class="error-message store-install-error" role="alert">{{ installError }}</p>
-    <nav v-if="!loadError && totalCount > 0" class="store-pagination" aria-label="云端游戏分页">
+    <nav v-if="!blockingError && totalCount > 0" class="store-pagination" aria-label="云端游戏分页">
       <button
         class="pagination-btn"
         type="button"

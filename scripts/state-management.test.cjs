@@ -55,7 +55,7 @@ function load(relative, exposed, replacements = {}) {
     taskPolicyOf: () => ({ badge: true }), gameStatusLabel: game => game.health === "ready" ? "可启动" : "需要处理",
     localStorage: { getItem: () => null, setItem() {} },
     setTimeout: timer.setTimeout, clearTimeout: timer.clearTimeout,
-    listCloudGames: async () => emptyPage, listGames: async () => [], getGameCoverUrl: () => "",
+    listCloudGames: async () => emptyPage, getCachedCloudGames: async () => null, clearCloudGameCoverCache() {}, listGames: async () => [], getGameCoverUrl: () => "",
     document: { querySelector: () => null }, console,
     ...replacements,
   };
@@ -604,6 +604,53 @@ async function storeCacheChecks() {
     response.resolve(oldPage);
     await pending;
     assert.equal(app.cloudGames.value.length, 0);
+    app.dispose();
+  });
+  await check("disk snapshot renders immediately while live store syncs in background", async () => {
+    const live = deferred();
+    const snapshotPage = { ...emptyPage, games: [{ gameKey: "snap-game", displayName: "Snapshot" }], totalCount: 1 };
+    const freshPage = { ...emptyPage, games: [{ gameKey: "live-game", displayName: "Fresh" }], totalCount: 1 };
+    const app = load("src/App.vue", ["loadStore", "cloudGames", "storeLoaded", "storeLoading", "storeSyncing"], {
+      getCachedCloudGames: async () => snapshotPage,
+      listCloudGames: () => live.promise,
+    });
+    const pending = app.loadStore(false, 1, "");
+    await flush();
+    assert.equal(app.storeLoaded.value, true);
+    assert.equal(app.storeLoading.value, false);
+    assert.equal(app.storeSyncing.value, true);
+    assert.equal(app.cloudGames.value[0].gameKey, "snap-game");
+    live.resolve(freshPage);
+    await pending;
+    assert.equal(app.storeSyncing.value, false);
+    assert.equal(app.cloudGames.value[0].gameKey, "live-game");
+    app.dispose();
+  });
+  await check("late disk snapshot cannot overwrite live data or survive account reset", async () => {
+    const snap = deferred();
+    const freshPage = { ...emptyPage, games: [{ gameKey: "live-game" }], totalCount: 1 };
+    const app = load("src/App.vue", ["loadStore", "cloudGames", "storeSyncing"], {
+      getCachedCloudGames: () => snap.promise,
+      listCloudGames: async () => freshPage,
+    });
+    await app.loadStore(false, 1, "");
+    snap.resolve({ ...emptyPage, games: [{ gameKey: "stale-snap" }], totalCount: 1 });
+    await flush();
+    assert.equal(app.cloudGames.value[0].gameKey, "live-game");
+    assert.equal(app.storeSyncing.value, false);
+    app.dispose();
+  });
+  await check("typing in store search does not flash full-screen loading during debounce", async () => {
+    const app = load("src/App.vue", ["activePage", "storeSearch", "storeLoading"], {
+      listCloudGames: async () => emptyPage,
+    });
+    app.activePage.value = "store";
+    app.storeSearch.value = "zelda";
+    await flush();
+    assert.equal(app.storeLoading.value, false);
+    app.clock.fire(280);
+    await flush();
+    assert.equal(app.storeLoading.value, false);
     app.dispose();
   });
 }

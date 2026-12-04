@@ -369,6 +369,7 @@ pub fn run() {
             commands::game_body_commands::delete_game_body_package,
             commands::game_body_commands::uninstall_game_body,
             commands::baidu_commands::get_baidu_status,
+            commands::baidu_commands::get_cached_cloud_games,
             commands::baidu_commands::list_cloud_games,
             commands::baidu_commands::get_cloud_game_cover,
             commands::baidu_commands::get_cloud_game_cover_path,

@@ -180,6 +180,24 @@ impl BaiduNetdiskClient {
         }
     }
 
+    /// 纯本地读取当前已授权百度账号的缓存作用域标识（不发起网络请求或 Token 刷新）。
+    /// 用于商店磁盘快照校验，确保切换账号或凭证后绝不命中旧账号快照。
+    pub(crate) fn local_store_cache_scope(app_data_dir: &Path) -> Option<String> {
+        let config = crate::repositories::BaiduConfigRepository::load(app_data_dir).ok()??;
+        let app_key = config.app_key.trim();
+        let secret_key = config.secret_key.trim();
+        if app_key.is_empty() || secret_key.is_empty() {
+            return None;
+        }
+        let config_id = Some(configuration_id(app_key, secret_key));
+        let authorization =
+            BaiduTokenRepository::load(app_data_dir, config_id.as_deref()).ok()??;
+        if authorization.configuration_id != config_id || authorization.token.is_none() {
+            return None;
+        }
+        Some(authorization.revision)
+    }
+
     pub(crate) fn remote_body_dir(game_key: &str) -> Result<String, String> {
         if !crate::domain::is_safe_path_segment(game_key) {
             return Err("gameKey 包含不支持的远程路径字符".into());

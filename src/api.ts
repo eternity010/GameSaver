@@ -255,8 +255,33 @@ export function getGameCoverPaths(): Promise<Record<string, string>> {
 }
 
 const cloudCoverRequests = new Map<string, { signature: string; promise: Promise<string | null> }>();
+const verifiedCloudCoverUrls = new Map<string, string>();
+const MAX_VERIFIED_CLOUD_COVERS = 300;
 const cloudCoverWaiters: (() => void)[] = [];
 let activeCloudCoverRequests = 0;
+
+export function getVerifiedCloudGameCoverUrl(gameKey: string): string | undefined {
+  return verifiedCloudCoverUrls.get(gameKey);
+}
+
+export function rememberCloudGameCoverUrl(gameKey: string, url: string): void {
+  if (verifiedCloudCoverUrls.has(gameKey)) {
+    verifiedCloudCoverUrls.delete(gameKey);
+  }
+  verifiedCloudCoverUrls.set(gameKey, url);
+  if (verifiedCloudCoverUrls.size > MAX_VERIFIED_CLOUD_COVERS) {
+    const oldest = verifiedCloudCoverUrls.keys().next().value;
+    if (oldest !== undefined) verifiedCloudCoverUrls.delete(oldest);
+  }
+}
+
+export function forgetCloudGameCoverUrl(gameKey: string): void {
+  verifiedCloudCoverUrls.delete(gameKey);
+}
+
+export function clearCloudGameCoverCache(): void {
+  verifiedCloudCoverUrls.clear();
+}
 
 async function requestCloudGameCover(gameKey: string, remoteCover: RemoteFile): Promise<string | null> {
   if (activeCloudCoverRequests >= 3) {
@@ -606,6 +631,14 @@ export interface CloudGamePage {
   totalPages: number;
   hasMore: boolean;
   cacheTtlMs?: number;
+}
+
+export function getCachedCloudGames(page = 1, pageSize = 9, search?: string): Promise<CloudGamePage | null> {
+  return invokeCommand<CloudGamePage | null>("get_cached_cloud_games", {
+    page,
+    pageSize,
+    search: search?.trim() || undefined,
+  });
 }
 
 export function listCloudGames(page = 1, pageSize = 9, search?: string, force = false): Promise<CloudGamePage> {
