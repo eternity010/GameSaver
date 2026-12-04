@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { AlertTriangle, ChevronLeft, ChevronRight, CloudDownload, CloudUpload, Gamepad2, HardDrive, Library, Plus, Settings, Search, ShieldCheck } from "@lucide/vue";
+import { AlertTriangle, CloudDownload, CloudUpload, Gamepad2, HardDrive, LayoutGrid, Library, Play, Plus, RefreshCw, Settings, Search, ShieldCheck } from "@lucide/vue";
 import { confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, restartAsAdmin } from "./api";
 import type { AppTask, ElevationStatus } from "./api";
 import type { CloudGamePage, CloudGameSummary, CloudGameVersion } from "./api";
@@ -96,9 +96,22 @@ const observedRemovalCommits = new Set<string>();
 
 const isActiveTask = (task: AppTask) => task.status === "pending" || task.status === "running";
 
-const activeTransferCount = computed(
-  () => tasks.value.filter((task) => isActiveTask(task) && taskPolicyOf(task).badge).length,
+const activeTransferTasks = computed(
+  () => tasks.value.filter((task) => isActiveTask(task) && taskPolicyOf(task).badge),
 );
+const activeTransferCount = computed(() => activeTransferTasks.value.length);
+const primaryTransferTask = computed(() => activeTransferTasks.value[0] ?? null);
+const primaryTransferLabel = computed(() => {
+  const task = primaryTransferTask.value;
+  if (!task) return "";
+  const matchedGame = task.gameUid
+    ? (games.value.find((g) => g.gameUid === task.gameUid)?.displayName
+      || cloudGames.value.find((g) => g.gameUid === task.gameUid)?.displayName)
+    : "";
+  const extra = activeTransferCount.value > 1 ? ` 等 ${activeTransferCount.value} 项` : "";
+  const action = task.message || taskPolicyOf(task).label;
+  return matchedGame ? `${matchedGame} · ${action}${extra}` : `${action}${extra}`;
+});
 
 // launch_game 的生命周期 == 整场游戏会话，所以它就是「该游戏是否在运行」在这个
 // 列表里现成的信号，与详情页的 runtime 同源（后端都会在会话结束时清掉）。
@@ -110,6 +123,7 @@ const runningGameUids = computed(
         .map((task) => task.gameUid as string),
     ),
 );
+const runningGameCount = computed(() => runningGameUids.value.size);
 
 // 自动同步是后台静默触发的，唯一的「响」就落在失败信号 + 传输中心的重试入口上。
 // 同一游戏可能堆着多条历史同步记录，只有「最近一条」才代表当前状态——否则一次
@@ -254,8 +268,12 @@ const libraryPageItems = computed(() => {
   return items;
 });
 
-const pageTitle = computed(() => activeView.value === "all" ? "游戏库" : "需要处理");
+const pageTitle = computed(() => activeView.value === "all" ? "全部游戏" : "需要处理");
 const readyGameCount = computed(() => games.value.filter((game) => gameStatusLabel(game) === "可启动").length);
+const attentionGameCount = computed(() => games.value.length - readyGameCount.value);
+const isLibrarySplit = computed(
+  () => activePage.value === "library" || (activePage.value === "detail" && Boolean(selectedGame.value)),
+);
 const libraryEmptyTitle = computed(() => {
   if (!games.value.length) return "还没有加入游戏";
   if (librarySearch.value.trim()) return "没有匹配的游戏";
@@ -691,6 +709,7 @@ function openGame(game: Game, detailError = "") {
   selectedGame.value = game;
   selectedGameError.value = detailError;
   activePage.value = "detail";
+  document.querySelector(".library-stage")?.scrollTo({ top: 0 });
 }
 
 function openStorage(from: "library" | "settings") {
@@ -955,157 +974,344 @@ async function finishAddGame(completedGame?: Game) {
 </script>
 
 <template>
-  <main class="app-shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <span class="brand-mark"><Gamepad2 :size="20" /></span>
-        <span>GameSaver</span>
-      </div>
-      <nav class="primary-nav" aria-label="主导航">
-        <button class="nav-item" :class="{ active: activePage === 'library' || activePage === 'storage' }" type="button" @click="activePage = 'library'"><Library :size="18" /><span>游戏库</span></button>
-        <button class="nav-item" :class="{ active: activePage === 'store' }" type="button" @click="openStore"><CloudDownload :size="18" /><span>游戏商店</span></button>
-        <button class="nav-item" :class="{ active: activePage === 'add' }" type="button" @click="openAddGame"><Plus :size="18" /><span>添加游戏</span></button>
-        <button class="nav-item" :class="{ active: activePage === 'transfers' }" type="button" @click="activePage = 'transfers'">
-          <CloudUpload :size="18" />
-          <span>传输中心</span>
-          <span v-if="activeTransferCount > 0" class="nav-badge">{{ activeTransferCount }}</span>
-          <span v-else-if="syncAttentionCount > 0" class="nav-badge nav-badge-alert" :title="`${syncAttentionCount} 个游戏的存档未能同步到网盘，可在传输中心重试`">{{ syncAttentionCount }}</span>
+  <main class="steam-shell">
+    <header class="steam-topbar">
+      <div class="steam-topbar-left">
+        <button class="steam-brand" type="button" title="回到游戏库" @click="activePage = 'library'">
+          <span class="steam-brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+              <path d="M86 71h57v36l20-13 20 13V76c18 5 31 20 36 40l12 44c5 20-6 36-23 36-11 0-19-5-28-14l-17-16c-4-4-8-6-14-6h-42c-6 0-10 2-14 6l-17 16c-9 9-17 14-28 14-17 0-28-16-23-36l12-44c7-28 24-45 49-45Z" fill="#8FC2FF"/>
+              <path d="M75 99h14v15h15v14H89v15H75v-15H60v-14h15Z" fill="#111E36"/>
+              <circle cx="170" cy="128" r="9.5" fill="#111E36"/>
+              <circle cx="196" cy="120" r="9.5" fill="#111E36"/>
+            </svg>
+          </span>
+          <span class="steam-brand-name">GameSaver</span>
         </button>
-      </nav>
-      <div class="sidebar-bottom">
-        <button class="nav-item" :class="{ active: activePage === 'settings' }" type="button" @click="activePage = 'settings'"><Settings :size="18" /><span>GameSaver 设置</span></button>
-        <span class="local-status"><i></i> 本地优先</span>
-      </div>
-    </aside>
 
-    <section class="content-area">
-      <div v-if="elevationStatus && !elevationStatus.isAdmin" class="admin-banner" role="status">
-        <div class="admin-banner-icon"><AlertTriangle :size="18" /></div>
-        <div class="admin-banner-copy"><strong>当前未以管理员模式运行</strong><span>ETW 存档学习和部分本体操作可能受限。重启后会弹出 Windows 权限确认。</span><small v-if="elevationError">{{ elevationError }}</small></div>
-        <button v-if="elevationStatus.canRestartAsAdmin" class="admin-restart-button" type="button" :disabled="elevationLoading" @click="restartWithAdmin"><ShieldCheck :size="16" />{{ elevationLoading ? "正在重启" : "管理员重启" }}</button>
-      </div>
-      <div v-else-if="elevationError" class="admin-banner admin-banner-error" role="alert"><div class="admin-banner-icon"><AlertTriangle :size="18" /></div><div class="admin-banner-copy"><strong>无法检测应用权限</strong><span>{{ elevationError }}</span></div></div>
-      <header v-if="activePage === 'library'" class="topbar">
-        <div>
-          <p class="breadcrumb">GameSaver <span>/</span> {{ pageTitle }}</p>
-          <h1>{{ pageTitle }}</h1>
-        </div>
-        <div class="library-header-actions">
-          <button class="secondary-button" type="button" @click="openStorage('library')"><HardDrive :size="16" />存储总览</button>
-          <label class="search-box">
-            <Search :size="17" />
-            <input v-model="librarySearch" type="search" placeholder="搜索游戏" aria-label="搜索游戏" />
-          </label>
-        </div>
-      </header>
-      <header v-else-if="activePage === 'store'" class="topbar">
-        <div>
-          <p class="breadcrumb">GameSaver <span>/</span> 游戏商店</p>
-          <h1>游戏商店</h1>
-        </div>
-        <label class="search-box">
-          <Search :size="17" />
-          <input v-model="storeSearch" type="search" placeholder="搜索云端游戏" aria-label="搜索云端游戏" />
-        </label>
-      </header>
-
-      <AddGameWizard v-if="activePage === 'add'" :game-uid="pendingSetupUid" @pending="pendingSetupUid = $event" @back="leaveAddGame" @completed="finishAddGame" />
-      <GameDetailPage v-else-if="activePage === 'detail' && selectedGame" :key="selectedGame.gameUid" :game="selectedGame" :cover-url="selectedGame ? coverUrls[selectedGame.gameUid] : ''" :initial-error="selectedGameError" :pending-cover-capture="pendingCoverCapture" @back="activePage = detailBackPage" @settings="activePage = 'settings'" @resume-setup="resumeGameSetup(selectedGame.gameUid)" @find-in-store="findGameInStore(selectedGame)" @refresh="loadGames(true)" @capture-handled="finishPendingCoverCapture" />
-      <GameStorePage v-else-if="activePage === 'store'" :games="cloudGames" :pending-store-upload-keys="pendingStoreUploadKeys" :search="storeSearch" :loading="storeLoading" :load-error="storeError" :install-uid="cloudInstallUid" :install-progress="cloudInstallProgress" :install-message="cloudInstallMessage" :install-error="cloudInstallError" :install-notice="cloudInstallNotice" :feedback-game-key="cloudFeedbackGameKey" :page="storePage" :page-size="STORE_PAGE_SIZE" :total-count="storeTotalCount" :total-pages="storeTotalPages" :has-more="storeHasMore" @install="installAndLaunch" @delete-version="deleteCloudVersion" @retry="refreshStore" @refresh="refreshStore" @page-change="changeStorePage" />
-      <TransferCenter v-else-if="activePage === 'transfers'" :games="games" :cloud-games="cloudGames" />
-      <PlatformSettings v-else-if="activePage === 'settings'" @storage="openStorage('settings')" />
-      <LibraryStoragePage v-else-if="activePage === 'storage'" @back="activePage = storageBackPage" @open-game="openStorageGame" />
-
-      <template v-else-if="activePage === 'library'">
-      <div class="library-toolbar" role="tablist" aria-label="游戏库视图">
-        <button v-for="view in ([['all', '可启动'], ['attention', '需要处理']] as const)" :key="view[0]" class="view-tab" :class="{ active: activeView === view[0] }" type="button" @click="activeView = view[0]">{{ view[1] }}</button>
-        <span v-if="filteredGames.length" class="library-count">{{ filteredGames.length }} 个游戏</span>
-        <span v-if="refreshing" class="library-refreshing" role="status"><span class="loader loader-inline"></span>正在刷新</span>
-
-        <div class="library-sort">
-          <label for="library-sort-select" class="sort-label">排序：</label>
-          <select id="library-sort-select" v-model="activeSort" class="sort-select" aria-label="游戏排序方式">
-            <option value="activity">最近活跃（游玩/添加）</option>
-            <option value="last_played">最近游玩优先</option>
-            <option value="newest_added">最新添加优先</option>
-            <option value="name_asc">游戏名称 (A-Z)</option>
-            <option value="oldest_added">最早添加优先</option>
-          </select>
-        </div>
-
-        <button class="refresh-button" type="button" :disabled="loading" @click="loadGames(true)">{{ loading ? "刷新中" : "刷新" }}</button>
+        <nav class="steam-primary-nav" aria-label="主导航">
+          <button class="steam-nav-tab" :class="{ active: activePage === 'library' || activePage === 'detail' }" type="button" @click="activePage = 'library'">
+            <Library :size="17" />
+            <span>游戏库</span>
+          </button>
+          <button class="steam-nav-tab" :class="{ active: activePage === 'store' }" type="button" @click="openStore">
+            <CloudDownload :size="17" />
+            <span>游戏商店</span>
+          </button>
+        </nav>
       </div>
 
-      <div v-if="loading && !gamesLoaded" class="state-panel"><span class="loader"></span><strong>正在加载游戏库</strong></div>
-      <div v-else-if="error && !gamesLoaded" class="state-panel error-state"><strong>游戏库加载失败</strong><p>{{ error }}</p><button type="button" @click="loadGames(true)">重试</button></div>
-      <div v-else>
-        <div v-if="refreshingError" class="library-refresh-error" role="alert"><AlertTriangle :size="16" /><span>{{ error }}</span><button type="button" @click="loadGames(true)">重试</button></div>
-        <div v-if="!filteredGames.length" class="state-panel empty-state"><div class="empty-icon"><Gamepad2 :size="28" /></div><strong>{{ libraryEmptyTitle }}</strong><p>{{ libraryEmptyDescription }}</p><button v-if="!games.length || activeView === 'all'" class="primary-button" type="button" @click="openAddGame"><Plus :size="17" /> 添加游戏</button><button v-else-if="activeView === 'attention' && readyGameCount > 0" type="button" @click="activeView = 'all'">查看可启动游戏</button></div>
-        <div v-else class="game-grid">
-        <article v-for="game in pagedGames" :key="game.gameUid" class="game-card" tabindex="0" @click="openGame(game)" @keyup.enter="openGame(game)">
-          <div class="game-card-cover">
-            <img v-if="coverUrls[game.gameUid]" :src="coverUrls[game.gameUid]" :alt="`${game.displayName} 封面`" loading="lazy" @error="delete coverUrls[game.gameUid]" />
-            <div v-else class="cover-placeholder"><Gamepad2 :size="34" /></div>
+      <div class="steam-topbar-right">
+        <button
+          v-if="elevationStatus && !elevationStatus.isAdmin && elevationStatus.canRestartAsAdmin"
+          class="steam-admin-chip"
+          type="button"
+          :disabled="elevationLoading"
+          title="当前未以管理员模式运行，ETW 存档学习和部分本体操作可能受限。点击以管理员权限重启。"
+          @click="restartWithAdmin"
+        >
+          <ShieldCheck :size="14" />
+          <span>{{ elevationLoading ? "正在提权重启..." : "非管理员 · 提权重启" }}</span>
+        </button>
+        <span
+          v-else-if="elevationStatus && !elevationStatus.isAdmin"
+          class="steam-admin-chip"
+          title="当前未以管理员模式运行，ETW 存档学习和部分本体操作可能受限。"
+        >
+          <AlertTriangle :size="14" />
+          <span>非管理员模式</span>
+        </span>
+
+        <button
+          class="steam-util-button"
+          :class="{ active: activePage === 'storage' }"
+          type="button"
+          title="查看游戏库存储空间占用"
+          @click="openStorage('library')"
+        >
+          <HardDrive :size="16" />
+          <span>存储</span>
+        </button>
+        <button
+          class="steam-util-button"
+          :class="{ active: activePage === 'settings' }"
+          type="button"
+          title="GameSaver 平台设置"
+          @click="activePage = 'settings'"
+        >
+          <Settings :size="16" />
+          <span>设置</span>
+        </button>
+      </div>
+    </header>
+
+    <section class="content-area steam-viewport" :class="{ 'is-library-split': isLibrarySplit }">
+      <div v-if="isLibrarySplit" class="library-split">
+        <aside class="library-rail" aria-label="游戏列表">
+          <div class="rail-top">
+            <button
+              class="rail-home-button"
+              :class="{ active: activePage === 'library' }"
+              type="button"
+              @click="activePage = 'library'"
+            >
+              <LayoutGrid :size="16" />
+              <span>游戏库主页</span>
+              <span class="rail-home-count">{{ games.length }}</span>
+            </button>
+
+            <label class="rail-search">
+              <Search :size="14" />
+              <input v-model="librarySearch" type="search" placeholder="筛选游戏..." aria-label="搜索游戏" />
+            </label>
+
+            <div class="rail-filter-row">
+              <div class="rail-segment" role="tablist" aria-label="游戏库视图">
+                <button
+                  class="rail-segment-btn"
+                  :class="{ active: activeView === 'all' }"
+                  type="button"
+                  role="tab"
+                  :aria-selected="activeView === 'all'"
+                  @click="activeView = 'all'"
+                >
+                  可启动 {{ readyGameCount }}
+                </button>
+                <button
+                  class="rail-segment-btn"
+                  :class="{ active: activeView === 'attention' }"
+                  type="button"
+                  role="tab"
+                  :aria-selected="activeView === 'attention'"
+                  @click="activeView = 'attention'"
+                >
+                  <i v-if="attentionGameCount > 0" class="rail-segment-dot" aria-hidden="true"></i>
+                  需处理 {{ attentionGameCount }}
+                </button>
+              </div>
+              <button
+                class="rail-refresh-btn"
+                type="button"
+                :disabled="loading"
+                title="刷新游戏库"
+                aria-label="刷新游戏库"
+                @click="loadGames(true)"
+              >
+                <RefreshCw :size="14" :class="{ spin: loading }" />
+              </button>
+            </div>
           </div>
-          <div class="game-card-body">
-            <div>
-              <h2>{{ game.displayName }}</h2>
-              <div class="game-card-status">
-                <span class="status-label">{{ gameStatusLabel(game) }}</span>
-                <span v-if="game.lifecycle === 'active' && !game.saveProfileId" class="status-label status-label-unprotected">未启用存档保护</span>
-                <span v-if="needsStoreUpload(game)" class="store-upload-badge">待上传商店</span>
-                <span v-if="unsyncedGameUids.has(game.gameUid)" class="status-label status-label-warn" title="最近一次自动同步存档失败，可在传输中心重试">存档未同步</span>
+
+          <div class="rail-list-wrap">
+            <div v-if="loading && !gamesLoaded" class="rail-empty">正在读取游戏...</div>
+            <div v-else-if="!filteredGames.length" class="rail-empty">{{ libraryEmptyTitle }}</div>
+            <ul v-else class="rail-list">
+              <li v-for="game in filteredGames" :key="game.gameUid">
+                <button
+                  class="rail-item"
+                  :class="{
+                    selected: activePage === 'detail' && selectedGame?.gameUid === game.gameUid,
+                    'is-running': runningGameUids.has(game.gameUid),
+                  }"
+                  type="button"
+                  :title="game.displayName"
+                  @click="openGame(game)"
+                >
+                  <span class="rail-item-thumb">
+                    <img
+                      v-if="coverUrls[game.gameUid]"
+                      :src="coverUrls[game.gameUid]"
+                      :alt="`${game.displayName} 缩略图`"
+                      loading="lazy"
+                      @error="delete coverUrls[game.gameUid]"
+                    />
+                    <Gamepad2 v-else :size="13" />
+                  </span>
+                  <span class="rail-item-title">{{ game.displayName }}</span>
+                  <span class="rail-item-indicators">
+                    <i v-if="runningGameUids.has(game.gameUid)" class="rail-dot rail-dot-running" title="运行中"></i>
+                    <i v-if="unsyncedGameUids.has(game.gameUid)" class="rail-dot rail-dot-danger" title="存档未同步"></i>
+                    <i v-else-if="needsStoreUpload(game)" class="rail-dot rail-dot-warn" title="待上传商店"></i>
+                    <i v-else-if="gameStatusLabel(game) !== '可启动'" class="rail-dot rail-dot-warn" :title="gameStatusLabel(game)"></i>
+                  </span>
+                </button>
+              </li>
+            </ul>
+          </div>
+        </aside>
+
+        <div class="library-stage">
+          <div v-if="elevationError" class="admin-banner admin-banner-error" role="alert"><div class="admin-banner-icon"><AlertTriangle :size="18" /></div><div class="admin-banner-copy"><strong>应用权限检测或重启失败</strong><span>{{ elevationError }}</span></div></div>
+
+          <GameDetailPage
+            v-if="activePage === 'detail' && selectedGame"
+            :key="selectedGame.gameUid"
+            :game="selectedGame"
+            :cover-url="selectedGame ? coverUrls[selectedGame.gameUid] : ''"
+            :initial-error="selectedGameError"
+            :pending-cover-capture="pendingCoverCapture"
+            @back="activePage = detailBackPage"
+            @settings="activePage = 'settings'"
+            @resume-setup="resumeGameSetup(selectedGame.gameUid)"
+            @find-in-store="findGameInStore(selectedGame)"
+            @refresh="loadGames(true)"
+            @capture-handled="finishPendingCoverCapture"
+          />
+
+          <div v-else class="library-home page-enter">
+            <header class="shelf-header">
+              <div class="shelf-heading">
+                <h1>{{ pageTitle }}</h1>
+                <span class="shelf-count-pill">{{ filteredGames.length }} 款</span>
+                <span v-if="refreshing" class="library-refreshing" role="status"><span class="loader loader-inline"></span>正在刷新</span>
+              </div>
+
+              <div class="shelf-controls">
+                <div class="shelf-sort">
+                  <label for="library-sort-select" class="sort-label">排序</label>
+                  <select id="library-sort-select" v-model="activeSort" class="sort-select" aria-label="游戏排序方式">
+                    <option value="activity">最近活跃（游玩/添加）</option>
+                    <option value="last_played">最近游玩优先</option>
+                    <option value="newest_added">最新添加优先</option>
+                    <option value="name_asc">游戏名称 (A-Z)</option>
+                    <option value="oldest_added">最早添加优先</option>
+                  </select>
+                </div>
+              </div>
+            </header>
+
+            <div v-if="loading && !gamesLoaded" class="state-panel"><span class="loader"></span><strong>正在加载游戏库</strong></div>
+            <div v-else-if="error && !gamesLoaded" class="state-panel error-state"><strong>游戏库加载失败</strong><p>{{ error }}</p><button type="button" @click="loadGames(true)">重试</button></div>
+            <div v-else>
+              <div v-if="refreshingError" class="library-refresh-error" role="alert"><AlertTriangle :size="16" /><span>{{ error }}</span><button type="button" @click="loadGames(true)">重试</button></div>
+              <div v-if="!filteredGames.length" class="state-panel empty-state">
+                <div class="empty-icon"><Gamepad2 :size="28" /></div>
+                <strong>{{ libraryEmptyTitle }}</strong>
+                <p>{{ libraryEmptyDescription }}</p>
+                <button v-if="!games.length || activeView === 'all'" class="primary-button" type="button" @click="openAddGame"><Plus :size="17" /> 添加游戏</button>
+                <button v-else-if="activeView === 'attention' && readyGameCount > 0" type="button" @click="activeView = 'all'">查看可启动游戏</button>
+              </div>
+              <div v-else class="steam-game-grid">
+                <article
+                  v-for="game in filteredGames"
+                  :key="game.gameUid"
+                  class="steam-game-card"
+                  :class="{ 'is-running': runningGameUids.has(game.gameUid) }"
+                  tabindex="0"
+                  @click="openGame(game)"
+                  @keyup.enter="openGame(game)"
+                >
+                  <div class="steam-card-cover">
+                    <img
+                      v-if="coverUrls[game.gameUid]"
+                      :src="coverUrls[game.gameUid]"
+                      :alt="`${game.displayName} 封面`"
+                      loading="lazy"
+                      @error="delete coverUrls[game.gameUid]"
+                    />
+                    <div v-else class="cover-placeholder"><Gamepad2 :size="34" /></div>
+                    <div
+                      v-if="runningGameUids.has(game.gameUid) || needsStoreUpload(game) || unsyncedGameUids.has(game.gameUid)"
+                      class="steam-card-badges"
+                    >
+                      <span v-if="runningGameUids.has(game.gameUid)" class="cover-pill cover-pill-running"><i></i>运行中</span>
+                      <span v-if="needsStoreUpload(game)" class="cover-pill cover-pill-upload">待上传商店</span>
+                      <span v-if="unsyncedGameUids.has(game.gameUid)" class="cover-pill cover-pill-warn" title="最近一次自动同步存档失败，可在传输中心重试">存档未同步</span>
+                    </div>
+                  </div>
+                  <div class="steam-card-body">
+                    <h2 class="steam-card-title" :title="game.displayName">{{ game.displayName }}</h2>
+                    <div class="steam-card-footer">
+                      <div class="steam-card-meta">
+                        <span class="steam-card-status" :class="{ 'is-attention': gameStatusLabel(game) !== '可启动' }">{{ gameStatusLabel(game) }}</span>
+                        <span v-if="game.lifecycle === 'active' && !game.saveProfileId" class="steam-card-sub is-unprotected">· 未保护</span>
+                      </div>
+                      <button
+                        v-if="activeView === 'attention' && !runningGameUids.has(game.gameUid)"
+                        class="steam-card-play is-manage"
+                        type="button"
+                        @click.stop="openGame(game)"
+                        @keyup.enter.stop
+                      >
+                        处理
+                      </button>
+                      <button
+                        v-else
+                        class="steam-card-play"
+                        type="button"
+                        :disabled="runningGameUids.has(game.gameUid)"
+                        @click.stop="quickLaunch(game)"
+                        @keyup.enter.stop
+                      >
+                        <Play v-if="!runningGameUids.has(game.gameUid)" :size="12" />
+                        <span>{{ runningGameUids.has(game.gameUid) ? "运行中" : "启动" }}</span>
+                      </button>
+                    </div>
+                  </div>
+                </article>
               </div>
             </div>
-            <button v-if="activeView === 'attention' && !runningGameUids.has(game.gameUid)" class="launch-button" type="button" @click.stop="openGame(game)" @keyup.enter.stop>处理</button>
-            <button v-else class="launch-button" type="button" :disabled="runningGameUids.has(game.gameUid)" @click.stop="quickLaunch(game)" @keyup.enter.stop>{{ runningGameUids.has(game.gameUid) ? "运行中" : "启动" }}</button>
           </div>
-        </article>
-      </div>
-      <nav v-if="filteredGames.length" class="library-pagination" aria-label="游戏库分页">
-        <button
-          class="pagination-btn"
-          type="button"
-          :disabled="libraryPage <= 1"
-          title="上一页"
-          aria-label="上一页"
-          @click="changeLibraryPage(libraryPage - 1)"
-        >
-          <ChevronLeft :size="18" />
-        </button>
-        <div class="pagination-pages">
-          <template v-for="(item, idx) in libraryPageItems" :key="idx">
-            <span v-if="item === '...'" class="pagination-ellipsis">…</span>
-            <button
-              v-else
-              type="button"
-              class="pagination-num"
-              :class="{ active: item === libraryPage }"
-              :disabled="item === libraryPage"
-              :title="`前往第 ${item} 页`"
-              @click="changeLibraryPage(Number(item))"
-            >
-              {{ item }}
-            </button>
-          </template>
         </div>
-        <button
-          class="pagination-btn"
-          type="button"
-          :disabled="libraryPage >= libraryPageCount"
-          title="下一页"
-          aria-label="下一页"
-          @click="changeLibraryPage(libraryPage + 1)"
-        >
-          <ChevronRight :size="18" />
-        </button>
-        <span class="pagination-summary">
-          第 {{ libraryPage }} / {{ libraryPageCount }} 页（共 {{ filteredGames.length }} 项）
-        </span>
-      </nav>
       </div>
+
+      <template v-else>
+        <div v-if="elevationError" class="admin-banner admin-banner-error" role="alert"><div class="admin-banner-icon"><AlertTriangle :size="18" /></div><div class="admin-banner-copy"><strong>应用权限检测或重启失败</strong><span>{{ elevationError }}</span></div></div>
+        <header v-if="activePage === 'store'" class="topbar">
+          <div>
+            <p class="breadcrumb">GameSaver <span>/</span> 游戏商店</p>
+            <h1>游戏商店</h1>
+          </div>
+          <label class="search-box">
+            <Search :size="17" />
+            <input v-model="storeSearch" type="search" placeholder="搜索云端游戏" aria-label="搜索云端游戏" />
+          </label>
+        </header>
+
+        <AddGameWizard v-if="activePage === 'add'" :game-uid="pendingSetupUid" @pending="pendingSetupUid = $event" @back="leaveAddGame" @completed="finishAddGame" />
+        <GameStorePage v-else-if="activePage === 'store'" :games="cloudGames" :pending-store-upload-keys="pendingStoreUploadKeys" :search="storeSearch" :loading="storeLoading" :load-error="storeError" :install-uid="cloudInstallUid" :install-progress="cloudInstallProgress" :install-message="cloudInstallMessage" :install-error="cloudInstallError" :install-notice="cloudInstallNotice" :feedback-game-key="cloudFeedbackGameKey" :page="storePage" :page-size="STORE_PAGE_SIZE" :total-count="storeTotalCount" :total-pages="storeTotalPages" :has-more="storeHasMore" @install="installAndLaunch" @delete-version="deleteCloudVersion" @retry="refreshStore" @refresh="refreshStore" @page-change="changeStorePage" />
+        <TransferCenter v-else-if="activePage === 'transfers'" :games="games" :cloud-games="cloudGames" />
+        <PlatformSettings v-else-if="activePage === 'settings'" @storage="openStorage('settings')" />
+        <LibraryStoragePage v-else-if="activePage === 'storage'" @back="activePage = storageBackPage" @open-game="openStorageGame" />
       </template>
     </section>
+
+    <footer class="steam-footer">
+      <div class="steam-footer-left">
+        <button class="steam-add-button" :class="{ active: activePage === 'add' }" type="button" @click="openAddGame">
+          <Plus :size="16" />
+          <span>添加游戏</span>
+        </button>
+      </div>
+
+      <button
+        class="steam-transfer-bar"
+        :class="{ active: activePage === 'transfers', 'is-busy': activeTransferCount > 0, 'has-alert': activeTransferCount === 0 && syncAttentionCount > 0 }"
+        type="button"
+        title="打开下载与传输中心"
+        @click="activePage = 'transfers'"
+      >
+        <CloudUpload :size="15" />
+        <template v-if="primaryTransferTask">
+          <span class="steam-transfer-bar-text">{{ primaryTransferLabel }}</span>
+          <span class="steam-transfer-bar-track" aria-hidden="true">
+            <span :style="{ width: `${primaryTransferTask.progress}%` }"></span>
+          </span>
+          <span class="steam-transfer-bar-pct">{{ primaryTransferTask.progress }}%</span>
+        </template>
+        <template v-else-if="syncAttentionCount > 0">
+          <span class="steam-transfer-bar-text">{{ syncAttentionCount }} 个游戏存档未能同步到网盘 · 点击处理</span>
+        </template>
+        <template v-else>
+          <span class="steam-transfer-bar-text">下载与传输</span>
+        </template>
+      </button>
+
+      <div class="steam-footer-right">
+        <span v-if="runningGameCount > 0" class="steam-running-pill"><i></i>{{ runningGameCount }} 个游戏运行中</span>
+        <span class="steam-status-pill"><i></i>本地优先</span>
+      </div>
+    </footer>
   </main>
 </template>
 

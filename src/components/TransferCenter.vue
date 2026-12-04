@@ -45,7 +45,18 @@ const transferTasks = computed(() => {
 
 const activeCount = computed(() => allTransferTasks.value.filter(isActive).length);
 const failedCount = computed(() => allTransferTasks.value.filter((task) => task.status === "failed" || task.status === "interrupted").length);
+const successCount = computed(() => allTransferTasks.value.filter((task) => task.status === "success").length);
 const finishedTransferTasks = computed(() => allTransferTasks.value.filter((task) => !isActive(task)));
+const activeDisplayTasks = computed(() => transferTasks.value.filter(isActive));
+const historyDisplayTasks = computed(() => transferTasks.value.filter((task) => !isActive(task)));
+const filterOptions = computed(() => [
+  { key: "all" as const, label: "全部", count: allTransferTasks.value.length },
+  { key: "active" as const, label: "进行中", count: activeCount.value },
+  { key: "success" as const, label: "已完成", count: successCount.value },
+  { key: "failed" as const, label: "失败", count: allTransferTasks.value.filter((t) => t.status === "failed").length },
+  { key: "interrupted" as const, label: "异常中断", count: allTransferTasks.value.filter((t) => t.status === "interrupted").length },
+  { key: "cancelled" as const, label: "已取消", count: allTransferTasks.value.filter((t) => t.status === "cancelled").length },
+]);
 
 async function cancel(task: AppTask) {
   // 不可取消的任务不提供入口（见 `taskPolicyOf`），这里再兜一次，避免误触。
@@ -262,36 +273,130 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="transfer-page page-enter">
-    <header class="transfer-header">
-      <div>
-        <p class="eyebrow">后台任务</p>
-        <h1>传输中心</h1>
-        <p>管理游戏本体传输、云存档同步与游戏会话，离开游戏详情页后任务也会继续显示。</p>
+  <section class="downloads-page page-enter">
+    <header class="downloads-hero">
+      <div class="downloads-hero-copy">
+        <p class="eyebrow">下载与后台任务</p>
+        <h1>下载与传输</h1>
+        <p>实时追踪游戏本体下载、上传、云存档同步与游戏会话，离开页面后也会在底部状态栏持续显示。</p>
       </div>
-      <div class="transfer-header-side"><div class="transfer-count"><strong>{{ activeCount }}</strong><span>进行中</span></div><button class="icon-button" type="button" title="刷新任务列表" aria-label="刷新任务列表" :disabled="loading || !!deleting" @click="refresh"><RefreshCw :size="17" /></button></div>
+      <div class="downloads-hero-right">
+        <div class="downloads-metrics">
+          <div class="downloads-metric is-active">
+            <strong>{{ activeCount }}</strong>
+            <span>进行中</span>
+          </div>
+          <div class="downloads-metric" :class="{ 'is-alert': failedCount > 0 }">
+            <strong>{{ failedCount }}</strong>
+            <span>需关注</span>
+          </div>
+          <div class="downloads-metric is-done">
+            <strong>{{ successCount }}</strong>
+            <span>已完成</span>
+          </div>
+        </div>
+        <button class="icon-button" type="button" title="刷新任务列表" aria-label="刷新任务列表" :disabled="loading || !!deleting" @click="refresh">
+          <RefreshCw :size="17" :class="{ spin: loading }" />
+        </button>
+      </div>
     </header>
 
     <div v-if="loading" class="state-panel transfer-state"><span class="loader"></span><strong>正在读取传输任务</strong></div>
     <div v-else-if="error && !transferTasks.length" class="state-panel error-state"><XCircle :size="25" /><strong>传输任务读取失败</strong><p>{{ error }}</p><button type="button" @click="refresh">重试</button></div>
     <template v-else>
       <p v-if="error" class="error-message" role="alert">{{ error }}</p>
-      <div v-if="allTransferTasks.length" class="transfer-toolbar">
-        <div class="transfer-filters">
-          <label>状态<select v-model="statusFilter"><option value="all">全部任务</option><option value="active">进行中</option><option value="success">已完成</option><option value="failed">失败</option><option value="interrupted">异常中断</option><option value="cancelled">已取消</option></select></label>
-          <label>排序<select v-model="sortMode"><option value="newest">最新创建</option><option value="oldest">最早创建</option><option value="status">按状态</option><option value="game">按游戏</option></select></label>
+
+      <div v-if="allTransferTasks.length" class="downloads-toolbar">
+        <div class="downloads-filter-pills" role="tablist" aria-label="任务状态筛选">
+          <button
+            v-for="opt in filterOptions"
+            :key="opt.key"
+            class="filter-pill-btn"
+            :class="{ active: statusFilter === opt.key }"
+            type="button"
+            role="tab"
+            :aria-selected="statusFilter === opt.key"
+            @click="statusFilter = opt.key"
+          >
+            <span>{{ opt.label }}</span>
+            <span v-if="opt.count > 0 || opt.key === 'all'" class="filter-pill-count">{{ opt.count }}</span>
+          </button>
         </div>
-        <div class="transfer-toolbar-actions"><span v-if="failedCount" class="transfer-alert-count">{{ failedCount }} 条需关注</span><button class="secondary-button compact-button" type="button" :disabled="!finishedTransferTasks.length || deleting === 'all'" title="删除全部已结束的传输记录" @click="clearFinished"><LoaderCircle v-if="deleting === 'all'" :size="15" class="spin" /><Trash2 v-else :size="15" />清理已结束</button></div>
+
+        <div class="downloads-toolbar-right">
+          <select v-model="sortMode" class="sort-select" aria-label="任务排序方式">
+            <option value="newest">最新创建</option>
+            <option value="oldest">最早创建</option>
+            <option value="status">按状态</option>
+            <option value="game">按游戏</option>
+          </select>
+          <button class="secondary-button compact-button" type="button" :disabled="!finishedTransferTasks.length || deleting === 'all'" title="删除全部已结束的传输记录" @click="clearFinished">
+            <LoaderCircle v-if="deleting === 'all'" :size="14" class="spin" />
+            <Trash2 v-else :size="14" />清理已结束
+          </button>
+        </div>
       </div>
-      <div v-if="!transferTasks.length" class="state-panel empty-state transfer-state"><div class="empty-icon"><CloudUpload :size="28" /></div><strong>{{ allTransferTasks.length ? "没有符合条件的任务" : "还没有传输任务" }}</strong><p>{{ allTransferTasks.length ? "可以切换状态筛选或清除筛选条件。" : "上传/下载游戏本体包、游戏退出后自动同步存档，或启动游戏时，任务会显示在这里。" }}</p></div>
-      <div v-else class="transfer-list">
-        <article v-for="task in transferTasks" :key="task.taskId" class="transfer-card" :class="`transfer-${task.status}`">
-          <div class="transfer-icon"><component :is="taskIcon(task)" :size="20" /></div>
-          <div class="transfer-copy"><div class="transfer-title"><strong>{{ taskTitle(task) }}</strong><span>{{ statusLabel(task.status) }}</span></div><p>{{ gameName(task.gameUid) }}</p><small>{{ task.message }} · {{ formatTaskTime(task.createdAt) }}</small><p v-if="task.status === 'failed' || task.status === 'interrupted'" class="transfer-error">{{ formatError(task) }}</p></div>
-          <div class="transfer-progress"><strong>{{ isSessionTask(task) ? "运行中" : `${task.progress}%` }}</strong><div v-if="!isSessionTask(task)" class="progress-track"><span :style="{ width: `${task.progress}%` }"></span></div></div>
-          <div class="transfer-card-actions"><button v-if="isActive(task) && taskPolicyOf(task).cancellable" class="secondary-button compact-button" type="button" :disabled="cancelling === task.taskId" @click="cancel(task)"><LoaderCircle v-if="cancelling === task.taskId" :size="15" class="spin" /><XCircle v-else :size="15" />取消</button><span v-else-if="isActive(task)" class="transfer-locked" title="该任务在完成前无法安全取消：中途放弃会留下不一致的状态">不可取消</span><button v-else-if="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') && task.retry" class="secondary-button compact-button" type="button" :disabled="!!retrying" @click="retry(task)"><LoaderCircle v-if="retrying === task.taskId" :size="15" class="spin" /><component :is="retryIcon(task)" v-else :size="15" />重试</button><CheckCircle2 v-if="task.status === 'success'" class="transfer-success-icon" :size="20" /><button v-if="!isActive(task)" class="icon-button danger-button" type="button" :disabled="deleting === task.taskId || deleting === 'all'" title="删除任务记录" aria-label="删除任务记录" @click="removeTask(task)"><LoaderCircle v-if="deleting === task.taskId" :size="15" class="spin" /><Trash2 v-else :size="15" /></button></div>
-        </article>
+
+      <div v-if="!transferTasks.length" class="state-panel empty-state transfer-state">
+        <div class="empty-icon"><CloudUpload :size="28" /></div>
+        <strong>{{ allTransferTasks.length ? "没有符合条件的任务" : "还没有下载或传输任务" }}</strong>
+        <p>{{ allTransferTasks.length ? "可以切换上方状态筛选查看其他任务。" : "从游戏商店下载游戏、上传本体包或退出游戏自动同步存档时，任务会实时显示在这里。" }}</p>
       </div>
+
+      <template v-else>
+        <section v-if="activeDisplayTasks.length" class="downloads-section">
+          <h2 class="downloads-section-title">正在进行 <span>{{ activeDisplayTasks.length }}</span></h2>
+          <article v-for="task in activeDisplayTasks" :key="task.taskId" class="download-card" :class="`transfer-${task.status}`">
+            <div class="transfer-icon"><component :is="taskIcon(task)" :size="20" /></div>
+            <div class="transfer-copy">
+              <div class="transfer-title"><strong>{{ taskTitle(task) }}</strong><span>{{ statusLabel(task.status) }}</span></div>
+              <p>{{ gameName(task.gameUid) }}</p>
+              <small>{{ task.message }} · {{ formatTaskTime(task.createdAt) }}</small>
+            </div>
+            <div class="transfer-progress">
+              <strong class="download-card-progress-big">{{ isSessionTask(task) ? "运行中" : `${task.progress}%` }}</strong>
+              <div v-if="!isSessionTask(task)" class="progress-track"><span :style="{ width: `${task.progress}%` }"></span></div>
+            </div>
+            <div class="transfer-card-actions">
+              <button v-if="taskPolicyOf(task).cancellable" class="secondary-button compact-button" type="button" :disabled="cancelling === task.taskId" @click="cancel(task)">
+                <LoaderCircle v-if="cancelling === task.taskId" :size="15" class="spin" />
+                <XCircle v-else :size="15" />取消
+              </button>
+              <span v-else class="transfer-locked" title="该任务在完成前无法安全取消：中途放弃会留下不一致的状态">不可取消</span>
+            </div>
+          </article>
+        </section>
+
+        <section v-if="historyDisplayTasks.length" class="downloads-section">
+          <h2 v-if="activeDisplayTasks.length || statusFilter === 'all'" class="downloads-section-title">
+            历史记录 <span>{{ historyDisplayTasks.length }}</span>
+          </h2>
+          <article v-for="task in historyDisplayTasks" :key="task.taskId" class="download-card" :class="`transfer-${task.status}`">
+            <div class="transfer-icon"><component :is="taskIcon(task)" :size="20" /></div>
+            <div class="transfer-copy">
+              <div class="transfer-title"><strong>{{ taskTitle(task) }}</strong><span>{{ statusLabel(task.status) }}</span></div>
+              <p>{{ gameName(task.gameUid) }}</p>
+              <small>{{ task.message }} · {{ formatTaskTime(task.createdAt) }}</small>
+              <p v-if="task.status === 'failed' || task.status === 'interrupted'" class="transfer-error">{{ formatError(task) }}</p>
+            </div>
+            <div class="transfer-progress">
+              <strong>{{ isSessionTask(task) ? "已结束" : `${task.progress}%` }}</strong>
+              <div v-if="!isSessionTask(task)" class="progress-track"><span :style="{ width: `${task.progress}%` }"></span></div>
+            </div>
+            <div class="transfer-card-actions">
+              <button v-if="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') && task.retry" class="secondary-button compact-button" type="button" :disabled="!!retrying" @click="retry(task)">
+                <LoaderCircle v-if="retrying === task.taskId" :size="15" class="spin" />
+                <component :is="retryIcon(task)" v-else :size="15" />重试
+              </button>
+              <CheckCircle2 v-if="task.status === 'success'" class="transfer-success-icon" :size="20" />
+              <button class="icon-button danger-button" type="button" :disabled="deleting === task.taskId || deleting === 'all'" title="删除任务记录" aria-label="删除任务记录" @click="removeTask(task)">
+                <LoaderCircle v-if="deleting === task.taskId" :size="15" class="spin" />
+                <Trash2 v-else :size="15" />
+              </button>
+            </div>
+          </article>
+        </section>
+      </template>
     </template>
   </section>
 </template>

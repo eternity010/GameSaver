@@ -209,22 +209,20 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="store-page page-enter">
-    <header class="store-header">
-      <div>
-        <p>从云端下载游戏本体，安装完成后它会出现在游戏库。</p>
-      </div>
-      <div class="store-header-actions">
-        <div class="store-count">
-          <CloudUpload :size="18" />
-          <span v-if="search.trim()">搜索结果：{{ totalCount }} 个云端游戏 · 第 {{ page }} / {{ totalPages }} 页</span>
-          <span v-else>共 {{ totalCount }} 个云端游戏 · 第 {{ page }} / {{ totalPages }} 页</span>
+  <section class="steam-store-page page-enter">
+    <div class="steam-store-bar">
+      <p class="steam-store-lead">从百度网盘下载游戏本体包，安装完成后自动加入本地游戏库。</p>
+      <div class="steam-store-bar-actions">
+        <div class="steam-store-stat">
+          <CloudUpload :size="15" />
+          <span v-if="search.trim()">搜索结果 {{ totalCount }} 款 · 第 {{ page }} / {{ totalPages }} 页</span>
+          <span v-else>共 {{ totalCount }} 款云端游戏 · 第 {{ page }} / {{ totalPages }} 页</span>
         </div>
-        <button class="refresh-button store-refresh-button" type="button" :disabled="loading" title="刷新云端游戏列表" @click="emit('refresh')">
-          <RefreshCw :size="16" :class="{ spin: loading }" />刷新
+        <button class="secondary-button compact-button" type="button" :disabled="loading" title="刷新云端游戏列表" @click="emit('refresh')">
+          <RefreshCw :size="14" :class="{ spin: loading }" />刷新
         </button>
       </div>
-    </header>
+    </div>
 
     <div v-if="loading" class="state-panel store-empty"><span class="loader"></span><strong>正在读取云端游戏</strong></div>
     <div v-else-if="loadError" class="state-panel error-state store-empty"><strong>云端游戏读取失败</strong><p>{{ loadError }}</p><button type="button" @click="emit('retry')">重试</button></div>
@@ -234,36 +232,65 @@ onUnmounted(() => {
       <p>{{ totalCount ? "调整搜索关键词后重试。" : "完成百度网盘授权并上传游戏本体后，云端游戏会显示在这里。" }}</p>
     </div>
 
-    <div v-else class="store-grid">
-      <article v-for="game in visibleGames" :key="game.gameKey || game.gameUid" class="store-game-card" role="button" tabindex="0" :aria-label="`查看 ${game.displayName} 的云端详情`" @click="openDetail(game)" @keydown.enter.prevent="openDetail(game)" @keydown.space.prevent="openDetail(game)">
-        <div class="store-cover">
+    <div v-else class="steam-store-grid">
+      <article
+        v-for="game in visibleGames"
+        :key="game.gameKey || game.gameUid"
+        class="steam-store-card"
+        role="button"
+        tabindex="0"
+        :aria-label="`查看 ${game.displayName} 的云端详情`"
+        @click="openDetail(game)"
+        @keydown.enter.prevent="openDetail(game)"
+        @keydown.space.prevent="openDetail(game)"
+      >
+        <div class="steam-store-cover">
           <img
             v-if="storeCoverUrls[game.gameKey || game.gameUid]"
             :src="storeCoverUrls[game.gameKey || game.gameUid]"
             :alt="`${game.displayName} 封面`"
-            class="store-cover-image"
+            class="steam-store-cover-img"
             @error="delete storeCoverUrls[game.gameKey || game.gameUid]"
           />
-          <template v-else>
-            <Gamepad2 :size="38" />
-          </template>
-          <span class="store-cover-type">ZIP 本体包</span>
-          <span class="store-cover-size">{{ packageSize(game.packageSize) }}</span>
-        </div>
-        <div class="store-game-body">
-          <div class="store-game-heading">
-            <div><h2>{{ game.displayName }}</h2><p>{{ game.versions.length }} 个云端版本</p></div>
-            <div class="store-card-status">
-              <span class="store-status-label" :class="{ installed: game.installed }">{{ game.installed ? "已在游戏库" : "可下载" }}</span>
-              <span v-if="game.installed && pendingStoreUploadKeys.has(game.gameKey)" class="store-upload-badge">待上传商店</span>
+          <Gamepad2 v-else :size="38" />
+          <div class="steam-store-cover-top">
+            <div class="steam-store-cover-badges">
+              <span class="store-pill" :class="game.installed ? 'store-pill-installed' : 'store-pill-available'">
+                {{ game.installed ? "已在游戏库" : "可下载" }}
+              </span>
+              <span v-if="game.installed && pendingStoreUploadKeys.has(game.gameKey)" class="store-pill store-pill-upload">
+                待上传商店
+              </span>
             </div>
+            <span class="store-size-chip">{{ packageSize(game.packageSize) }}</span>
           </div>
-          <div class="store-game-meta"><span>{{ game.fileCount?.toLocaleString() || "未知" }} 个文件</span><span>安装后 {{ game.totalBytes ? packageSize(game.totalBytes) : "未知" }}</span></div>
-          <span class="store-card-detail-hint">查看云端详情</span>
-          <div v-if="installUid === game.gameUid" class="store-install-progress"><div class="task-progress-heading"><span>{{ installMessage }}</span><strong>{{ installProgress }}%</strong></div><div class="progress-track"><span :style="{ width: `${installProgress}%` }"></span></div></div>
+        </div>
+
+        <div class="steam-store-body">
+          <h2 class="steam-store-title" :title="game.displayName">{{ game.displayName }}</h2>
+          <div class="steam-store-meta">
+            <span>{{ game.versions.length }} 个云端版本</span>
+            <span>·</span>
+            <span>{{ game.fileCount?.toLocaleString() || "未知" }} 个文件</span>
+            <template v-if="game.totalBytes">
+              <span>·</span>
+              <span>安装后 {{ packageSize(game.totalBytes) }}</span>
+            </template>
+          </div>
+
+          <div v-if="installUid === game.gameUid" class="store-install-progress">
+            <div class="task-progress-heading"><span>{{ installMessage }}</span><strong>{{ installProgress }}%</strong></div>
+            <div class="progress-track"><span :style="{ width: `${installProgress}%` }"></span></div>
+          </div>
+
+          <div v-else class="steam-store-footer">
+            <span class="steam-store-version-tag">ZIP 本体包</span>
+            <span class="steam-store-cta-hint">查看云端详情 <ChevronRight :size="14" /></span>
+          </div>
         </div>
       </article>
     </div>
+
     <p v-if="installNotice && !selectedGame" class="notice-message store-install-notice" role="status">{{ installNotice }}</p>
     <p v-if="installError && !selectedGame" class="error-message store-install-error" role="alert">{{ installError }}</p>
     <nav v-if="!loadError && totalCount > 0" class="store-pagination" aria-label="云端游戏分页">
@@ -312,9 +339,21 @@ onUnmounted(() => {
   <Teleport to="body">
     <div v-if="selectedGame && selectedVersion" class="store-detail-overlay" @click.self="closeDetail">
       <section class="store-detail-dialog" role="dialog" aria-modal="true" :aria-label="`${selectedGame.displayName} 云端游戏详情`">
-        <header class="store-detail-header">
-          <div><p class="eyebrow">云端游戏详情</p><h2>{{ selectedGame.displayName }}</h2></div>
-          <button class="icon-button" type="button" title="关闭详情" aria-label="关闭详情" @click="closeDetail"><X :size="18" /></button>
+        <header class="store-modal-hero">
+          <div
+            v-if="storeCoverUrls[selectedGame.gameKey || selectedGame.gameUid]"
+            class="store-modal-hero-backdrop"
+            :style="{ backgroundImage: `url(${storeCoverUrls[selectedGame.gameKey || selectedGame.gameUid]})` }"
+            aria-hidden="true"
+          ></div>
+          <div class="store-modal-hero-scrim" aria-hidden="true"></div>
+          <div class="store-modal-hero-inner">
+            <div>
+              <p class="eyebrow">云端游戏详情</p>
+              <h2>{{ selectedGame.displayName }}</h2>
+            </div>
+            <button class="icon-button" type="button" title="关闭详情" aria-label="关闭详情" @click="closeDetail"><X :size="18" /></button>
+          </div>
         </header>
 
         <div class="store-detail-content">
@@ -345,6 +384,7 @@ onUnmounted(() => {
           <section class="store-detail-versions" aria-label="云端版本">
             <div class="store-detail-section-heading"><div><h3>云端版本</h3><p>选择要下载的版本；删除只影响百度网盘中的本体包。</p></div><span>{{ selectedGame.versions.length }} 个</span></div>
             <article v-for="(version, vIdx) in sortedVersions(selectedGame)" :key="version.fsId" class="store-version-option" :class="{ selected: versionSelected(version) }" role="button" tabindex="0" :aria-label="`选择云端版本 ${version.versionId}`" @click="selectVersion(version)" @keydown.enter.prevent="selectVersion(version)" @keydown.space.prevent="selectVersion(version)">
+              <span class="version-radio-dot" aria-hidden="true"></span>
               <div class="store-version-copy">
                 <div class="store-version-title-row">
                   <strong>{{ version.versionId }}</strong>
