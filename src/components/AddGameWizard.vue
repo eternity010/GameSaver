@@ -763,9 +763,23 @@ onUnmounted(() => { disposed = true; stopPolling(); });
       <div><p class="eyebrow">{{ configuringExistingGame ? "游戏设置" : "添加游戏" }}</p><h1>{{ configuringExistingGame ? "设置存档保护" : "把游戏加入 GameSaver" }}</h1><p>{{ configuringExistingGame ? "确认存档保护范围后启用；取消设置会保留现有游戏。" : "先复制游戏本体，再确认它的存档保护范围。" }}</p></div>
     </header>
 
-    <div class="step-indicator">
-      <template v-for="step in (configuringExistingGame ? 3 : 4)" :key="step"><span class="step" :class="{ active: stepNumber >= step }">{{ step }}</span><i v-if="step < (configuringExistingGame ? 3 : 4)"></i></template>
-      <div><strong>{{ stepTitle }}</strong><small>第 {{ stepNumber }} 步，共 {{ configuringExistingGame ? 3 : 4 }} 步</small></div>
+    <div class="wizard-stepper">
+      <div class="wizard-stepper-track">
+        <template v-for="step in (configuringExistingGame ? 3 : 4)" :key="step">
+          <span
+            class="wizard-step-node"
+            :class="{ 'is-done': stepNumber > step, 'is-current': stepNumber === step }"
+          >
+            <Check v-if="stepNumber > step" :size="14" />
+            <template v-else>{{ step }}</template>
+          </span>
+          <i v-if="step < (configuringExistingGame ? 3 : 4)" class="wizard-step-line" :class="{ 'is-filled': stepNumber > step }"></i>
+        </template>
+      </div>
+      <div class="wizard-stepper-copy">
+        <strong>{{ stepTitle }}</strong>
+        <small>第 {{ stepNumber }} 步，共 {{ configuringExistingGame ? 3 : 4 }} 步</small>
+      </div>
     </div>
 
     <section v-if="resuming || resumeFailed" class="wizard-form"><span v-if="resuming" class="loader"></span><p>正在接续添加流程…</p><p v-if="error" class="error-message">{{ error }}</p><button v-if="resumeFailed" class="primary-button" type="button" @click="resumeSetup">重试接续</button></section>

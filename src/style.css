@@ -3,6 +3,7 @@
 @import "./styles/library.css";
 @import "./styles/detail.css";
 @import "./styles/store-transfer.css";
+@import "./styles/auxiliary.css";
 
 /* ===== Base & Reset ===== */
 *,

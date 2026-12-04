@@ -1257,11 +1257,8 @@ async function finishAddGame(completedGame?: Game) {
 
       <template v-else>
         <div v-if="elevationError" class="admin-banner admin-banner-error" role="alert"><div class="admin-banner-icon"><AlertTriangle :size="18" /></div><div class="admin-banner-copy"><strong>应用权限检测或重启失败</strong><span>{{ elevationError }}</span></div></div>
-        <header v-if="activePage === 'store'" class="topbar">
-          <div>
-            <p class="breadcrumb">GameSaver <span>/</span> 游戏商店</p>
-            <h1>游戏商店</h1>
-          </div>
+        <header v-if="activePage === 'store'" class="store-topbar">
+          <h1>游戏商店</h1>
           <label class="search-box">
             <Search :size="17" />
             <input v-model="storeSearch" type="search" placeholder="搜索云端游戏" aria-label="搜索云端游戏" />

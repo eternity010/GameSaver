@@ -31,10 +31,12 @@ pub struct LibrarySettingsView {
 }
 
 #[tauri::command]
-pub fn get_library_settings(
-    app: AppHandle,
-    state: State<AppState>,
-) -> Result<LibrarySettingsView, String> {
+pub async fn get_library_settings(app: AppHandle) -> Result<LibrarySettingsView, String> {
+    run_blocking(move || library_settings_blocking(app)).await
+}
+
+fn library_settings_blocking(app: AppHandle) -> Result<LibrarySettingsView, String> {
+    let state = app.state::<AppState>();
     let root = state.library_root_path()?;
     let usage = LibraryService::usage(&root)?;
     let data_dir = app
