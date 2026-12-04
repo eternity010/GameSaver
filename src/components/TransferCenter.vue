@@ -4,6 +4,7 @@ import { ArrowUpRight, CheckCircle2, CloudDownload, CloudUpload, History, Loader
 import { cancelTask, confirmAction, deleteRemoteBodyPackage, deleteTasks, downloadGameBodyPackage, installCloudGame, repairCloudBodyManifest, retryGameBodyUpdate, retryGameRemoval, startRestoreCloudSaveTask, startUploadSaveVersionTask, type AppTask, type CloudGameSummary, type TaskCategory, uploadGameBodyPackage } from "../api";
 import type { Game } from "../domain/game";
 import { taskCancelHint, taskCategoryOf, taskPolicyOf, useTaskFeed } from "../taskFeed";
+import { showToast } from "../toast";
 
 const props = defineProps<{ games: Game[]; cloudGames: CloudGameSummary[] }>();
 const emit = defineEmits<{
@@ -176,9 +177,11 @@ async function retryAllFailed() {
     await refresh();
     if (started > 0) {
       actionNotice.value = `已重新提交 ${started} 项失败任务。`;
+      showToast(`已重新提交 ${started} 项失败任务`, { kind: "success" });
     }
     if (failures.length) {
       actionError.value = `以下任务重试失败：${failures.join("；")}`;
+      showToast(`有 ${failures.length} 项任务重试失败`, { kind: "error" });
     }
   } finally {
     retrying.value = "";

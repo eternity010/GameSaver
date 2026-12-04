@@ -52,11 +52,18 @@ function load(relative, exposed, replacements = {}) {
     onMounted() {}, onUnmounted: callback => unmount.push(callback),
     defineProps: () => ({ game: gameA }), defineEmits: () => () => {},
     useTaskFeed: () => feed, listen: async () => () => {},
+    ...(relative.endsWith(".vue") ? {
+      useToasts: () => ({ toasts: vue.ref([]), showToast() {}, dismissToast() {} }),
+      showToast() {},
+      dismissToast() {},
+    } : {}),
+    openPathInExplorer: async () => {},
+    renameGame: async (_, displayName) => ({ ...gameA, displayName }),
     taskPolicyOf: () => ({ badge: true }), gameStatusLabel: game => game.health === "ready" ? "可启动" : "需要处理",
     localStorage: { getItem: () => null, setItem() {} },
     setTimeout: timer.setTimeout, clearTimeout: timer.clearTimeout,
     listCloudGames: async () => emptyPage, getCachedCloudGames: async () => null, clearCloudGameCoverCache() {}, listGames: async () => [], getGameCoverUrl: () => "",
-    document: { querySelector: () => null }, console,
+    document: { querySelector: () => null }, window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} }, console,
     ...replacements,
   };
   const compiled = ts.transpileModule(`${script}\nexports.probe = { ${exposed.join(", ")} };`, {
@@ -316,6 +323,70 @@ async function navigationChecks() {
     assert.equal(app.activePage.value, "detail");
     assert.equal(app.selectedGame.value.gameUid, gameA.gameUid);
     app.dispose();
+  });
+  await check("rail context menu quick rename updates game name and notifies via toast", async () => {
+    const toasts = [];
+    const renamed = [];
+    const target = { ...gameA };
+    const app = load("src/App.vue", ["openRailContextMenu", "railContextMenu", "openRailRename", "railRenameGame", "railRenameValue", "submitRailRename"], {
+      useToasts: () => ({ toasts: vue.ref([]), showToast: (msg, opts) => toasts.push({ msg, opts }), dismissToast() {} }),
+      renameGame: async (uid, name) => { renamed.push([uid, name]); return { ...target, displayName: name }; },
+    });
+    app.openRailContextMenu({ clientX: 120, clientY: 200 }, target);
+    assert.equal(app.railContextMenu.value.game.gameUid, target.gameUid);
+    app.openRailRename(target);
+    assert.equal(app.railContextMenu.value, null);
+    assert.equal(app.railRenameGame.value.gameUid, target.gameUid);
+    app.railRenameValue.value = "Renamed Game";
+    await app.submitRailRename();
+    assert.deepEqual(renamed, [[target.gameUid, "Renamed Game"]]);
+    assert.equal(target.displayName, "Renamed Game");
+    assert.equal(app.railRenameGame.value, null);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].opts.kind, "success");
+    app.dispose();
+  });
+  await check("global shortcuts focus search, navigate back, and switch views", async () => {
+    let focused = false;
+    let selected = false;
+    const app = load("src/App.vue", ["activePage", "detailBackPage", "handleGlobalKeydown"], {
+      document: {
+        querySelector: (selector) => selector === ".rail-search input"
+          ? { focus() { focused = true; }, select() { selected = true; } }
+          : null,
+      },
+    });
+    let prevented = false;
+    app.handleGlobalKeydown({ key: "f", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, defaultPrevented: false, target: null, preventDefault() { prevented = true; } });
+    assert.equal(focused, true);
+    assert.equal(selected, true);
+    assert.equal(prevented, true);
+
+    app.handleGlobalKeydown({ key: "2", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, defaultPrevented: false, target: null, preventDefault() {} });
+    assert.equal(app.activePage.value, "store");
+
+    app.activePage.value = "detail";
+    app.detailBackPage.value = "storage";
+    app.handleGlobalKeydown({ key: "ArrowLeft", ctrlKey: false, metaKey: false, altKey: true, shiftKey: false, defaultPrevented: false, target: null, preventDefault() {} });
+    assert.equal(app.activePage.value, "storage");
+
+    app.activePage.value = "detail";
+    app.detailBackPage.value = "transfers";
+    app.handleGlobalKeydown({ key: "Escape", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, defaultPrevented: false, target: null, preventDefault() {} });
+    assert.equal(app.activePage.value, "transfers");
+    app.dispose();
+  });
+  await check("toast queue caps at three items and auto-dismisses after duration", async () => {
+    const mod = load("src/toast.ts", ["useToasts", "showToast", "dismissToast"]);
+    const { toasts } = mod.useToasts();
+    mod.showToast("t1", { durationMs: 1000 });
+    mod.showToast("t2", { durationMs: 1000 });
+    mod.showToast("t3", { durationMs: 1000 });
+    mod.showToast("t4", { durationMs: 1000 });
+    assert.deepEqual(toasts.value.map((t) => t.message), ["t2", "t3", "t4"]);
+    mod.clock.fire(1000);
+    assert.equal(toasts.value.length, 0);
+    mod.dispose();
   });
 }
 

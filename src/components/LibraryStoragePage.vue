@@ -14,6 +14,7 @@ import {
   type LibraryStorageOverview,
 } from "../api";
 import type { Game } from "../domain/game";
+import { showToast } from "../toast";
 
 type StorageSort = "total" | "gameBytes" | "packageBytes" | "saveBytes" | "name";
 
@@ -180,12 +181,14 @@ async function cleanupLocalPackages(row: { gameUid: string; displayName: string;
     }
     if (disposed) return;
     actionNotice.value = `已清理「${row.displayName}」的 ${localPackages.length} 个本地 ZIP 缓存（释放约 ${sizeLabel(row.packageBytes)}）。`;
+    showToast(`已释放「${row.displayName}」约 ${sizeLabel(row.packageBytes)} 本地 ZIP 缓存`, { kind: "success" });
     invalidateLibraryStorageOverviewCache();
     emit("refreshLibrary");
     await refresh(true);
   } catch (reason) {
     if (!disposed) {
       actionError.value = `清理「${row.displayName}」本地 ZIP 失败：${String(reason)}`;
+      showToast(`清理「${row.displayName}」本地 ZIP 失败`, { kind: "error" });
     }
   } finally {
     if (!disposed) cleaningUid.value = "";

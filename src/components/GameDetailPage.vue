@@ -9,6 +9,7 @@ import type { BaiduConfigView, BaiduStatus } from "../api";
 import { gameStatusLabel, needsStoreUpload } from "../domain/game";
 import type { CloudSaveManifestVersion, CloudSaveSyncStatusView, CoverCrop, CoverPosition, Game, GameBodyVersion, GameRuntime, LaunchPrecheck, SaveProfile, SaveRootType, SaveScope, SaveVersionSummary } from "../domain/game";
 import { useTaskFeed } from "../taskFeed";
+import { showToast } from "../toast";
 
 const props = defineProps<{
   game: Game;
@@ -155,6 +156,7 @@ async function changeSaveDirectory(scope: SaveScope, scopeIndex: number) {
     const updated = await rebindSaveScope(props.game.gameUid, scopeIndex, scope.rootPath, selected);
     saveProfile.value = updated;
     message.value = `存档保护目录已更新为：${selected}`;
+    showToast("存档保护目录已更新", { kind: "success" });
     emit("refresh");
   } catch (reason) {
     error.value = `更新存档目录失败：${String(reason)}`;
@@ -250,6 +252,7 @@ async function submitRename() {
     const updated = await renameGame(props.game.gameUid, trimmed);
     props.game.displayName = updated.displayName;
     renaming.value = false;
+    showToast(`已重命名为「${updated.displayName}」`, { kind: "success" });
     emit("refresh");
   } catch (reason) {
     renameError.value = String(reason);
@@ -410,6 +413,7 @@ async function deleteCloudSave(cloudVersion: CloudSaveManifestVersion) {
     cloudSaveLoaded.value = false;
     await loadCloudSaveOverview(true);
     message.value = "云端存档已删除";
+    showToast("云端存档已删除", { kind: "success" });
   } catch (reason) {
     error.value = String(reason);
   } finally {

@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { AlertTriangle, CheckCircle2, CloudDownload, CloudUpload, Gamepad2, HardDrive, LayoutGrid, Library, Play, Plus, RefreshCw, Settings, Search, ShieldCheck } from "@lucide/vue";
-import { clearCloudGameCoverCache, confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getCachedCloudGames, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, restartAsAdmin } from "./api";
+import { AlertTriangle, CheckCircle2, CloudDownload, CloudUpload, FolderOpen, Gamepad2, HardDrive, Info, LayoutGrid, Library, Pencil, Play, Plus, RefreshCw, Settings, Search, ShieldCheck, X } from "@lucide/vue";
+import { clearCloudGameCoverCache, confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getCachedCloudGames, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, openPathInExplorer, renameGame, restartAsAdmin } from "./api";
 import type { AppTask, ElevationStatus } from "./api";
 import type { CloudGamePage, CloudGameSummary, CloudGameVersion } from "./api";
 import { gameStatusLabel, needsStoreUpload, type Game } from "./domain/game";
 import { taskPolicyOf, useTaskFeed } from "./taskFeed";
+import { useToasts } from "./toast";
 import AddGameWizard from "./components/AddGameWizard.vue";
 import GameDetailPage from "./components/GameDetailPage.vue";
 import GameStorePage from "./components/GameStorePage.vue";
@@ -93,6 +94,14 @@ const elevationError = ref("");
  */
 const taskFeed = useTaskFeed();
 const tasks = taskFeed.tasks;
+const toastState = useToasts();
+const toasts = toastState.toasts;
+const railContextMenu = ref<{ game: Game; x: number; y: number } | null>(null);
+const railRenameGame = ref<Game | null>(null);
+const railRenameValue = ref("");
+const railRenameSaving = ref(false);
+const railRenameError = ref("");
+const railRenameInputRef = ref<HTMLInputElement | null>(null);
 const observedTaskStatuses = new Map<string, AppTask["status"]>();
 const observedRemovalCommits = new Set<string>();
 
@@ -688,6 +697,9 @@ async function handleExitBlocked(payload: { runningCount?: number; activeTaskCou
 }
 
 onMounted(() => {
+  window.addEventListener("keydown", handleGlobalKeydown);
+  window.addEventListener("click", closeRailContextMenu);
+  window.addEventListener("resize", closeRailContextMenu);
   void listen<{ reset: boolean }>("cloud-store-invalidated", (event) => {
     handleStoreInvalidated(event.payload);
   }).then((unlisten) => {
@@ -731,6 +743,9 @@ onMounted(() => {
 });
 onUnmounted(() => {
   appDisposed = true;
+  window.removeEventListener("keydown", handleGlobalKeydown);
+  window.removeEventListener("click", closeRailContextMenu);
+  window.removeEventListener("resize", closeRailContextMenu);
   clearCloudInstallFeedback();
   clearRecentCompletedTransfer();
   stopCoverCaptureRoute?.();
@@ -745,7 +760,199 @@ onUnmounted(() => {
 });
 
 function openAddGame() {
+  closeRailContextMenu();
   activePage.value = "add";
+}
+
+function cleanDisplayPath(rawPath: string): string {
+  return rawPath.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/i, "");
+}
+
+function openRailContextMenu(event: MouseEvent, game: Game) {
+  const menuWidth = 208;
+  const menuHeight = 236;
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 760;
+  const x = Math.max(8, Math.min(event.clientX, vw - menuWidth - 8));
+  const y = Math.max(8, Math.min(event.clientY, vh - menuHeight - 48));
+  railContextMenu.value = { game, x, y };
+}
+
+function closeRailContextMenu() {
+  railContextMenu.value = null;
+}
+
+function handleRailDoubleClick(game: Game) {
+  closeRailContextMenu();
+  if (gameStatusLabel(game) === "可启动") {
+    void quickLaunch(game);
+  } else {
+    openGame(game);
+  }
+}
+
+async function openGameManagedFolder(game: Game) {
+  closeRailContextMenu();
+  const path = cleanDisplayPath(game.managedPath || "").trim();
+  if (!path) {
+    toastState.showToast("该游戏尚未配置本地受管目录", { kind: "warning" });
+    return;
+  }
+  try {
+    await openPathInExplorer(path);
+  } catch (reason) {
+    toastState.showToast(`打开目录失败：${String(reason)}`, { kind: "error" });
+  }
+}
+
+function openRailRename(game: Game) {
+  closeRailContextMenu();
+  railRenameGame.value = game;
+  railRenameValue.value = game.displayName;
+  railRenameError.value = "";
+  void nextTick(() => {
+    railRenameInputRef.value?.focus();
+    railRenameInputRef.value?.select();
+  });
+}
+
+function closeRailRename() {
+  if (railRenameSaving.value) return;
+  railRenameGame.value = null;
+  railRenameError.value = "";
+}
+
+async function submitRailRename() {
+  const target = railRenameGame.value;
+  if (!target || railRenameSaving.value) return;
+  const nextName = railRenameValue.value.trim();
+  if (!nextName) {
+    railRenameError.value = "游戏名称不能为空";
+    return;
+  }
+  if (nextName === target.displayName) {
+    railRenameGame.value = null;
+    return;
+  }
+  railRenameSaving.value = true;
+  railRenameError.value = "";
+  try {
+    const updated = await renameGame(target.gameUid, nextName);
+    target.displayName = updated.displayName;
+    if (selectedGame.value?.gameUid === target.gameUid) {
+      selectedGame.value = { ...selectedGame.value, displayName: updated.displayName };
+    }
+    railRenameGame.value = null;
+    toastState.showToast(`已重命名为「${updated.displayName}」`, { kind: "success" });
+    void loadGames(true);
+  } catch (reason) {
+    railRenameError.value = String(reason);
+  } finally {
+    railRenameSaving.value = false;
+  }
+}
+
+function focusActiveSearchInput(): boolean {
+  const selector = activePage.value === "store"
+    ? ".store-topbar .search-box input"
+    : activePage.value === "storage"
+      ? ".storage-search-input input"
+      : activePage.value === "transfers"
+        ? ".downloads-search-input input"
+        : ".rail-search input";
+  const input = document.querySelector<HTMLInputElement>(selector);
+  if (!input) return false;
+  input.focus();
+  input.select();
+  return true;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  return Boolean(el.isContentEditable) || el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+}
+
+function hasOpenOverlay(): boolean {
+  return Boolean(document.querySelector(".modal-backdrop, .cover-editor-backdrop, .detail-manage-popover"));
+}
+
+function navigateBackByShortcut() {
+  if (activePage.value === "detail") {
+    activePage.value = detailBackPage.value;
+  } else if (activePage.value === "storage") {
+    activePage.value = storageBackPage.value;
+  } else if (activePage.value === "store" || activePage.value === "transfers" || activePage.value === "settings") {
+    activePage.value = "library";
+  }
+}
+
+function handleGlobalKeydown(event: KeyboardEvent) {
+  if (appDisposed) return;
+  const key = event.key;
+  const mod = event.ctrlKey || event.metaKey;
+
+  if (mod && !event.altKey && key.toLowerCase() === "f") {
+    if (focusActiveSearchInput()) {
+      event.preventDefault();
+    }
+    return;
+  }
+
+  if (key === "Escape") {
+    if (railContextMenu.value) {
+      closeRailContextMenu();
+      event.preventDefault();
+      return;
+    }
+    if (railRenameGame.value) {
+      closeRailRename();
+      event.preventDefault();
+      return;
+    }
+    if (!event.defaultPrevented && !isEditableTarget(event.target) && !hasOpenOverlay()) {
+      if (activePage.value === "detail") {
+        activePage.value = detailBackPage.value;
+        event.preventDefault();
+      } else if (activePage.value === "storage") {
+        activePage.value = storageBackPage.value;
+        event.preventDefault();
+      }
+    }
+    return;
+  }
+
+  if (event.altKey && !mod && key === "ArrowLeft") {
+    if (!isEditableTarget(event.target) && !hasOpenOverlay() && !railRenameGame.value) {
+      navigateBackByShortcut();
+      event.preventDefault();
+    }
+    return;
+  }
+
+  if (mod && !event.altKey && !event.shiftKey && !isEditableTarget(event.target) && !hasOpenOverlay() && !railRenameGame.value) {
+    if (key === "1") {
+      closeRailContextMenu();
+      activePage.value = "library";
+      event.preventDefault();
+    } else if (key === "2") {
+      closeRailContextMenu();
+      openStore();
+      event.preventDefault();
+    } else if (key === "3") {
+      closeRailContextMenu();
+      openStorage("library");
+      event.preventDefault();
+    } else if (key === "4") {
+      closeRailContextMenu();
+      activePage.value = "settings";
+      event.preventDefault();
+    } else if (key === "5") {
+      closeRailContextMenu();
+      activePage.value = "transfers";
+      event.preventDefault();
+    }
+  }
 }
 
 function resumeGameSetup(gameUid: string) {
@@ -1214,7 +1421,7 @@ async function finishAddGame(completedGame?: Game) {
             </div>
           </div>
 
-          <div class="rail-list-wrap">
+          <div class="rail-list-wrap" @scroll="closeRailContextMenu">
             <div v-if="loading && !gamesLoaded" class="rail-empty">正在读取游戏...</div>
             <div v-else-if="!filteredGames.length" class="rail-empty">{{ libraryEmptyTitle }}</div>
             <ul v-else class="rail-list">
@@ -1224,10 +1431,13 @@ async function finishAddGame(completedGame?: Game) {
                   :class="{
                     selected: activePage === 'detail' && selectedGame?.gameUid === game.gameUid,
                     'is-running': runningGameUids.has(game.gameUid),
+                    'is-context-target': railContextMenu?.game.gameUid === game.gameUid,
                   }"
                   type="button"
-                  :title="game.displayName"
+                  :title="`${game.displayName}（双击启动 · 右键更多操作）`"
                   @click="openGame(game)"
+                  @dblclick.prevent="handleRailDoubleClick(game)"
+                  @contextmenu.prevent.stop="openRailContextMenu($event, game)"
                 >
                   <span class="rail-item-thumb">
                     <img
@@ -1431,6 +1641,113 @@ async function finishAddGame(completedGame?: Game) {
         <span class="steam-status-pill"><i></i>本地优先</span>
       </div>
     </footer>
+
+    <div
+      v-if="railContextMenu"
+      class="rail-context-menu"
+      role="menu"
+      :style="{ left: `${railContextMenu.x}px`, top: `${railContextMenu.y}px` }"
+      @click.stop
+      @contextmenu.prevent
+    >
+      <div class="rail-context-header">{{ railContextMenu.game.displayName }}</div>
+      <button
+        v-if="gameStatusLabel(railContextMenu.game) === '可启动'"
+        class="rail-context-item is-primary"
+        type="button"
+        role="menuitem"
+        :disabled="runningGameUids.has(railContextMenu.game.gameUid)"
+        @click="quickLaunch(railContextMenu.game); closeRailContextMenu()"
+      >
+        <Play :size="14" />
+        <span>{{ runningGameUids.has(railContextMenu.game.gameUid) ? "正在运行" : "启动游戏" }}</span>
+      </button>
+      <button
+        class="rail-context-item"
+        type="button"
+        role="menuitem"
+        @click="openGame(railContextMenu.game); closeRailContextMenu()"
+      >
+        <Gamepad2 :size="14" />
+        <span>{{ gameStatusLabel(railContextMenu.game) === "可启动" ? "查看详情与存档" : "查看并处理" }}</span>
+      </button>
+      <div class="rail-context-divider"></div>
+      <button
+        class="rail-context-item"
+        type="button"
+        role="menuitem"
+        @click="openGameManagedFolder(railContextMenu.game)"
+      >
+        <FolderOpen :size="14" />
+        <span>打开本体目录</span>
+      </button>
+      <button
+        class="rail-context-item"
+        type="button"
+        role="menuitem"
+        @click="findGameInStore(railContextMenu.game); closeRailContextMenu()"
+      >
+        <Search :size="14" />
+        <span>在游戏商店中查找</span>
+      </button>
+      <button
+        class="rail-context-item"
+        type="button"
+        role="menuitem"
+        @click="openRailRename(railContextMenu.game)"
+      >
+        <Pencil :size="14" />
+        <span>重命名游戏</span>
+      </button>
+    </div>
+
+    <div v-if="railRenameGame" class="modal-backdrop" @click.self="closeRailRename">
+      <form class="steam-quick-rename-dialog" @submit.prevent="submitRailRename">
+        <div class="steam-quick-rename-header">
+          <h3>重命名游戏</h3>
+          <button class="icon-button" type="button" aria-label="关闭" :disabled="railRenameSaving" @click="closeRailRename">
+            <X :size="16" />
+          </button>
+        </div>
+        <p class="steam-quick-rename-hint">仅修改显示名称，不会改动本地目录或云端标识。</p>
+        <input
+          ref="railRenameInputRef"
+          v-model="railRenameValue"
+          class="steam-quick-rename-input"
+          type="text"
+          maxlength="120"
+          placeholder="输入新的游戏名称"
+          :disabled="railRenameSaving"
+        />
+        <p v-if="railRenameError" class="error-message steam-quick-rename-error" role="alert">{{ railRenameError }}</p>
+        <div class="steam-quick-rename-actions">
+          <button class="secondary-button" type="button" :disabled="railRenameSaving" @click="closeRailRename">取消</button>
+          <button class="primary-button" type="submit" :disabled="railRenameSaving || !railRenameValue.trim()">
+            {{ railRenameSaving ? "保存中..." : "保存名称" }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="toasts.length" class="toast-stack" aria-live="polite" aria-atomic="false">
+      <div v-for="toast in toasts" :key="toast.id" class="toast-item" :class="`is-${toast.kind}`" role="status">
+        <CheckCircle2 v-if="toast.kind === 'success'" :size="16" class="toast-icon" />
+        <AlertTriangle v-else-if="toast.kind === 'warning' || toast.kind === 'error'" :size="16" class="toast-icon" />
+        <Info v-else :size="16" class="toast-icon" />
+        <span class="toast-text">{{ toast.message }}</span>
+        <button
+          v-if="toast.actionLabel && toast.onAction"
+          class="toast-action-btn"
+          type="button"
+          @click="toast.onAction(); toastState.dismissToast(toast.id)"
+        >
+          {{ toast.actionLabel }}
+        </button>
+        <button class="toast-close-btn" type="button" aria-label="关闭提示" @click="toastState.dismissToast(toast.id)">
+          <X :size="14" />
+        </button>
+      </div>
+    </div>
   </main>
 </template>
 
