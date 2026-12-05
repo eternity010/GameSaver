@@ -2891,6 +2891,114 @@ a:focus-visible,
   font-size: 16px;
 }
 
+.wizard-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.wizard-section-heading h2 {
+  margin-bottom: 0;
+}
+
+.wizard-inline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.wizard-inline-status.is-ready {
+  color: var(--success, #6dd3a0);
+}
+
+.wizard-dropzone {
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.wizard-dropzone.is-drag-over {
+  border-color: var(--brand);
+  background: rgba(102, 192, 244, 0.08);
+  box-shadow: 0 0 0 2px rgba(102, 192, 244, 0.22), var(--shadow-sm);
+}
+
+.dropzone-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.wizard-dropzone.is-drag-over .dropzone-banner {
+  border-color: var(--brand);
+  background: rgba(102, 192, 244, 0.12);
+}
+
+.dropzone-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  color: var(--brand-bright);
+  background: rgba(102, 192, 244, 0.12);
+}
+
+.dropzone-copy {
+  display: grid;
+  gap: 3px;
+}
+
+.dropzone-copy strong {
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+.dropzone-copy span {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.exe-candidate-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.exe-candidate-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface-input);
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.exe-candidate-chip:hover:not(:disabled) {
+  border-color: var(--brand);
+  color: var(--text-primary);
+}
+
+.exe-candidate-chip.is-selected {
+  border-color: var(--brand);
+  color: var(--brand-bright);
+  background: rgba(102, 192, 244, 0.14);
+}
+
 .field {
   display: grid;
   gap: 8px;

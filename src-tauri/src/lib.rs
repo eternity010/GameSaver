@@ -336,6 +336,7 @@ pub fn run() {
             commands::game_commands::remove_game_from_library,
             commands::game_commands::retry_game_removal,
             commands::game_commands::get_game_detail_view,
+            commands::add_game_commands::inspect_add_game_source,
             commands::add_game_commands::start_add_game_task,
             commands::task_commands::get_task,
             commands::task_commands::list_tasks,

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { AlertTriangle, ArrowLeft, Check, CheckCircle2, FolderOpen, FolderSearch, Gamepad2, LoaderCircle, Plus, Trash2, X } from "@lucide/vue";
+import { AlertTriangle, ArrowLeft, Check, CheckCircle2, FolderOpen, FolderSearch, Gamepad2, LoaderCircle, Plus, Trash2, Upload, X } from "@lucide/vue";
 import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   cancelSaveLearning,
   cancelTask,
@@ -12,6 +13,7 @@ import {
   getGame,
   getPendingGameSetup,
   getTask,
+  inspectAddGameSource,
   startAddGameTask,
   startSaveCandidateVerificationTask,
   startFinishSaveLearningTask,
@@ -19,6 +21,7 @@ import {
   openPathInExplorer,
   previewSaveScopes,
   type AppTask,
+  type ExecutableCandidate,
 } from "../api";
 import { createDefaultSaveScope, type Game, type SaveCandidateEvidenceLevel, type SaveLearningResult, type SaveLearningSession, type SaveRootType, type SaveScope } from "../domain/game";
 import { subscribeTaskChanged } from "../taskFeed";
@@ -37,6 +40,11 @@ const displayNameManuallyEdited = ref(false);
 const gameKeyManuallyEdited = ref(false);
 const sourcePath = ref("");
 const executablePath = ref("");
+const executableCandidates = ref<ExecutableCandidate[]>([]);
+const inspectingSource = ref(false);
+const isDragOver = ref(false);
+let sourceInspectGeneration = 0;
+let stopDragDropSubscription: (() => void) | undefined;
 const taskId = ref("");
 const session = ref<SaveLearningSession | null>(null);
 const learningResult = ref<SaveLearningResult | null>(null);
@@ -238,14 +246,7 @@ function isPathInsideDirectory(filePath: string, directoryPath: string): boolean
   return Boolean(normDir) && normFile.startsWith(`${normDir}\\`);
 }
 
-async function chooseSource() {
-  const selected = await open({ directory: true, multiple: false, defaultPath: sourcePath.value.trim() || undefined });
-  if (typeof selected !== "string") return;
-  sourcePath.value = selected;
-  if (executablePath.value.trim() && !isPathInsideDirectory(executablePath.value, selected)) {
-    executablePath.value = "";
-  }
-  const folderName = selected.split(/[\\/]/).filter(Boolean).pop() || "";
+function applySuggestedMetadata(folderName: string) {
   if (!displayNameManuallyEdited.value || !displayName.value.trim()) {
     displayName.value = folderName;
     if (!gameKeyManuallyEdited.value) {
@@ -254,6 +255,57 @@ async function chooseSource() {
   } else if (!gameKeyManuallyEdited.value && !gameKey.value.trim()) {
     gameKey.value = normalizeGameKey(displayName.value);
   }
+}
+
+async function applySourcePath(rawPath: string, fromDrop = false) {
+  const trimmed = rawPath.trim();
+  if (!trimmed || phase.value !== "form") return;
+  const generation = ++sourceInspectGeneration;
+  inspectingSource.value = true;
+  error.value = "";
+  const looksLikeExe = /\.exe$/i.test(trimmed);
+  if (!looksLikeExe) {
+    sourcePath.value = trimmed;
+    if (executablePath.value.trim() && !isPathInsideDirectory(executablePath.value, trimmed)) {
+      executablePath.value = "";
+    }
+    const fallbackName = trimmed.split(/[\\/]/).filter(Boolean).pop() || "";
+    applySuggestedMetadata(fallbackName);
+  }
+  try {
+    const inspected = await inspectAddGameSource(trimmed);
+    if (disposed || generation !== sourceInspectGeneration || phase.value !== "form") return;
+    sourcePath.value = inspected.sourcePath;
+    executableCandidates.value = inspected.candidates;
+    applySuggestedMetadata(
+      inspected.suggestedDisplayName || inspected.sourcePath.split(/[\\/]/).filter(Boolean).pop() || "",
+    );
+    if (inspected.selectedExecutable) {
+      executablePath.value = inspected.selectedExecutable;
+    } else if (executablePath.value.trim() && !isPathInsideDirectory(executablePath.value, inspected.sourcePath)) {
+      executablePath.value = "";
+    }
+  } catch (reason) {
+    if (disposed || generation !== sourceInspectGeneration) return;
+    executableCandidates.value = [];
+    if (fromDrop || looksLikeExe) {
+      error.value = String(reason);
+    }
+  } finally {
+    if (!disposed && generation === sourceInspectGeneration) {
+      inspectingSource.value = false;
+    }
+  }
+}
+
+function selectExecutableCandidate(candidatePath: string) {
+  executablePath.value = candidatePath;
+}
+
+async function chooseSource() {
+  const selected = await open({ directory: true, multiple: false, defaultPath: sourcePath.value.trim() || undefined });
+  if (typeof selected !== "string") return;
+  await applySourcePath(selected);
 }
 
 function normalizeGameKey(value: string): string {
@@ -267,7 +319,12 @@ async function chooseExecutable() {
     defaultPath: sourcePath.value.trim() || undefined,
     filters: [{ name: "Windows 程序", extensions: ["exe"] }],
   });
-  if (typeof selected === "string") executablePath.value = selected;
+  if (typeof selected !== "string") return;
+  if (!sourcePath.value.trim() || !isPathInsideDirectory(selected, sourcePath.value)) {
+    await applySourcePath(selected);
+  } else {
+    executablePath.value = selected;
+  }
 }
 
 function stopPolling() {
@@ -837,13 +894,41 @@ onMounted(() => {
       activeTaskWake?.();
     }, 60);
   });
+  try {
+    void getCurrentWebview().onDragDropEvent((event) => {
+      if (disposed || phase.value !== "form" || resuming.value) {
+        isDragOver.value = false;
+        return;
+      }
+      if (event.payload.type === "enter" || event.payload.type === "over") {
+        isDragOver.value = true;
+      } else if (event.payload.type === "leave") {
+        isDragOver.value = false;
+      } else if (event.payload.type === "drop") {
+        isDragOver.value = false;
+        const firstPath = event.payload.paths?.[0];
+        if (firstPath) void applySourcePath(firstPath, true);
+      }
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        stopDragDropSubscription = unlisten;
+      }
+    }).catch(() => {});
+  } catch {
+    // 非 Tauri Webview 环境下静默跳过原生拖放监听
+  }
   void resumeSetup();
 });
 onUnmounted(() => {
   disposed = true;
+  isDragOver.value = false;
   stopPolling();
   stopTaskEventSubscription?.();
   stopTaskEventSubscription = undefined;
+  stopDragDropSubscription?.();
+  stopDragDropSubscription = undefined;
 });
 </script>
 
@@ -876,9 +961,59 @@ onUnmounted(() => {
     <section v-if="resuming || resumeFailed" class="wizard-form"><span v-if="resuming" class="loader"></span><p>正在接续添加流程…</p><p v-if="error" class="error-message">{{ error }}</p><button v-if="resumeFailed" class="primary-button" type="button" @click="resumeSetup">重试接续</button></section>
     <section v-else-if="phase === 'discarding'" class="wizard-form"><span class="loader"></span><h2>正在放弃添加</h2><p>{{ message }}</p><p v-if="error" class="error-message">{{ error }}</p></section>
     <form v-else-if="phase === 'form' || phase === 'copying'" class="wizard-form" @submit.prevent="start">
-      <section class="wizard-section"><h2>游戏信息</h2><label class="field"><span>游戏名称</span><input v-model="displayName" :disabled="phase === 'copying'" type="text" placeholder="例如：Black Market" @input="handleDisplayNameInput" /></label><label class="field"><span>游戏标识</span><input v-model="gameKey" :disabled="phase === 'copying'" type="text" placeholder="用于关联云端游戏" @input="handleGameKeyInput" /><small class="field-note">默认由游戏名称生成，确认后不随显示名称变化。</small></label></section>
-      <section class="wizard-section"><h2>游戏本体目录</h2><p class="field-note">GameSaver 会复制一份本体到自己的游戏库，原始目录不会被修改。</p><div class="path-row"><input v-model="sourcePath" :disabled="phase === 'copying'" type="text" placeholder="选择游戏所在文件夹" /><button type="button" :disabled="phase === 'copying'" title="选择游戏目录" @click="chooseSource"><FolderOpen :size="17" />选择</button></div></section>
-      <section class="wizard-section"><h2>启动程序</h2><p class="field-note">启动程序必须位于游戏本体目录内。</p><div class="path-row"><input v-model="executablePath" :disabled="phase === 'copying'" type="text" placeholder="选择游戏 EXE" /><button type="button" :disabled="phase === 'copying'" title="选择启动程序" @click="chooseExecutable"><Gamepad2 :size="17" />选择</button></div></section>
+      <section class="wizard-section wizard-dropzone" :class="{ 'is-drag-over': isDragOver }">
+        <div class="dropzone-banner">
+          <div class="dropzone-icon"><Upload :size="20" /></div>
+          <div class="dropzone-copy">
+            <strong>拖入游戏文件夹或启动程序 (.exe) 一步填充</strong>
+            <span>GameSaver 会复制一份本体到受管游戏库，原始目录不会被修改。</span>
+          </div>
+        </div>
+        <div class="path-row">
+          <input v-model="sourcePath" :disabled="phase === 'copying'" type="text" placeholder="选择或拖入游戏所在文件夹" />
+          <button type="button" :disabled="phase === 'copying'" title="选择游戏目录" @click="chooseSource"><FolderOpen :size="17" />选择目录</button>
+        </div>
+      </section>
+      <section class="wizard-section">
+        <div class="wizard-section-heading">
+          <h2>启动程序</h2>
+          <span v-if="inspectingSource" class="wizard-inline-status"><LoaderCircle :size="14" class="spin" />正在识别候选程序…</span>
+          <span v-else-if="executableCandidates.length === 1 && executablePath" class="wizard-inline-status is-ready"><Check :size="14" />已自动识别</span>
+          <span v-else-if="executableCandidates.length > 1" class="wizard-inline-status">已识别 {{ executableCandidates.length }} 个候选，点选切换</span>
+        </div>
+        <p class="field-note">启动程序必须位于游戏本体目录内；也可以直接选或拖入 EXE 自动定位目录。</p>
+        <div class="path-row">
+          <input v-model="executablePath" :disabled="phase === 'copying'" type="text" placeholder="选择游戏 EXE" />
+          <button type="button" :disabled="phase === 'copying'" title="选择启动程序" @click="chooseExecutable"><Gamepad2 :size="17" />选择 EXE</button>
+        </div>
+        <div v-if="executableCandidates.length > 1" class="exe-candidate-list">
+          <button
+            v-for="candidate in executableCandidates"
+            :key="candidate.path"
+            type="button"
+            class="exe-candidate-chip"
+            :class="{ 'is-selected': normalizeComparePath(executablePath) === normalizeComparePath(candidate.path) }"
+            :disabled="phase === 'copying'"
+            :title="candidate.path"
+            @click="selectExecutableCandidate(candidate.path)"
+          >
+            <Gamepad2 :size="13" />
+            <span>{{ candidate.relativePath }}</span>
+          </button>
+        </div>
+      </section>
+      <section class="wizard-section">
+        <h2>游戏信息</h2>
+        <label class="field">
+          <span>游戏名称</span>
+          <input v-model="displayName" :disabled="phase === 'copying'" type="text" placeholder="例如：Black Market" @input="handleDisplayNameInput" />
+        </label>
+        <label class="field">
+          <span>游戏标识</span>
+          <input v-model="gameKey" :disabled="phase === 'copying'" type="text" placeholder="用于关联云端游戏" @input="handleGameKeyInput" />
+          <small class="field-note">默认由游戏名称生成，确认后不随显示名称变化。</small>
+        </label>
+      </section>
       <div v-if="phase === 'copying'" class="task-progress"><div class="task-progress-heading"><span>{{ message || "正在处理" }}</span><strong>{{ progress }}%</strong></div><div class="progress-track"><span :style="{ width: `${progress}%` }"></span></div><button class="secondary-button" type="button" :disabled="cancelling" @click="cancelTaskOrLearning"><LoaderCircle v-if="cancelling" :size="16" class="spin" /><X v-else :size="16" />{{ cancelling ? "正在取消" : "取消复制" }}</button></div>
       <p v-if="error" class="error-message" role="alert">{{ error }}</p>
       <footer class="wizard-actions"><button class="secondary-button" type="button" :disabled="phase === 'copying'" @click="emit('back')">取消</button><button class="primary-button" type="submit" :disabled="!canStart"><LoaderCircle v-if="phase === 'copying'" :size="17" class="spin" />{{ phase === 'copying' ? "正在复制" : "开始添加" }}</button></footer>

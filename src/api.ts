@@ -332,6 +332,23 @@ export function getCloudGameCoverUrl(gameKey: string, cacheKey?: string): string
   return cacheKey ? `${base}?v=${encodeURIComponent(cacheKey)}` : base;
 }
 
+export interface ExecutableCandidate {
+  path: string;
+  relativePath: string;
+  fileName: string;
+}
+
+export interface AddGameSourceInspection {
+  sourcePath: string;
+  suggestedDisplayName: string;
+  selectedExecutable?: string | null;
+  candidates: ExecutableCandidate[];
+}
+
+export function inspectAddGameSource(path: string): Promise<AddGameSourceInspection> {
+  return invokeCommand<AddGameSourceInspection>("inspect_add_game_source", { path });
+}
+
 export function startAddGameTask(input: {
   displayName: string;
   gameKey: string;

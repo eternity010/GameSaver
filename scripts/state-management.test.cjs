@@ -66,6 +66,13 @@ function load(relative, exposed, replacements = {}) {
       getBaiduStatus: async () => ({ authorized: false }),
       getCloudSaveOverview: async () => ({ status: { syncState: "synced" }, versions: [] }),
       subscribeTaskChanged: () => () => {},
+      inspectAddGameSource: async (inputPath) => ({
+        sourcePath: inputPath,
+        suggestedDisplayName: String(inputPath).split(/[\\/]/).filter(Boolean).pop() || "",
+        selectedExecutable: null,
+        candidates: [],
+      }),
+      getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }),
     } : {}),
     openPathInExplorer: async () => {},
     renameGame: async (_, displayName) => ({ ...gameA, displayName }),
@@ -1176,6 +1183,68 @@ async function addGameWizardChecks() {
     assert.equal(wizard.displayName.value, "SecondTitle");
     assert.equal(wizard.gameKey.value, "secondtitle");
     assert.equal(wizard.executablePath.value, "");
+    wizard.dispose();
+  });
+
+  await check("wizard drag-drop and inspectAddGameSource auto-fill executable candidates, switch selection, and drop stale scan results", async () => {
+    let dragHandler;
+    const scanQueue = [];
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "sourcePath", "executablePath", "displayName", "gameKey",
+      "executableCandidates", "isDragOver", "error", "selectExecutableCandidate",
+    ], {
+      defineProps: () => ({}),
+      onMounted: callback => callback(),
+      getPendingGameSetup: async () => ({ game: null, session: null, validationOnly: false, taskId: null, taskType: null }),
+      getCurrentWebview: () => ({
+        onDragDropEvent: async handler => { dragHandler = handler; return () => {}; },
+      }),
+      inspectAddGameSource: path => {
+        const req = deferred();
+        scanQueue.push({ path, req });
+        return req.promise;
+      },
+    });
+    await flush();
+
+    // 悬停高亮与离开取消高亮
+    dragHandler({ payload: { type: "enter", paths: ["D:\\Games\\Old"] } });
+    assert.equal(wizard.isDragOver.value, true);
+    dragHandler({ payload: { type: "leave" } });
+    assert.equal(wizard.isDragOver.value, false);
+
+    // 连续两次拖放：第一次结果晚返回不得覆盖第二次
+    dragHandler({ payload: { type: "drop", paths: ["D:\\Games\\Old"] } });
+    dragHandler({ payload: { type: "drop", paths: ["D:\\Games\\Hollow Knight\\hollow_knight.exe"] } });
+    assert.equal(scanQueue.length, 2);
+
+    scanQueue[1].req.resolve({
+      sourcePath: "D:\\Games\\Hollow Knight",
+      suggestedDisplayName: "Hollow Knight",
+      selectedExecutable: "D:\\Games\\Hollow Knight\\hollow_knight.exe",
+      candidates: [
+        { path: "D:\\Games\\Hollow Knight\\hollow_knight.exe", relativePath: "hollow_knight.exe", fileName: "hollow_knight.exe" },
+        { path: "D:\\Games\\Hollow Knight\\Launcher.exe", relativePath: "Launcher.exe", fileName: "Launcher.exe" },
+      ],
+    });
+    await flush();
+    scanQueue[0].req.resolve({
+      sourcePath: "D:\\Games\\Old",
+      suggestedDisplayName: "Old",
+      selectedExecutable: "D:\\Games\\Old\\old.exe",
+      candidates: [{ path: "D:\\Games\\Old\\old.exe", relativePath: "old.exe", fileName: "old.exe" }],
+    });
+    await flush();
+
+    assert.equal(wizard.sourcePath.value, "D:\\Games\\Hollow Knight");
+    assert.equal(wizard.displayName.value, "Hollow Knight");
+    assert.equal(wizard.gameKey.value, "hollow knight");
+    assert.equal(wizard.executablePath.value, "D:\\Games\\Hollow Knight\\hollow_knight.exe");
+    assert.equal(wizard.executableCandidates.value.length, 2);
+
+    // 点选切换候选 EXE
+    wizard.selectExecutableCandidate("D:\\Games\\Hollow Knight\\Launcher.exe");
+    assert.equal(wizard.executablePath.value, "D:\\Games\\Hollow Knight\\Launcher.exe");
     wizard.dispose();
   });
 }

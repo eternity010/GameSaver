@@ -1,11 +1,327 @@
 use crate::{
     app_state::AppState,
-    domain::{is_safe_path_segment, path_utils::normalize_path, AppStore, Game, TaskCategory, TaskStatus},
+    domain::{
+        is_safe_path_segment,
+        path_utils::{normalize_path, strip_verbatim_prefix},
+        AppStore, Game, TaskCategory, TaskStatus,
+    },
     repositories::GameRepository,
     services::{AddGameService, GameLibraryService, TaskService},
 };
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
+use walkdir::WalkDir;
+
+const MAX_INSPECT_ENTRIES: usize = 4_000;
+const MAX_EXECUTABLE_CANDIDATES: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutableCandidate {
+    pub path: String,
+    pub relative_path: String,
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddGameSourceInspection {
+    pub source_path: String,
+    pub suggested_display_name: String,
+    pub selected_executable: Option<String>,
+    pub candidates: Vec<ExecutableCandidate>,
+}
+
+#[tauri::command]
+pub async fn inspect_add_game_source(path: String) -> Result<AddGameSourceInspection, String> {
+    super::run_blocking(move || inspect_source_path(&path)).await
+}
+
+fn inspect_source_path(raw_path: &str) -> Result<AddGameSourceInspection, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择或拖入游戏文件夹或启动程序".to_string());
+    }
+    let input = PathBuf::from(trimmed);
+    if !input.exists() {
+        return Err("选择的路径不存在或不可访问".to_string());
+    }
+    let canonical = strip_verbatim_prefix(
+        &input
+            .canonicalize()
+            .map_err(|err| format!("解析路径失败：{err}"))?,
+    );
+    let (source_dir, explicit_exe) = if canonical.is_file() {
+        let is_exe = canonical
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Err("请拖入游戏文件夹，或 Windows .exe 启动程序".to_string());
+        }
+        let parent = canonical
+            .parent()
+            .ok_or_else(|| "无法确定启动程序所在目录".to_string())?
+            .to_path_buf();
+        (parent, Some(canonical))
+    } else if canonical.is_dir() {
+        (canonical, None)
+    } else {
+        return Err("选择的路径不是有效的文件夹或启动程序".to_string());
+    };
+
+    let suggested_display_name = source_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let folder_compact = compact_alphanumeric(&suggested_display_name);
+
+    let mut scored: Vec<(i32, usize, ExecutableCandidate)> = Vec::new();
+    for entry in WalkDir::new(&source_dir)
+        .follow_links(false)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !is_ignored_scan_directory(entry.path()))
+        .take(MAX_INSPECT_ENTRIES)
+    {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if is_ignored_utility_executable(&file_name) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.len() == 0 {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(&source_dir) else {
+            continue;
+        };
+        let relative_path = relative.to_string_lossy().replace('\\', "/");
+        let score = score_executable_candidate(
+            &file_name,
+            &relative_path,
+            entry.depth(),
+            metadata.len(),
+            &folder_compact,
+        );
+        scored.push((
+            score,
+            entry.depth(),
+            ExecutableCandidate {
+                path: path.to_string_lossy().into_owned(),
+                relative_path,
+                file_name,
+            },
+        ));
+    }
+
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then(left.1.cmp(&right.1))
+            .then(
+                left.2
+                    .relative_path
+                    .to_ascii_lowercase()
+                    .cmp(&right.2.relative_path.to_ascii_lowercase()),
+            )
+    });
+
+    let mut candidates: Vec<ExecutableCandidate> = scored
+        .into_iter()
+        .take(MAX_EXECUTABLE_CANDIDATES)
+        .map(|(_, _, candidate)| candidate)
+        .collect();
+
+    if let Some(explicit) = explicit_exe.as_ref() {
+        let explicit_norm = normalize_path(explicit);
+        candidates.retain(|item| normalize_path(Path::new(&item.path)) != explicit_norm);
+        let relative_path = explicit
+            .strip_prefix(&source_dir)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| {
+                explicit
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+        let file_name = explicit
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        candidates.insert(
+            0,
+            ExecutableCandidate {
+                path: explicit.to_string_lossy().into_owned(),
+                relative_path,
+                file_name,
+            },
+        );
+        candidates.truncate(MAX_EXECUTABLE_CANDIDATES);
+    }
+
+    let selected_executable = explicit_exe
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| candidates.first().map(|item| item.path.clone()));
+
+    Ok(AddGameSourceInspection {
+        source_path: source_dir.to_string_lossy().into_owned(),
+        suggested_display_name,
+        selected_executable,
+        candidates,
+    })
+}
+
+fn compact_alphanumeric(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn is_ignored_scan_directory(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "redist"
+            | "_commonredist"
+            | "commonredist"
+            | "__installer"
+            | "installer"
+            | "directx"
+            | "vcredist"
+            | "dotnet"
+            | "prerequisites"
+            | "extras"
+            | "support"
+            | "crashreportclient"
+            | "mono"
+            | "monobleedingedge"
+            | "il2cpp_data"
+            | "engine"
+    )
+}
+
+fn is_ignored_utility_executable(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if matches!(
+        stem,
+        "setup"
+            | "setup_x64"
+            | "setup_x86"
+            | "install"
+            | "installer"
+            | "dxsetup"
+            | "7z"
+            | "7za"
+            | "ffmpeg"
+            | "ffprobe"
+            | "elevate"
+            | "notification_helper"
+            | "updater"
+            | "patcher"
+            | "cefsubproc"
+            | "zfbrows"
+    ) {
+        return true;
+    }
+    [
+        "unins",
+        "uninstall",
+        "unitycrashhandler",
+        "crashreport",
+        "crashpad",
+        "ue4prereq",
+        "ueprereq",
+        "vc_redist",
+        "vcredist",
+        "dotnetfx",
+        "ndp",
+        "redist",
+    ]
+    .iter()
+    .any(|prefix| stem.starts_with(prefix))
+}
+
+fn score_executable_candidate(
+    file_name: &str,
+    relative_path: &str,
+    depth: usize,
+    size_bytes: u64,
+    folder_compact: &str,
+) -> i32 {
+    let mut score = match depth {
+        1 => 40,
+        2 => 20,
+        _ => 5,
+    };
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let stem_compact = compact_alphanumeric(stem);
+    if !folder_compact.is_empty() && !stem_compact.is_empty() {
+        if stem_compact == folder_compact {
+            score += 50;
+        } else if (folder_compact.chars().count() >= 4 && stem_compact.contains(folder_compact))
+            || (stem_compact.chars().count() >= 4 && folder_compact.contains(&stem_compact))
+        {
+            score += 25;
+        }
+    }
+    if stem.ends_with("-win64-shipping") || stem.ends_with("-win32-shipping") {
+        score += 30;
+    }
+    let rel_lower = relative_path.to_ascii_lowercase();
+    if rel_lower.contains("binaries/win64/") || rel_lower.contains("binaries/win32/") {
+        score += 15;
+    }
+    if [
+        "launcher",
+        "config",
+        "settings",
+        "options",
+        "editor",
+        "server",
+        "dedicated",
+        "benchmark",
+    ]
+    .iter()
+    .any(|hint| stem.contains(hint))
+    {
+        score -= 15;
+    }
+    if size_bytes >= 1024 * 1024 {
+        score += 10;
+    } else if size_bytes >= 100 * 1024 {
+        score += 5;
+    }
+    score
+}
 
 struct ValidatedAddRequest {
     display_name: String,
@@ -292,7 +608,10 @@ impl Drop for AddOperationGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_store_conflicts, paths_overlap, validate_add_request, AddOperationGuard};
+    use super::{
+        check_store_conflicts, inspect_source_path, paths_overlap, validate_add_request,
+        AddOperationGuard,
+    };
     use crate::{
         app_state::AppState,
         domain::{AppStore, Game},
@@ -454,5 +773,67 @@ mod tests {
             .claim_game_add("hollow-knight")
             .expect("Guard 析构后应自动释放添加锁");
         state.release_operation(&reacquired);
+    }
+
+    #[test]
+    fn inspect_source_filters_utilities_and_ranks_main_executable_first() {
+        let workspace = crate::test_support::TempWorkspace::new("inspect-source-dir");
+        let game_dir = workspace.join("Hollow Knight");
+        fs::create_dir_all(game_dir.join("_CommonRedist")).unwrap();
+        fs::create_dir_all(game_dir.join("Engine").join("Binaries")).unwrap();
+        fs::write(game_dir.join("UnityCrashHandler64.exe"), vec![1u8; 4096]).unwrap();
+        fs::write(game_dir.join("unins000.exe"), vec![1u8; 4096]).unwrap();
+        fs::write(game_dir.join("ConfigTool.exe"), vec![1u8; 4096]).unwrap();
+        fs::write(game_dir.join("hollow_knight.exe"), vec![1u8; 200_000]).unwrap();
+        fs::write(
+            game_dir.join("_CommonRedist").join("vc_redist.x64.exe"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+        fs::write(
+            game_dir.join("Engine").join("Binaries").join("CrashReportClient.exe"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+
+        let inspected = inspect_source_path(&game_dir.to_string_lossy()).expect("目录扫描应成功");
+        assert_eq!(inspected.suggested_display_name, "Hollow Knight");
+        let names: Vec<&str> = inspected
+            .candidates
+            .iter()
+            .map(|c| c.file_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["hollow_knight.exe", "ConfigTool.exe"]);
+        assert!(inspected
+            .selected_executable
+            .as_deref()
+            .is_some_and(|p| p.ends_with("hollow_knight.exe")));
+    }
+
+    #[test]
+    fn inspect_source_accepts_direct_exe_and_rejects_non_exe_files() {
+        let workspace = crate::test_support::TempWorkspace::new("inspect-source-exe");
+        let game_dir = workspace.join("Celeste");
+        fs::create_dir_all(&game_dir).unwrap();
+        let exe = game_dir.join("Celeste.exe");
+        let alt = game_dir.join("Launcher.exe");
+        let readme = game_dir.join("readme.txt");
+        fs::write(&exe, vec![1u8; 200_000]).unwrap();
+        fs::write(&alt, vec![1u8; 200_000]).unwrap();
+        fs::write(&readme, b"hello").unwrap();
+
+        // 直接传入 Launcher.exe 应锁定其所在目录并将 Launcher.exe 置顶选中
+        let inspected = inspect_source_path(&alt.to_string_lossy()).expect("直接传 exe 应成功");
+        assert_eq!(inspected.suggested_display_name, "Celeste");
+        assert!(inspected
+            .selected_executable
+            .as_deref()
+            .is_some_and(|p| p.ends_with("Launcher.exe")));
+        assert_eq!(inspected.candidates[0].file_name, "Launcher.exe");
+        assert_eq!(inspected.candidates.len(), 2);
+
+        // 非 exe 文件被拒绝
+        assert!(inspect_source_path(&readme.to_string_lossy())
+            .is_err_and(|err| err.contains(".exe")));
     }
 }
