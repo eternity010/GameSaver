@@ -1,8 +1,72 @@
 use super::*;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedSaveManifest {
+    fs_id: u64,
+    size: u64,
+    server_mtime: Option<u64>,
+    manifest: CloudSaveManifest,
+}
+
+fn cache_file_path(cache_root: &Path, game_key: &str) -> Result<PathBuf, String> {
+    let remote_dir = CloudSaveService::remote_save_dir(game_key)?;
+    let folder = crate::services::CloudManifestService::cache_folder_name(&remote_dir);
+    Ok(cache_root.join(folder).join("manifest.cache.json"))
+}
+
+fn load_cached_manifest(
+    cache_root: &Path,
+    game_key: &str,
+    remote: &RemoteFile,
+) -> Option<CloudSaveManifest> {
+    let path = cache_file_path(cache_root, game_key).ok()?;
+    let bytes = fs::read(path).ok()?;
+    let cached = serde_json::from_slice::<CachedSaveManifest>(&bytes).ok()?;
+    if cached.fs_id == remote.fs_id
+        && cached.size == remote.size
+        && cached.server_mtime == remote.server_mtime
+        && validate(&cached.manifest, game_key).is_ok()
+    {
+        Some(cached.manifest)
+    } else {
+        None
+    }
+}
+
+fn save_cached_manifest(
+    cache_root: &Path,
+    game_key: &str,
+    remote: &RemoteFile,
+    manifest: &CloudSaveManifest,
+) {
+    let Ok(path) = cache_file_path(cache_root, game_key) else {
+        return;
+    };
+    let entry = CachedSaveManifest {
+        fs_id: remote.fs_id,
+        size: remote.size,
+        server_mtime: remote.server_mtime,
+        manifest: manifest.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&entry) else {
+        return;
+    };
+    let _ = crate::repositories::store_file::atomic_replace(&path, &bytes, "云端存档清单缓存");
+}
+
 pub(super) fn read_manifest(
     game_key: &str,
     files: Option<Vec<RemoteFile>>,
+    download: impl FnOnce(&RemoteFile) -> Result<Vec<u8>, String>,
+) -> Result<Option<CloudSaveManifest>, String> {
+    read_manifest_with_cache(game_key, files, None, download)
+}
+
+pub(super) fn read_manifest_with_cache(
+    game_key: &str,
+    files: Option<Vec<RemoteFile>>,
+    cache_root: Option<&Path>,
     download: impl FnOnce(&RemoteFile) -> Result<Vec<u8>, String>,
 ) -> Result<Option<CloudSaveManifest>, String> {
     let Some(files) = files else {
@@ -21,13 +85,23 @@ pub(super) fn read_manifest(
     if file.size > MAX_SAVE_PACKAGE_META_BYTES {
         return Err("云端存档清单过大".to_string());
     }
-    let raw = download(file)?;
-    if raw.len() as u64 > MAX_SAVE_PACKAGE_META_BYTES {
-        return Err("云端存档清单过大".to_string());
-    }
-    let mut manifest: CloudSaveManifest = serde_json::from_slice(&raw)
-        .map_err(|error| format!("云端存档清单损坏，已停止同步：{error}"))?;
-    validate(&manifest, game_key)?;
+    let mut manifest = if let Some(cached) =
+        cache_root.and_then(|root| load_cached_manifest(root, game_key, file))
+    {
+        cached
+    } else {
+        let raw = download(file)?;
+        if raw.len() as u64 > MAX_SAVE_PACKAGE_META_BYTES {
+            return Err("云端存档清单过大".to_string());
+        }
+        let parsed: CloudSaveManifest = serde_json::from_slice(&raw)
+            .map_err(|error| format!("云端存档清单损坏，已停止同步：{error}"))?;
+        validate(&parsed, game_key)?;
+        if let Some(root) = cache_root {
+            save_cached_manifest(root, game_key, file, &parsed);
+        }
+        parsed
+    };
     manifest.versions.retain(|version| {
         files
             .iter()
@@ -337,5 +411,71 @@ mod tests {
             .unwrap();
         assert_eq!(read.versions[0].version_id, "new");
         assert_eq!(read.latest_version_id.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn disk_cache_skips_redownload_until_remote_metadata_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "gamesaver-save-manifest-cache-test-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = sample();
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let downloads = Cell::new(0);
+
+        let mut listing = files(&manifest);
+        let manifest_idx = listing
+            .iter()
+            .position(|file| file.path.ends_with("/manifest.json"))
+            .unwrap();
+        listing[manifest_idx].fs_id = 1001;
+        listing[manifest_idx].size = raw.len() as u64;
+        listing[manifest_idx].server_mtime = Some(1700000000);
+
+        // 首次冷读：下载并写入缓存
+        let first = read_manifest_with_cache("test", Some(listing.clone()), Some(&dir), |_| {
+            downloads.set(downloads.get() + 1);
+            Ok(raw.clone())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(downloads.get(), 1);
+        assert_eq!(first.versions.len(), 2);
+
+        // 元信息未变：命中磁盘缓存，不再触发下载
+        let second = read_manifest_with_cache("test", Some(listing.clone()), Some(&dir), |_| {
+            downloads.set(downloads.get() + 1);
+            panic!("cache hit should not download");
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(downloads.get(), 1);
+        assert_eq!(second.versions.len(), 2);
+
+        // 远端 server_mtime 变更：自动失效并重新下载
+        listing[manifest_idx].server_mtime = Some(1700000099);
+        let third = read_manifest_with_cache("test", Some(listing.clone()), Some(&dir), |_| {
+            downloads.set(downloads.get() + 1);
+            Ok(raw.clone())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(downloads.get(), 2);
+        assert_eq!(third.versions.len(), 2);
+
+        // 缓存文件损坏时安全回退下载
+        let cache_path = cache_file_path(&dir, "test").unwrap();
+        fs::write(&cache_path, b"{broken").unwrap();
+        let fourth = read_manifest_with_cache("test", Some(listing), Some(&dir), |_| {
+            downloads.set(downloads.get() + 1);
+            Ok(raw.clone())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(downloads.get(), 3);
+        assert_eq!(fourth.versions.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

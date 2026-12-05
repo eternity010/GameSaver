@@ -491,7 +491,8 @@ impl CloudSaveService {
 
         let _temporary_file = TemporaryFileGuard(temp_file.clone());
         let files = client.list_if_exists(&Self::remote_save_dir(game_key)?)?;
-        manifest::read_manifest(game_key, files, |file| {
+        let cache_root = client.app_data_dir().join("cloud-save-manifest-cache");
+        manifest::read_manifest_with_cache(game_key, files, Some(&cache_root), |file| {
             client.download_file(file, &temp_file, |_, _| true)?;
             fs::read(&temp_file).map_err(|error| format!("读取云端存档清单失败：{error}"))
         })

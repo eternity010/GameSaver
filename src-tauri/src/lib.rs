@@ -537,8 +537,9 @@ mod tests {
     ];
 
     /// 体内直接命中这些名字时网络在下一层（服务层），逐个人工确认过，标记在这里。
-    const SERVICE_NETWORK_MARKERS: [&str; 8] = [
+    const SERVICE_NETWORK_MARKERS: [&str; 9] = [
         "BaiduAuthService::exchange_code(",
+        "CloudSaveService::get_sync_status(",
         "CloudSaveService::get_overview(",
         "CloudSaveService::fetch_manifest(",
         "CloudSaveService::delete_cloud_version(",

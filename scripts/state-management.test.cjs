@@ -58,6 +58,13 @@ function load(relative, exposed, replacements = {}) {
       dismissToast() {},
       invalidateLocalStorageCaches() {},
       invalidateCloudCaches() {},
+      getCachedCloudSaveOverview: () => null,
+      rememberCloudSaveOverview() {},
+      getStorageCacheEpoch: () => 0,
+      getCloudCacheEpoch: () => 0,
+      getBaiduConfig: async () => ({ checkCloudSaveOnLaunch: false }),
+      getBaiduStatus: async () => ({ authorized: false }),
+      getCloudSaveOverview: async () => ({ status: { syncState: "synced" }, versions: [] }),
       subscribeTaskChanged: () => () => {},
     } : {}),
     openPathInExplorer: async () => {},
@@ -199,6 +206,23 @@ async function overviewChecks() {
     await pending;
     assert.equal(detail.cloudSaveStatus.value, null);
   });
+  await check("conflict sync state opens the cloud save drawer when clicking sync latest", async () => {
+    const toasts = [];
+    const detail = load("src/components/GameDetailPage.vue", ["cloudSaveStatus", "cloudSaveLoaded", "cloudSaveLoading", "cloudSaveDrawerOpen", "baiduStatus", "baiduConfig", "syncLatestSave"], {
+      defineProps: () => ({ game: { ...gameA, saveProfileId: "profile-a" } }),
+      showToast: (msg, opts) => toasts.push({ msg, opts }),
+    });
+    detail.baiduConfig.value = { configured: true };
+    detail.baiduStatus.value = { authorized: true, expired: false };
+    detail.cloudSaveLoaded.value = true;
+    detail.cloudSaveLoading.value = false;
+    detail.cloudSaveStatus.value = { syncState: "conflict" };
+    await detail.syncLatestSave();
+    assert.equal(detail.cloudSaveDrawerOpen.value, true);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].opts.kind, "warning");
+    detail.dispose();
+  });
 }
 
 async function cloudOperationChecks() {
@@ -324,6 +348,29 @@ async function navigationChecks() {
     assert.equal(launches, 1);
     assert.equal(app.activePage.value, "detail");
     assert.equal(app.selectedGame.value.gameUid, gameA.gameUid);
+    app.dispose();
+  });
+  await check("quickLaunch warns when checkCloudSaveOnLaunch detects newer cloud save and lets user cancel to inspect", async () => {
+    const protectedGame = { ...gameA, saveProfileId: "profile-a" };
+    let launches = 0;
+    let confirmDecision = false;
+    const app = load("src/App.vue", ["quickLaunch", "activePage", "selectedGame"], {
+      getGameRuntime: async () => null,
+      getBaiduConfig: async () => ({ checkCloudSaveOnLaunch: true }),
+      getBaiduStatus: async () => ({ authorized: true, expired: false }),
+      getCloudSaveOverview: async () => ({ status: { syncState: "cloud_ahead" }, versions: [] }),
+      confirmAction: async () => confirmDecision,
+      launchGame: async () => { launches++; return "task-1"; },
+    });
+    await app.quickLaunch(protectedGame);
+    assert.equal(launches, 0);
+    assert.equal(app.activePage.value, "detail");
+    assert.equal(app.selectedGame.value.gameUid, protectedGame.gameUid);
+
+    app.activePage.value = "library";
+    confirmDecision = true;
+    await app.quickLaunch(protectedGame);
+    assert.equal(launches, 1);
     app.dispose();
   });
   await check("opening a game from transfers preserves transfers as back page and footer completion jumps to game", async () => {

@@ -7,6 +7,7 @@ import {
   type LibrarySettings,
   type LibraryStorageOverview,
 } from "./api";
+import type { CloudSaveOverview } from "./domain/game";
 
 export interface SettingsSnapshot {
   config: BaiduConfigView | null;
@@ -30,13 +31,23 @@ interface SettingsCacheEntry {
   cloudEpoch: number;
 }
 
+interface CloudSaveCacheEntry {
+  data: CloudSaveOverview;
+  fetchedAt: number;
+  storageEpoch: number;
+  cloudEpoch: number;
+}
+
 const STORAGE_OVERVIEW_FRESH_MS = 20_000;
 const SETTINGS_CACHE_TTL_MS = 60_000;
+const CLOUD_SAVE_OVERVIEW_TTL_MS = 60_000;
+const MAX_CLOUD_SAVE_CACHE = 50;
 
 let storageCacheEpoch = 0;
 let cloudCacheEpoch = 0;
 let storageCache: StorageCacheEntry | null = null;
 let settingsCache: SettingsCacheEntry | null = null;
+const cloudSaveCache = new Map<string, CloudSaveCacheEntry>();
 
 export function getStorageCacheEpoch(): number {
   return storageCacheEpoch;
@@ -139,6 +150,45 @@ export function invalidateLocalStorageCaches(): void {
   storageCacheEpoch++;
 }
 
+export function getCachedCloudSaveOverview(gameUid: string): {
+  data: CloudSaveOverview;
+  stale: boolean;
+} | null {
+  const entry = cloudSaveCache.get(gameUid);
+  if (!entry) return null;
+  const expired = Date.now() - entry.fetchedAt >= CLOUD_SAVE_OVERVIEW_TTL_MS;
+  const stale = expired
+    || entry.storageEpoch !== storageCacheEpoch
+    || entry.cloudEpoch !== cloudCacheEpoch;
+  return { data: entry.data, stale };
+}
+
+export function rememberCloudSaveOverview(
+  gameUid: string,
+  data: CloudSaveOverview,
+  startedStorageEpoch = storageCacheEpoch,
+  startedCloudEpoch = cloudCacheEpoch,
+): void {
+  if (cloudSaveCache.has(gameUid)) {
+    cloudSaveCache.delete(gameUid);
+  }
+  cloudSaveCache.set(gameUid, {
+    data,
+    fetchedAt: Date.now(),
+    storageEpoch: startedStorageEpoch,
+    cloudEpoch: startedCloudEpoch,
+  });
+  if (cloudSaveCache.size > MAX_CLOUD_SAVE_CACHE) {
+    const oldest = cloudSaveCache.keys().next().value;
+    if (oldest !== undefined) cloudSaveCache.delete(oldest);
+  }
+}
+
+export function invalidateCloudSaveOverview(gameUid?: string): void {
+  if (gameUid) cloudSaveCache.delete(gameUid);
+  else cloudSaveCache.clear();
+}
+
 /**
  * 云端文件或百度账号状态变化时调用（上传/删除本体包、云存档上传/删除、云端档案同步、切换账号）。
  *
@@ -150,6 +200,7 @@ export function invalidateCloudCaches(options?: { accountChanged?: boolean }): v
   if (options?.accountChanged) {
     clearCloudGameCoverCache();
     settingsCache = null;
+    cloudSaveCache.clear();
   }
 }
 
@@ -159,4 +210,5 @@ export function resetViewCachesForTest(): void {
   cloudCacheEpoch = 0;
   storageCache = null;
   settingsCache = null;
+  cloudSaveCache.clear();
 }

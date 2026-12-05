@@ -9,7 +9,14 @@ import type { BaiduConfigView, BaiduStatus } from "../api";
 import { gameStatusLabel, needsStoreUpload } from "../domain/game";
 import type { CloudSaveManifestVersion, CloudSaveSyncStatusView, CoverCrop, CoverPosition, Game, GameBodyVersion, GameRuntime, LaunchPrecheck, SaveProfile, SaveRootType, SaveScope, SaveVersionSummary } from "../domain/game";
 import { useTaskFeed } from "../taskFeed";
-import { invalidateCloudCaches, invalidateLocalStorageCaches } from "../cacheControl";
+import {
+  getCachedCloudSaveOverview,
+  getCloudCacheEpoch,
+  getStorageCacheEpoch,
+  invalidateCloudCaches,
+  invalidateLocalStorageCaches,
+  rememberCloudSaveOverview,
+} from "../cacheControl";
 import { showToast } from "../toast";
 
 const props = defineProps<{
@@ -278,7 +285,7 @@ async function submitRename() {
   }
 }
 
-async function refresh() {
+async function refresh(forceCloudOverview = true) {
   const gameUid = props.game.gameUid;
   const generation = ++refreshGeneration;
   cloudOverviewGeneration++;
@@ -286,21 +293,22 @@ async function refresh() {
   loading.value = true;
   error.value = "";
   cloudSaveError.value = "";
-  // 云端总览必须重新读取：它含一份「本地 ↔ 云端」的对比状态，而本页每一条会导致
-  // refresh() 的路径都可能改动本地存档——连「改保留数」都会按新上限删掉多余版本
-  // （见 update_save_profile_keep_versions），所以不能靠缓存跳过这次复查。
-  //
-  // 但「重新读取」不等于「先清空」：清空会让「同步最新」变灰、版本计数消失、状态
-  // 徽标闪回「查询中」，而这期间用户看到的只是同一份数据的旧快照。已有本游戏摘要
-  // 时保留它，把「不许基于过期 syncState 操作」交给按钮的 cloudSaveLoading 条件。
-  if (!cloudSaveLoaded.value || cloudOverviewGameUid !== gameUid) {
+  // 切换游戏回来若命中 60s 短缓存，先 0ms 回填上次云同步摘要，消除“查询中...”闪烁；
+  // 若需要复查（显式刷新或缓存过期/被跨页失效），则用 cloudSaveLoading 守住「同步最新」按钮。
+  const cachedOverview = getCachedCloudSaveOverview(gameUid);
+  if (cachedOverview && (!cloudSaveLoaded.value || cloudOverviewGameUid !== gameUid)) {
+    cloudSaveStatus.value = cachedOverview.data.status;
+    cloudSaveVersions.value = cachedOverview.data.versions;
+    cloudOverviewGameUid = gameUid;
+    cloudSaveLoaded.value = true;
+    cloudConnectionLoading.value = false;
+  } else if (!cloudSaveLoaded.value || cloudOverviewGameUid !== gameUid) {
     cloudSaveLoaded.value = false;
     cloudConnectionLoading.value = true;
   }
-  // 同步置位而不是等 loadCloudSaveOverview：refreshCloudState 在它之前还要先读两次
-  // 连接状态，这几毫秒里若不置位，「同步最新」会短暂可点并基于旧 syncState 下手。
-  cloudSaveLoading.value = true;
-  void refreshCloudState(gameUid, generation, true);
+  const needCloudRefresh = forceCloudOverview || !cachedOverview || cachedOverview.stale;
+  if (needCloudRefresh) cloudSaveLoading.value = true;
+  void refreshCloudState(gameUid, generation, needCloudRefresh);
   try {
     const detail = await getGameDetailView(gameUid);
     if (generation !== refreshGeneration || gameUid !== props.game.gameUid) return;
@@ -335,7 +343,11 @@ async function refreshCloudState(gameUid: string, generation: number, forceOverv
     baiduConfig.value = nextBaiduConfig;
     cloudConnectionLoading.value = false;
     if (baiduReady()) {
-      await loadCloudSaveOverview(forceOverview);
+      if (forceOverview || !cloudSaveLoaded.value || cloudOverviewGameUid !== gameUid) {
+        await loadCloudSaveOverview(forceOverview);
+      } else {
+        cloudSaveLoading.value = false;
+      }
     } else {
       cloudOverviewGeneration++;
       cloudOverviewPromise = null;
@@ -367,6 +379,8 @@ function loadCloudSaveOverview(force = false): Promise<void> {
   }
 
   const generation = ++cloudOverviewGeneration;
+  const startedStorageEpoch = getStorageCacheEpoch();
+  const startedCloudEpoch = getCloudCacheEpoch();
   const isCurrent = () => !detailListenersDisposed && generation === cloudOverviewGeneration && gameUid === props.game.gameUid;
   cloudOverviewGameUid = gameUid;
   cloudSaveLoading.value = true;
@@ -377,6 +391,7 @@ function loadCloudSaveOverview(force = false): Promise<void> {
       cloudSaveStatus.value = overview.status;
       cloudSaveVersions.value = overview.versions;
       cloudSaveLoaded.value = true;
+      rememberCloudSaveOverview(gameUid, overview, startedStorageEpoch, startedCloudEpoch);
     })
     .catch((reason) => {
       if (!isCurrent()) return;
@@ -448,8 +463,11 @@ async function syncLatestSave() {
   } else if (cloudSaveStatus.value.syncState === "cloud_ahead") {
     const latestCloud = cloudSaveVersions.value.find((version) => version.versionId === cloudSaveStatus.value?.latestCloudVersionId);
     if (latestCloud) await restoreCloudSave(latestCloud);
+  } else if (cloudSaveStatus.value.syncState === "conflict") {
+    cloudSaveDrawerOpen.value = true;
+    showToast("本地与云端存档存在冲突，请在云端存档列表中手动选择", { kind: "warning" });
   } else {
-    await refresh();
+    await refresh(true);
   }
 }
 
@@ -520,6 +538,31 @@ const launchButton = computed<{ label: string; disabled: boolean; spinning: bool
   };
 });
 
+async function confirmCloudSaveBeforeLaunch(): Promise<boolean> {
+  if (!saveProtectionEnabled.value || !baiduReady() || !baiduConfig.value?.checkCloudSaveOnLaunch) {
+    return true;
+  }
+  if (!cloudSaveLoaded.value || cloudSaveLoading.value) {
+    await Promise.race([
+      loadCloudSaveOverview(false).catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  }
+  const status = cloudSaveStatus.value;
+  if (!status || (status.syncState !== "cloud_ahead" && status.syncState !== "conflict")) {
+    return true;
+  }
+  const cloudTime = status.latestCloudCreatedAt ? `（${formatDate(status.latestCloudCreatedAt)}）` : "";
+  const prompt = status.syncState === "conflict"
+    ? `本地存档与百度网盘云端存档版本存在冲突${cloudTime}。\n\n点击「确定」直接用当前本地存档启动；点击「取消」暂不启动并打开云端存档列表手动选择。`
+    : `检测到百度网盘存在更新的跨设备存档${cloudTime}。\n\n点击「确定」直接用当前本地存档启动；点击「取消」暂不启动并打开云端存档列表进行还原。`;
+  const proceed = await confirmAction(prompt);
+  if (!proceed) {
+    cloudSaveDrawerOpen.value = true;
+  }
+  return proceed;
+}
+
 async function start() {
   // runtime 是唯一真相源：只要后端报告有 runtime，就绝不再拉起。
   if (exclusiveBusy.value || runtime.value || !precheck.value?.canLaunch) return;
@@ -527,8 +570,13 @@ async function start() {
   busy.value = true;
   launchPending.value = true;
   error.value = "";
-  message.value = "正在启动游戏";
+  message.value = "正在检查启动环境";
   try {
+    const shouldLaunch = await confirmCloudSaveBeforeLaunch();
+    if (!shouldLaunch || detailListenersDisposed || gameUid !== props.game.gameUid) {
+      return;
+    }
+    message.value = "正在启动游戏";
     await watchTask(await launchGame(gameUid));
   } catch (reason) {
     if (gameUid === props.game.gameUid) error.value = String(reason);
@@ -1238,7 +1286,7 @@ function handleDetailKeydown(event: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener("keydown", handleDetailKeydown);
-  void refresh();
+  void refresh(false);
   void taskFeed.refresh();
   void loadCover();
   void listen<{ captureId: string; gameUid: string }>("cover-capture-ready", (event) => {
@@ -1294,7 +1342,7 @@ onUnmounted(() => {
       <p>{{ error }}</p>
       <div class="detail-body-actions">
         <button type="button" @click="emit('back')">返回</button>
-        <button class="primary-button" type="button" @click="refresh">重试</button>
+        <button class="primary-button" type="button" @click="refresh(true)">重试</button>
       </div>
     </div>
 
@@ -1332,7 +1380,7 @@ onUnmounted(() => {
                 <button class="hero-ghost-btn" type="button" title="返回游戏库主页" @click="emit('back')">
                   <ArrowLeft :size="14" /><span>主页</span>
                 </button>
-                <button class="hero-ghost-btn" type="button" title="刷新游戏状态" aria-label="刷新游戏状态" :disabled="loading || busy" @click="refresh">
+                <button class="hero-ghost-btn" type="button" title="刷新游戏状态" aria-label="刷新游戏状态" :disabled="loading || busy" @click="refresh(true)">
                   <RefreshCw :size="14" :class="{ spin: loading }" />
                 </button>
               </div>

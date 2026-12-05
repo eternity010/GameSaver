@@ -10,12 +10,23 @@ use crate::{
 };
 use tauri::{AppHandle, Manager, State};
 
+/// 查询云端存档同步状态。
+///
+/// 内部经 `CloudSaveService::get_sync_status` 发起远端清单读取，必须走阻塞线程池，
+/// 避免阻塞 Tauri 主线程消息循环。
 #[tauri::command]
-pub fn get_cloud_save_status(
+pub async fn get_cloud_save_status(
     app: AppHandle,
-    state: State<AppState>,
     game_uid: String,
 ) -> Result<CloudSaveSyncStatusView, String> {
+    run_blocking(move || get_cloud_save_status_blocking(app, game_uid)).await
+}
+
+fn get_cloud_save_status_blocking(
+    app: AppHandle,
+    game_uid: String,
+) -> Result<CloudSaveSyncStatusView, String> {
+    let state = app.state::<AppState>();
     let store = state
         .store
         .lock()

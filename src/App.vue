@@ -2,12 +2,12 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AlertTriangle, CheckCircle2, CloudDownload, CloudUpload, FolderOpen, Gamepad2, HardDrive, Info, LayoutGrid, Library, Pencil, Play, Plus, RefreshCw, Settings, Search, ShieldCheck, X } from "@lucide/vue";
-import { clearCloudGameCoverCache, confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getCachedCloudGames, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, openPathInExplorer, renameGame, restartAsAdmin } from "./api";
+import { clearCloudGameCoverCache, confirmAction, confirmAppExit, deleteRemoteBodyPackage, discardGameCoverCapture, getBaiduConfig, getBaiduStatus, getCachedCloudGames, getCloudSaveOverview, getElevationStatus, getGameCoverUrl, getGameRuntime, getTask, installCloudGame, launchGame, listCloudGames, listGames, openPathInExplorer, renameGame, restartAsAdmin } from "./api";
 import type { AppTask, ElevationStatus } from "./api";
 import type { CloudGamePage, CloudGameSummary, CloudGameVersion } from "./api";
 import { gameStatusLabel, needsStoreUpload, type Game } from "./domain/game";
 import { subscribeTaskChanged, taskPolicyOf, useTaskFeed } from "./taskFeed";
-import { invalidateCloudCaches, invalidateLocalStorageCaches } from "./cacheControl";
+import { getCachedCloudSaveOverview, getCloudCacheEpoch, getStorageCacheEpoch, invalidateCloudCaches, invalidateLocalStorageCaches, rememberCloudSaveOverview } from "./cacheControl";
 import { useToasts } from "./toast";
 import AddGameWizard from "./components/AddGameWizard.vue";
 import GameDetailPage from "./components/GameDetailPage.vue";
@@ -1104,6 +1104,45 @@ function finishPendingCoverCapture(captureId: string) {
   if (pendingCoverCapture.value?.captureId === captureId) pendingCoverCapture.value = null;
 }
 
+async function confirmCloudSaveBeforeQuickLaunch(game: Game): Promise<boolean> {
+  if (!game.saveProfileId) return true;
+  try {
+    const [baiduConfig, baiduStatus] = await Promise.all([getBaiduConfig(), getBaiduStatus()]);
+    if (
+      appDisposed
+      || !baiduConfig.checkCloudSaveOnLaunch
+      || !baiduStatus.authorized
+      || baiduStatus.expired
+      || baiduStatus.refreshError
+    ) {
+      return true;
+    }
+    const cached = getCachedCloudSaveOverview(game.gameUid);
+    let overview = cached && !cached.stale ? cached.data : null;
+    if (!overview) {
+      const startedStorageEpoch = getStorageCacheEpoch();
+      const startedCloudEpoch = getCloudCacheEpoch();
+      overview = await Promise.race([
+        getCloudSaveOverview(game.gameUid).then((fetched) => {
+          rememberCloudSaveOverview(game.gameUid, fetched, startedStorageEpoch, startedCloudEpoch);
+          return fetched;
+        }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+      ]);
+    }
+    const syncState = overview?.status.syncState;
+    if (!overview || (syncState !== "cloud_ahead" && syncState !== "conflict")) {
+      return true;
+    }
+    const prompt = syncState === "conflict"
+      ? `「${game.displayName}」的本地存档与百度网盘云端存档存在冲突。\n\n点击「确定」直接用本地存档启动；点击「取消」暂不启动并前往详情页手动选择。`
+      : `检测到「${game.displayName}」在百度网盘有更新的跨设备存档。\n\n点击「确定」直接用本地存档启动；点击「取消」暂不启动并前往详情页还原云端存档。`;
+    return await confirmAction(prompt);
+  } catch {
+    return true;
+  }
+}
+
 async function quickLaunch(game: Game) {
   if (appDisposed || quickLaunchPending.has(game.gameUid)) return;
   if (game.lifecycle !== "active") {
@@ -1129,6 +1168,12 @@ async function quickLaunch(game: Game) {
     } catch {
     }
     if (appDisposed) return;
+    const proceed = await confirmCloudSaveBeforeQuickLaunch(game);
+    if (appDisposed) return;
+    if (!proceed) {
+      showResult();
+      return;
+    }
     try {
       await launchGame(game.gameUid);
       showResult();

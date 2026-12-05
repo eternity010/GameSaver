@@ -383,6 +383,10 @@ impl BaiduNetdiskClient {
             .ok_or_else(|| AUTHORIZATION_CHANGED.to_string())
     }
 
+    pub(crate) fn app_data_dir(&self) -> &Path {
+        &self.app_data_dir
+    }
+
     fn synchronize_authorization(&self) -> Result<(), String> {
         let Some(revision) = self.authorization_revision.as_deref() else {
             return Ok(());
