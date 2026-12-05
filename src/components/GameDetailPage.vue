@@ -23,6 +23,7 @@ const props = defineProps<{
   game: Game;
   initialError?: string;
   initialOpenCloudDrawer?: boolean;
+  cloudDrawerRequestKey?: number;
   coverUrl?: string;
   pendingCoverCapture?: { captureId: string; gameUid: string } | null;
 }>();
@@ -231,8 +232,10 @@ const TASK_POLL_FALLBACK_MS = 5000;
 const TASK_EVENT_DEBOUNCE_MS = 120;
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let taskEventTimer: ReturnType<typeof setTimeout> | undefined;
-// 当前正在轮询的任务 id。用于「同一场会话不重复接回」，也让 reattach 不会死循环。
+// 当前正在轮询的活跃任务 id；任务进入终态后立即清空，以免阻挡同游戏的后续事件。
 let watchedTaskId: string | undefined;
+// 已完成并处理过的任务 id 集合，防止 runtime 尚未摘除前 reattachRuntimeTask 重复接回造成死循环。
+const completedWatchedTaskIds = new Set<string>();
 let taskReadGeneration = 0;
 let refreshGeneration = 0;
 let cloudOverviewPromise: Promise<void> | null = null;
@@ -473,6 +476,8 @@ async function syncLatestSave() {
 }
 
 function cloudSaveStatusText(): string {
+  if (saveUploadTransfer.active.value) return "正在同步至云端...";
+  if (cloudRestoreActive.value) return "正在从云端还原...";
   // 只有还没有任何摘要时才报「查询中」；已有摘要时不因一次后台复查把徽标刷掉。
   if (!cloudSaveStatus.value && (cloudConnectionLoading.value || cloudSaveLoading.value)) return "查询中...";
   if (!baiduReady()) return "网盘未连接";
@@ -497,6 +502,7 @@ function cloudSaveStatusText(): string {
 }
 
 function cloudSaveStatusBadgeClass(): string {
+  if (saveUploadTransfer.active.value || cloudRestoreActive.value) return "badge-cloud";
   if (!baiduReady()) return "badge-offline";
   if (!cloudSaveStatus.value) return "";
   switch (cloudSaveStatus.value.syncState) {
@@ -616,6 +622,8 @@ async function watchTask(taskId: string, gameUid: string = props.game.gameUid) {
     message.value = task.message;
     taskProgress.value = task.progress;
     if (task.status === "success") {
+      completedWatchedTaskIds.add(taskId);
+      if (watchedTaskId === taskId) watchedTaskId = undefined;
       busy.value = false;
       if (task.taskType === "launch_game") {
         void taskFeed.refresh();
@@ -625,6 +633,8 @@ async function watchTask(taskId: string, gameUid: string = props.game.gameUid) {
       return;
     }
     if (task.status === "failed" || task.status === "cancelled" || task.status === "interrupted") {
+      completedWatchedTaskIds.add(taskId);
+      if (watchedTaskId === taskId) watchedTaskId = undefined;
       busy.value = false;
       const failure = task.error || task.message || (task.status === "interrupted" ? "任务异常中断" : "操作失败");
       await refresh();
@@ -648,7 +658,7 @@ async function watchTask(taskId: string, gameUid: string = props.game.gameUid) {
  */
 function reattachRuntimeTask() {
   const taskId = runtime.value?.taskId;
-  if (!taskId || taskId === watchedTaskId) return;
+  if (!taskId || taskId === watchedTaskId || completedWatchedTaskIds.has(taskId)) return;
   void watchTask(taskId, props.game.gameUid);
 }
 
@@ -1225,6 +1235,14 @@ watch(() => props.initialError, (value) => {
   if (value) error.value = value;
 });
 
+watch(() => props.initialOpenCloudDrawer, (open) => {
+  if (open) void openCloudSaveDrawer();
+});
+
+watch(() => props.cloudDrawerRequestKey, (key) => {
+  if (key && key > 0) void openCloudSaveDrawer();
+});
+
 // 这里原先有一个 watch(() => props.game.gameUid) 用来在切换游戏时手工清理上一场的
 // 会话跟踪、进度与消息。父级现在用 :key="gameUid" 渲染本组件，切换游戏会直接重建
 // 实例，局部状态天然是新局，该 watcher 再也不会触发。保留这段说明是因为**不要**
@@ -1264,6 +1282,8 @@ watch(taskFeed.tasks, (tasks) => {
   }
   let newlyCompletedCloudTask = false;
   let newlySucceededCloudTask = false;
+  let newlySucceededUpload = false;
+  let newlyFailedUploadError = "";
   for (const entry of tasks) {
     if (
       entry.gameUid !== props.game.gameUid ||
@@ -1275,9 +1295,23 @@ watch(taskFeed.tasks, (tasks) => {
     if (seenTerminalCloudSyncIds.has(entry.taskId)) continue;
     seenTerminalCloudSyncIds.add(entry.taskId);
     newlyCompletedCloudTask = true;
-    if (entry.status === "success") newlySucceededCloudTask = true;
+    if (entry.status === "success") {
+      newlySucceededCloudTask = true;
+      if (entry.taskType === "sync_cloud_save") newlySucceededUpload = true;
+    } else if (
+      entry.taskType === "sync_cloud_save" &&
+      (entry.status === "failed" || entry.status === "interrupted")
+    ) {
+      newlyFailedUploadError = entry.error || entry.message || "云端存档同步失败";
+    }
   }
   if (!newlyCompletedCloudTask) return;
+  if (newlyFailedUploadError) {
+    saveUploadTransfer.failure.value = newlyFailedUploadError;
+    showToast(`云端存档同步失败：${newlyFailedUploadError}`, { kind: "warning" });
+  } else if (newlySucceededUpload) {
+    saveUploadTransfer.failure.value = "";
+  }
   invalidateCloudCaches();
   void refresh(true).then(() => {
     if (!detailListenersDisposed && newlySucceededCloudTask) emit("refresh");

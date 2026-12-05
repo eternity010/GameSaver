@@ -419,30 +419,42 @@ fn finish_game_session(
     state.update_runtime(&game.game_uid, |runtime| {
         runtime.status = GameRuntimeStatus::Saving;
     });
+    // 游戏退出提交前重读最新 store 中的配置与基线，避免长时间游玩期间调整过保留数或范围后
+    // 仍沿用启动那一刻的旧快照。
+    let (latest_game, latest_profile, latest_version) =
+        load_latest_session_context(&state, &game.game_uid)
+            .unwrap_or_else(|| (game.clone(), profile.cloned(), latest.cloned()));
     TaskService::update(
         &state,
         task_id,
         TaskStatus::Running,
         70,
-        if profile.is_some() {
+        if latest_profile.is_some() {
             "游戏已退出，正在提交存档版本"
         } else {
             "游戏已退出，正在更新游戏状态"
         },
         None,
     );
-    let version = profile
-        .map(|profile| {
-            SaveRepository::commit(app, game, profile, latest, |progress, message| {
-                TaskService::update(
-                    &state,
-                    task_id,
-                    TaskStatus::Running,
-                    70 + progress / 3,
-                    message,
-                    None,
-                );
-            })
+    let version = latest_profile
+        .as_ref()
+        .map(|active_profile| {
+            SaveRepository::commit(
+                app,
+                &latest_game,
+                active_profile,
+                latest_version.as_ref(),
+                |progress, message| {
+                    TaskService::update(
+                        &state,
+                        task_id,
+                        TaskStatus::Running,
+                        70 + progress / 3,
+                        message,
+                        None,
+                    );
+                },
+            )
         })
         .transpose()?
         .flatten();
@@ -466,8 +478,19 @@ fn finish_game_session(
             // 上一次恢复的旧版本误当成仍然需要保护的本地版本。
             game_record.latest_save_version_id = Some(version_id.clone());
             game_record.last_played_at = Some(now);
+            let active_profile_id = game_record.save_profile_id.clone();
 
-            let keep_versions = profile.map(|p| p.keep_versions).unwrap_or(5);
+            let keep_versions = active_profile_id
+                .as_deref()
+                .and_then(|pid| {
+                    candidate
+                        .save_profiles
+                        .iter()
+                        .find(|p| p.game_uid == game.game_uid && p.profile_id == pid && p.enabled)
+                        .map(|p| p.keep_versions)
+                })
+                .or_else(|| latest_profile.as_ref().map(|p| p.keep_versions))
+                .unwrap_or(5);
             let pruned =
                 SaveRepository::prune_game_save_versions(candidate, &game.game_uid, keep_versions);
             GameRepository::persist(app, candidate)?;
@@ -499,7 +522,12 @@ fn finish_game_session(
     // 自洽（最多多留几个已无引用的对象文件）。若把回收放进上面的闭包、跑在持久化之前，
     // 一旦 `persist` 失败，磁盘清单就会列着对象已被删除的版本，那些版本将永远无法恢复。
     if let Some(versions) = pruned_versions.as_ref() {
-        let _ = SaveRepository::collect_garbage(app, versions);
+        if let Err(error) = SaveRepository::collect_garbage(app, versions) {
+            crate::logging::warn(format!(
+                "游戏退出后回收旧存档对象失败（不影响新版本落盘）：game_uid={} error={error}",
+                game.game_uid
+            ));
+        }
     }
     if let Some(version) = pending_version.as_ref() {
         crate::repositories::release_pending_objects(version);
@@ -510,7 +538,7 @@ fn finish_game_session(
         .unwrap_or(false)
     {
         "游戏已退出，存档版本已提交"
-    } else if profile.is_none() {
+    } else if latest_profile.is_none() {
         "游戏已退出，未启用存档保护"
     } else {
         "游戏已退出，没有新的存档变化"
@@ -751,18 +779,11 @@ fn conclude_session(
                 if let Some(version_id) = summary.get("versionId").and_then(|v| v.as_str()) {
                     let app_data_dir = app.path().app_data_dir().ok();
                     if should_auto_sync_save(app_data_dir.as_deref()) {
-                        if let Err(error) =
-                            crate::commands::cloud_save_commands::start_upload_save_version_task(
-                                app.clone(),
-                                app.state::<AppState>(),
-                                game_uid.to_string(),
-                                version_id.to_string(),
-                            )
-                        {
-                            crate::logging::warn(format!(
-                                "游戏退出后启动自动云存档同步失败：game_uid={game_uid} version_id={version_id} error={error}"
-                            ));
-                        }
+                        crate::commands::cloud_save_commands::start_auto_upload_save_version_task(
+                            app.clone(),
+                            game_uid.to_string(),
+                            version_id.to_string(),
+                        );
                     }
                 }
             }
@@ -937,6 +958,16 @@ fn load_session_inputs(
         .lock()
         .map_err(|_| "lock GameSaver store failed".to_string())?;
     Ok(session_inputs_from_store(&store, game))
+}
+
+fn load_latest_session_context(
+    state: &AppState,
+    game_uid: &str,
+) -> Option<(Game, Option<SaveProfile>, Option<SaveVersion>)> {
+    let store = state.store.lock().ok()?;
+    let current = GameLibraryService::find(&store, game_uid)?;
+    let (profile, latest) = session_inputs_from_store(&store, &current);
+    Some((current, profile, latest))
 }
 
 /// 从 store 里挑出该游戏当前生效的存档配置与最近一版存档。
@@ -1437,5 +1468,49 @@ mod tests {
             !super::has_running_process_in_directory(&game_dir),
             "外部进程退出后应恢复允许启动"
         );
+    }
+
+    #[test]
+    fn load_latest_session_context_reads_updated_keep_versions_and_baseline() {
+        use crate::domain::{SaveProfile, SaveScope};
+
+        let dir = temp_root();
+        let state = test_state(&dir);
+        let mut game = Game::new_pending("Sample", dir.to_string_lossy(), "run.exe");
+        let mut profile = SaveProfile::new(
+            game.game_uid.clone(),
+            "hash".into(),
+            vec![SaveScope::new_manual(dir.to_string_lossy().into_owned())],
+            90,
+            "0".into(),
+        );
+        profile.keep_versions = 5;
+        game.activate(profile.profile_id.clone());
+        let uid = game.game_uid.clone();
+
+        {
+            let mut store = state.store.lock().unwrap();
+            store.games.push(game);
+            store.save_profiles.push(profile);
+        }
+
+        // 模拟运行期间保留数被改成 12，且基线指针指向新版本 v2
+        {
+            let mut store = state.store.lock().unwrap();
+            store.save_profiles[0].keep_versions = 12;
+            store.save_versions.push(SaveVersion {
+                version_id: "v2".into(),
+                game_uid: uid.clone(),
+                created_at: "200".into(),
+                files: Vec::new(),
+                total_bytes: 0,
+            });
+            store.games[0].latest_save_version_id = Some("v2".into());
+        }
+
+        let (_, fresh_profile, fresh_latest) =
+            super::load_latest_session_context(&state, &uid).expect("应读到最新上下文");
+        assert_eq!(fresh_profile.unwrap().keep_versions, 12);
+        assert_eq!(fresh_latest.unwrap().version_id, "v2");
     }
 }

@@ -46,6 +46,7 @@ let gamesLoadedAt = 0;
 const selectedGame = ref<Game | null>(null);
 const selectedGameError = ref("");
 const selectedGameOpenCloudDrawer = ref(false);
+const selectedGameCloudDrawerRequestKey = ref(0);
 const pendingCoverCapture = ref<{ captureId: string; gameUid: string } | null>(null);
 const cloudInstallUid = ref("");
 const cloudOperationTaskId = ref("");
@@ -106,6 +107,18 @@ const railRenameError = ref("");
 const railRenameInputRef = ref<HTMLInputElement | null>(null);
 const observedTaskStatuses = new Map<string, AppTask["status"]>();
 const observedRemovalCommits = new Set<string>();
+let taskBaselineCaptured = taskFeed.loading ? !taskFeed.loading.value : true;
+if (tasks.value.length > 0) {
+  for (const task of tasks.value) {
+    observedTaskStatuses.set(task.taskId, task.status);
+  }
+  taskBaselineCaptured = true;
+}
+if (taskFeed.loading) {
+  watch(taskFeed.loading, (isLoading) => {
+    if (!isLoading) taskBaselineCaptured = true;
+  });
+}
 
 const isActiveTask = (task: AppTask) => task.status === "pending" || task.status === "running";
 
@@ -160,16 +173,30 @@ const runningGameUids = computed(
     ),
 );
 const runningGameCount = computed(() => runningGameUids.value.size);
+const syncingGameUids = computed(
+  () =>
+    new Set(
+      tasks.value
+        .filter(
+          (task) =>
+            (task.taskType === "sync_cloud_save" || task.taskType === "restore_cloud_save")
+            && isActiveTask(task)
+            && task.gameUid,
+        )
+        .map((task) => task.gameUid as string),
+    ),
+);
 
 // 自动同步是后台静默触发的，唯一的「响」就落在失败信号 + 传输中心的重试入口上。
+// 只统计上传同步（sync_cloud_save），不把云端还原失败误标成「未同步到网盘」；
 // 同一游戏可能堆着多条历史同步记录，只有「最近一条」才代表当前状态——否则一次
 // 早先的失败会永远钉在卡片上，哪怕后来已经同步成功。
 const unsyncedSyncTasks = computed(() => {
   const latestSyncByGame = new Map<string, AppTask>();
   for (const task of tasks.value) {
-    if (task.category !== "cloud_save_sync" || !task.gameUid) continue;
+    if (task.taskType !== "sync_cloud_save" || !task.gameUid) continue;
     const current = latestSyncByGame.get(task.gameUid);
-    if (!current || parseTimestamp(task.createdAt) >= parseTimestamp(current.createdAt)) {
+    if (!current || parseTimestamp(task.createdAt) > parseTimestamp(current.createdAt)) {
       latestSyncByGame.set(task.gameUid, task);
     }
   }
@@ -464,6 +491,13 @@ watch(activePage, (page, previousPage) => {
 }, { flush: "sync" });
 
 watch(tasks, (nextTasks) => {
+  if (!taskBaselineCaptured) {
+    for (const task of nextTasks) {
+      observedTaskStatuses.set(task.taskId, task.status);
+    }
+    taskBaselineCaptured = true;
+    return;
+  }
   let sessionFinished = false;
   let installationFinished = false;
   let accountRestored = false;
@@ -481,8 +515,7 @@ watch(tasks, (nextTasks) => {
       taskPolicyOf(task).badge
       && task.category !== "session"
       && task.status === "success"
-      && previousStatus
-      && isActiveTask({ ...task, status: previousStatus })
+      && (!previousStatus || isActiveTask({ ...task, status: previousStatus }))
     ) {
       newlyCompletedTransfer = task;
     }
@@ -510,7 +543,7 @@ watch(tasks, (nextTasks) => {
         localRemovalChanged = true;
       }
     }
-    if (task.category === "session" && previousStatus && isActiveTask({ ...task, status: previousStatus }) && !isActiveTask(task)) {
+    if (task.category === "session" && (!previousStatus || isActiveTask({ ...task, status: previousStatus })) && !isActiveTask(task)) {
       sessionFinished = true;
     }
     if (task.taskType === "install_cloud_game" && task.status === "success" && previousStatus !== "success") {
@@ -1047,6 +1080,7 @@ function openGame(game: Game, detailError = "", openCloudDrawer = false) {
   selectedGame.value = game;
   selectedGameError.value = detailError;
   selectedGameOpenCloudDrawer.value = openCloudDrawer;
+  if (openCloudDrawer) selectedGameCloudDrawerRequestKey.value++;
   activePage.value = "detail";
   document.querySelector(".library-stage")?.scrollTo({ top: 0 });
 }
@@ -1571,6 +1605,7 @@ async function finishAddGame(completedGame?: Game) {
                   <span class="rail-item-title">{{ game.displayName }}</span>
                   <span class="rail-item-indicators">
                     <i v-if="runningGameUids.has(game.gameUid)" class="rail-dot rail-dot-running" title="运行中"></i>
+                    <i v-else-if="syncingGameUids.has(game.gameUid)" class="rail-dot rail-dot-syncing" title="云存档同步中"></i>
                     <i v-if="unsyncedGameUids.has(game.gameUid)" class="rail-dot rail-dot-danger" title="存档未同步"></i>
                     <i v-else-if="needsStoreUpload(game)" class="rail-dot rail-dot-warn" title="待上传商店"></i>
                     <i v-else-if="gameStatusLabel(game) !== '可启动'" class="rail-dot rail-dot-warn" :title="gameStatusLabel(game)"></i>
@@ -1591,6 +1626,7 @@ async function finishAddGame(completedGame?: Game) {
             :cover-url="selectedGame ? coverUrls[selectedGame.gameUid] : ''"
             :initial-error="selectedGameError"
             :initial-open-cloud-drawer="selectedGameOpenCloudDrawer"
+            :cloud-drawer-request-key="selectedGameCloudDrawerRequestKey"
             :pending-cover-capture="pendingCoverCapture"
             @back="activePage = detailBackPage"
             @settings="activePage = 'settings'"
@@ -1653,10 +1689,11 @@ async function finishAddGame(completedGame?: Game) {
                     />
                     <div v-else class="cover-placeholder"><Gamepad2 :size="34" /></div>
                     <div
-                      v-if="runningGameUids.has(game.gameUid) || needsStoreUpload(game) || unsyncedGameUids.has(game.gameUid)"
+                      v-if="runningGameUids.has(game.gameUid) || syncingGameUids.has(game.gameUid) || needsStoreUpload(game) || unsyncedGameUids.has(game.gameUid)"
                       class="steam-card-badges"
                     >
                       <span v-if="runningGameUids.has(game.gameUid)" class="cover-pill cover-pill-running"><i></i>运行中</span>
+                      <span v-else-if="syncingGameUids.has(game.gameUid)" class="cover-pill cover-pill-syncing"><i></i>同步中</span>
                       <span v-if="needsStoreUpload(game)" class="cover-pill cover-pill-upload">待上传商店</span>
                       <span v-if="unsyncedGameUids.has(game.gameUid)" class="cover-pill cover-pill-warn" title="最近一次自动同步存档失败，可在传输中心重试">存档未同步</span>
                     </div>
@@ -1681,12 +1718,12 @@ async function finishAddGame(completedGame?: Game) {
                         v-else
                         class="steam-card-play"
                         type="button"
-                        :disabled="runningGameUids.has(game.gameUid) || quickLaunchPending.has(game.gameUid)"
+                        :disabled="runningGameUids.has(game.gameUid) || syncingGameUids.has(game.gameUid) || quickLaunchPending.has(game.gameUid)"
                         @click.stop="quickLaunch(game)"
                         @keyup.enter.stop
                       >
-                        <Play v-if="!runningGameUids.has(game.gameUid) && !quickLaunchPending.has(game.gameUid)" :size="12" />
-                        <span>{{ runningGameUids.has(game.gameUid) ? "运行中" : quickLaunchPending.has(game.gameUid) ? "启动中..." : "启动" }}</span>
+                        <Play v-if="!runningGameUids.has(game.gameUid) && !syncingGameUids.has(game.gameUid) && !quickLaunchPending.has(game.gameUid)" :size="12" />
+                        <span>{{ runningGameUids.has(game.gameUid) ? "运行中" : syncingGameUids.has(game.gameUid) ? "同步中..." : quickLaunchPending.has(game.gameUid) ? "启动中..." : "启动" }}</span>
                       </button>
                     </div>
                   </div>
@@ -1776,11 +1813,11 @@ async function finishAddGame(completedGame?: Game) {
         class="rail-context-item is-primary"
         type="button"
         role="menuitem"
-        :disabled="runningGameUids.has(railContextMenu.game.gameUid) || quickLaunchPending.has(railContextMenu.game.gameUid)"
+        :disabled="runningGameUids.has(railContextMenu.game.gameUid) || syncingGameUids.has(railContextMenu.game.gameUid) || quickLaunchPending.has(railContextMenu.game.gameUid)"
         @click="quickLaunch(railContextMenu.game); closeRailContextMenu()"
       >
         <Play :size="14" />
-        <span>{{ runningGameUids.has(railContextMenu.game.gameUid) ? "正在运行" : quickLaunchPending.has(railContextMenu.game.gameUid) ? "正在启动..." : "启动游戏" }}</span>
+        <span>{{ runningGameUids.has(railContextMenu.game.gameUid) ? "正在运行" : syncingGameUids.has(railContextMenu.game.gameUid) ? "云存档同步中..." : quickLaunchPending.has(railContextMenu.game.gameUid) ? "正在启动..." : "启动游戏" }}</span>
       </button>
       <button
         class="rail-context-item"

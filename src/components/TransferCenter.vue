@@ -148,17 +148,45 @@ async function retry(task: AppTask) {
   }
 }
 
+function focusAttentionTasks() {
+  if (failedCount.value === 0) {
+    statusFilter.value = "all";
+    return;
+  }
+  const hasFailed = allTransferTasks.value.some((task) => task.status === "failed");
+  statusFilter.value = hasFailed ? "failed" : "interrupted";
+}
+
+function selectBatchRetryCandidates(candidates: AppTask[]): { selected: AppTask[]; skippedDuplicates: number } {
+  const ordered = [...candidates].sort((left, right) => compareCreatedAt(right, left));
+  const seenCloudSyncGames = new Set<string>();
+  const selected: AppTask[] = [];
+  let skippedDuplicates = 0;
+  for (const task of ordered) {
+    if (task.retry?.operation === "sync_cloud_save" && task.retry.gameUid) {
+      if (seenCloudSyncGames.has(task.retry.gameUid)) {
+        skippedDuplicates++;
+        continue;
+      }
+      seenCloudSyncGames.add(task.retry.gameUid);
+    }
+    selected.push(task);
+  }
+  return { selected, skippedDuplicates };
+}
+
 async function retryAllFailed() {
-  const candidates = retryableFailedTasks.value;
+  const { selected: candidates, skippedDuplicates } = selectBatchRetryCandidates(retryableFailedTasks.value);
   if (!candidates.length || retrying.value) return;
   const hasReplaceInstall = candidates.some((task) => {
     const info = task.retry;
     if (info?.operation !== "install_cloud_game") return false;
     return props.games.some((game) => info.gameKey ? game.gameKey === info.gameKey : game.gameUid === info.gameUid);
   });
+  const duplicateHint = skippedDuplicates > 0 ? `（同一游戏的多条云同步失败记录将仅重试最新 1 条，自动跳过 ${skippedDuplicates} 条旧记录）` : "";
   const confirmMessage = hasReplaceInstall
-    ? `将批量重试 ${candidates.length} 项失败或中断的任务（包含会替换本地游戏本体的云端安装，受保护存档仍会保留）。确定继续吗？`
-    : `将批量重试 ${candidates.length} 项失败或中断的任务。确定继续吗？`;
+    ? `将批量重试 ${candidates.length} 项失败或中断的任务${duplicateHint}（包含会替换本地游戏本体的云端安装，受保护存档仍会保留）。确定继续吗？`
+    : `将批量重试 ${candidates.length} 项失败或中断的任务${duplicateHint}。确定继续吗？`;
   if (!(await confirmAction(confirmMessage))) return;
 
   retrying.value = "all";
@@ -176,7 +204,8 @@ async function retryAllFailed() {
     }
     await refresh();
     if (started > 0) {
-      actionNotice.value = `已重新提交 ${started} 项失败任务。`;
+      const skipSuffix = skippedDuplicates > 0 ? `，已跳过 ${skippedDuplicates} 条同游戏旧同步记录` : "";
+      actionNotice.value = `已重新提交 ${started} 项失败任务${skipSuffix}。`;
       showToast(`已重新提交 ${started} 项失败任务`, { kind: "success" });
     }
     if (failures.length) {
@@ -389,7 +418,7 @@ onUnmounted(() => {
             <strong>{{ activeCount }}</strong>
             <span>进行中</span>
           </button>
-          <button class="downloads-metric" :class="{ 'is-alert': failedCount > 0 }" type="button" title="筛选失败任务" @click="statusFilter = failedCount > 0 ? 'failed' : 'all'">
+          <button class="downloads-metric" :class="{ 'is-alert': failedCount > 0 }" type="button" title="筛选需关注任务" @click="focusAttentionTasks">
             <strong>{{ failedCount }}</strong>
             <span>需关注</span>
           </button>

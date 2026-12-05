@@ -159,7 +159,7 @@ impl SaveRepository {
             for old_file in latest.files.iter().filter(|file| !file.deleted) {
                 let still_present = collected_by_location
                     .get(&(
-                        old_file.root_type,
+                        effective_entry_root_type(old_file),
                         normalize_relative(&old_file.relative_path),
                     ))
                     .is_some_and(|bucket| {
@@ -2412,17 +2412,75 @@ fn skip_utf8_char(bytes: &[u8], index: usize) -> usize {
     next
 }
 
+const STABLE_READ_MAX_ATTEMPTS: usize = 3;
+const STABLE_READ_RETRY_BASE_MS: u64 = 150;
+
+fn is_transient_read_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
 fn read_stable_file(path: &Path) -> Result<(Vec<u8>, u64), String> {
-    let before = fs::metadata(path).map_err(|err| format!("读取存档文件失败：{err}"))?;
-    let mut file = fs::File::open(path).map_err(|err| format!("打开存档文件失败：{err}"))?;
-    let mut bytes = Vec::with_capacity(before.len().min(8 * 1024 * 1024) as usize);
-    file.read_to_end(&mut bytes)
-        .map_err(|err| format!("读取存档文件失败：{err}"))?;
-    let after = fs::metadata(path).map_err(|err| format!("确认存档文件状态失败：{err}"))?;
-    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
-        return Err(format!("存档文件在读取期间发生变化：{}", path.display()));
+    read_stable_file_with_retry(
+        path,
+        STABLE_READ_MAX_ATTEMPTS,
+        |attempt| std::thread::sleep(std::time::Duration::from_millis(STABLE_READ_RETRY_BASE_MS * (attempt as u64 + 1))),
+        |_| {},
+    )
+}
+
+fn read_stable_file_with_retry(
+    path: &Path,
+    max_attempts: usize,
+    mut wait_retry: impl FnMut(usize),
+    mut on_after_read: impl FnMut(usize),
+) -> Result<(Vec<u8>, u64), String> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        let last_attempt = attempt + 1 >= attempts;
+        let before = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err) if !last_attempt && is_transient_read_error(&err) => {
+                wait_retry(attempt);
+                continue;
+            }
+            Err(err) => return Err(format!("读取存档文件失败：{err}")),
+        };
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if !last_attempt && is_transient_read_error(&err) => {
+                wait_retry(attempt);
+                continue;
+            }
+            Err(err) => return Err(format!("打开存档文件失败：{err}")),
+        };
+        let mut bytes = Vec::with_capacity(before.len().min(8 * 1024 * 1024) as usize);
+        if let Err(err) = file.read_to_end(&mut bytes) {
+            if !last_attempt && is_transient_read_error(&err) {
+                wait_retry(attempt);
+                continue;
+            }
+            return Err(format!("读取存档文件失败：{err}"));
+        }
+        on_after_read(attempt);
+        let after = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err) if !last_attempt && is_transient_read_error(&err) => {
+                wait_retry(attempt);
+                continue;
+            }
+            Err(err) => return Err(format!("确认存档文件状态失败：{err}")),
+        };
+        if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+            if !last_attempt {
+                wait_retry(attempt);
+                continue;
+            }
+            return Err(format!("存档文件在读取期间发生变化：{}", path.display()));
+        }
+        return Ok((bytes, before.len()));
     }
-    Ok((bytes, before.len()))
+    Err(format!("读取存档文件失败：{}", path.display()))
 }
 
 fn repository_root(app: &AppHandle) -> Result<PathBuf, String> {
@@ -2432,18 +2490,33 @@ fn repository_root(app: &AppHandle) -> Result<PathBuf, String> {
         .join(".gamesaver-repository"))
 }
 
+fn effective_entry_key(file: &SaveFileEntry) -> String {
+    normalize_path(&format!(
+        "{:?}:{}:{}",
+        effective_entry_root_type(file),
+        file.root_path.as_deref().unwrap_or(""),
+        normalize_relative(&file.relative_path)
+    ))
+}
+
 fn same_entries(left: &[SaveFileEntry], right: &[SaveFileEntry]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            same_entry_location(left, right)
-                && left.object_hash == right.object_hash
-                && left.size == right.size
-                && left.deleted == right.deleted
-        })
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left_sorted: Vec<&SaveFileEntry> = left.iter().collect();
+    let mut right_sorted: Vec<&SaveFileEntry> = right.iter().collect();
+    left_sorted.sort_by_key(|entry| effective_entry_key(entry));
+    right_sorted.sort_by_key(|entry| effective_entry_key(entry));
+    left_sorted.into_iter().zip(right_sorted).all(|(left, right)| {
+        same_entry_location(left, right)
+            && left.object_hash == right.object_hash
+            && left.size == right.size
+            && left.deleted == right.deleted
+    })
 }
 
 fn same_entry_location(left: &SaveFileEntry, right: &SaveFileEntry) -> bool {
-    left.root_type == right.root_type
+    effective_entry_root_type(left) == effective_entry_root_type(right)
         && normalize_relative(&left.relative_path) == normalize_relative(&right.relative_path)
         && (left.root_path.is_none()
             || right.root_path.is_none()
@@ -5369,5 +5442,89 @@ mod tests {
 
         assert_eq!(std::fs::read(target_root.join("slot1.sav")).unwrap(), b"FROM CUSTOM");
         assert_eq!(std::fs::read(target_root.join("slot2.sav")).unwrap(), b"FROM LOCALAPPDATA");
+    }
+
+    #[test]
+    fn same_entries_matches_unsorted_and_legacy_misclassified_entries() {
+        let hash_a = Some("a".repeat(64));
+        let hash_b = Some("b".repeat(64));
+        let legacy_unsorted = vec![
+            SaveFileEntry {
+                root_type: SaveRootType::LocalAppData,
+                root_path: Some(r"C:\Users\Alice\AppData\LocalLow\Studio\Game".to_string()),
+                relative_path: "slot2.sav".to_string(),
+                object_hash: hash_b.clone(),
+                size: 20,
+                deleted: false,
+                mtime_ms: Some(100),
+            },
+            SaveFileEntry {
+                root_type: SaveRootType::Custom,
+                root_path: Some(r"C:\Users\Alice\AppData\LocalLow\Studio\Game".to_string()),
+                relative_path: "slot1.sav".to_string(),
+                object_hash: hash_a.clone(),
+                size: 10,
+                deleted: false,
+                mtime_ms: Some(100),
+            },
+        ];
+        let normalized_sorted = vec![
+            SaveFileEntry {
+                root_type: SaveRootType::LocalLow,
+                root_path: Some(r"c:\users\alice\appdata\locallow\studio\game".to_string()),
+                relative_path: "slot1.sav".to_string(),
+                object_hash: hash_a,
+                size: 10,
+                deleted: false,
+                mtime_ms: Some(200),
+            },
+            SaveFileEntry {
+                root_type: SaveRootType::LocalLow,
+                root_path: Some(r"c:\users\alice\appdata\locallow\studio\game".to_string()),
+                relative_path: "slot2.sav".to_string(),
+                object_hash: hash_b,
+                size: 20,
+                deleted: false,
+                mtime_ms: Some(200),
+            },
+        ];
+        assert!(super::same_entries(&legacy_unsorted, &normalized_sorted));
+    }
+
+    #[test]
+    fn read_stable_file_retries_transient_change_and_succeeds_once_stable() {
+        let workspace = crate::test_support::TempWorkspace::new("stable-read-retry");
+        let file = workspace.join("slot1.sav");
+        std::fs::write(&file, b"v1").unwrap();
+
+        let mut retries = 0usize;
+        let (bytes, size) = super::read_stable_file_with_retry(
+            &file,
+            3,
+            |_| retries += 1,
+            |attempt| {
+                // 第 1 次读取后模拟并发写盘导致长度变化，第 2 次保持稳定
+                if attempt == 0 {
+                    std::fs::write(&file, b"v2-longer").unwrap();
+                }
+            },
+        )
+        .expect("第 2 次稳定后应读取成功");
+
+        assert_eq!(retries, 1);
+        assert_eq!(bytes, b"v2-longer");
+        assert_eq!(size, 9);
+
+        // 连续 3 次都变化时必须报错，不能返回半写完数据
+        let err = super::read_stable_file_with_retry(
+            &file,
+            3,
+            |_| {},
+            |attempt| {
+                std::fs::write(&file, format!("changing-{attempt}-{}", "x".repeat(attempt + 1))).unwrap();
+            },
+        )
+        .expect_err("持续变化的文件必须拒绝提交");
+        assert!(err.contains("发生变化"));
     }
 }

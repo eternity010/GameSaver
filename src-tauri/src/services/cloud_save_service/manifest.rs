@@ -159,6 +159,44 @@ pub(super) fn sort_versions(versions: &mut [CloudSaveManifestVersion]) {
     });
 }
 
+/// 将本次上传的版本并入云端清单，并保护 `latest_version_id` 不被更早的历史版本倒退覆盖。
+///
+/// 场景：用户在传输中心重试一条旧的失败上传任务、或手动补传历史版本时，云端可能已经
+/// 存在更新的版本。旧版本应当安全写入 `versions` 以便历史完整，但不应把云端「当前最新」
+/// 指针拉回旧版，更不能让后续 `commit_and_prune` 为了保护旧指针而误删更新的存档。
+pub(super) fn merge_uploaded_version(
+    manifest: &mut CloudSaveManifest,
+    uploaded: CloudSaveManifestVersion,
+    updated_at: String,
+) {
+    manifest
+        .versions
+        .retain(|version| version.version_id != uploaded.version_id);
+    manifest.versions.push(uploaded.clone());
+    sort_versions(&mut manifest.versions);
+    manifest.latest_version_id = Some(select_latest_version_id(
+        &manifest.versions,
+        manifest.latest_version_id.as_deref(),
+        &uploaded,
+    ));
+    manifest.updated_at = updated_at;
+}
+
+fn select_latest_version_id(
+    versions: &[CloudSaveManifestVersion],
+    current_latest_id: Option<&str>,
+    candidate: &CloudSaveManifestVersion,
+) -> String {
+    if let Some(current) = current_latest_id
+        .and_then(|id| versions.iter().find(|version| version.version_id == id))
+    {
+        if compare_created_at(&candidate.created_at, &current.created_at).is_lt() {
+            return current.version_id.clone();
+        }
+    }
+    candidate.version_id.clone()
+}
+
 pub(super) fn commit_and_prune(
     manifest: &mut CloudSaveManifest,
     keep_limit: usize,
@@ -478,5 +516,74 @@ mod tests {
         assert_eq!(fourth.versions.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_uploaded_version_does_not_regress_latest_pointer_for_older_version() {
+        let mut manifest = sample();
+        assert_eq!(manifest.latest_version_id.as_deref(), Some("new"));
+
+        // 重试或补传一个更早的历史版本：写入 versions，但不应倒退 latest_version_id。
+        merge_uploaded_version(&mut manifest, version("older", "50"), "150".into());
+        assert_eq!(manifest.latest_version_id.as_deref(), Some("new"));
+        assert_eq!(
+            manifest
+                .versions
+                .iter()
+                .map(|v| v.version_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new", "old", "older"]
+        );
+
+        // 幂等重传已在清单中的旧版本，同样不能把 latest_version_id 拉回旧版。
+        merge_uploaded_version(&mut manifest, version("old", "99"), "160".into());
+        assert_eq!(manifest.latest_version_id.as_deref(), Some("new"));
+
+        // 即使 keep_limit = 1，裁剪也必须保留更新的 new 而不是被旧版本挤掉。
+        let deleted = RefCell::new(Vec::new());
+        commit_and_prune(
+            &mut manifest,
+            1,
+            |_| Ok(()),
+            |path| {
+                deleted.borrow_mut().push(path.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(manifest.versions.len(), 1);
+        assert_eq!(manifest.versions[0].version_id, "new");
+
+        // 上传更新版本时正常推进 latest_version_id。
+        merge_uploaded_version(&mut manifest, version("newest", "200"), "200".into());
+        assert_eq!(manifest.latest_version_id.as_deref(), Some("newest"));
+    }
+
+    #[test]
+    fn save_cached_manifest_with_server_mtime_hits_on_next_read() {
+        let workspace = crate::test_support::TempWorkspace::new("save-manifest-writeback");
+        let manifest = sample();
+        let mut listing = files(&manifest);
+        let manifest_file = listing
+            .iter_mut()
+            .find(|file| file.path.ends_with("/manifest.json"))
+            .unwrap();
+        manifest_file.fs_id = 4242;
+        manifest_file.size = 256;
+        manifest_file.server_mtime = Some(1700001234);
+        let uploaded = manifest_file.clone();
+
+        save_cached_manifest(&workspace, "test", &uploaded, &manifest);
+
+        let loaded = read_manifest_with_cache(
+            "test",
+            Some(listing),
+            Some(&workspace),
+            |_| panic!("写回带 server_mtime 的缓存后不应再次下载清单"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded.latest_version_id.as_deref(), Some("new"));
+        assert_eq!(loaded.versions.len(), 2);
     }
 }

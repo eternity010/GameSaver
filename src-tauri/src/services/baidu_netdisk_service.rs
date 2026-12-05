@@ -116,6 +116,10 @@ struct CreatedFileResponse {
     md5: Option<String>,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    server_mtime: Option<u64>,
+    #[serde(default)]
+    mtime: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -900,7 +904,7 @@ impl BaiduNetdiskClient {
             size: created.size.max(total_size),
             md5: created.md5,
             is_dir: false,
-            server_mtime: None,
+            server_mtime: created.server_mtime.or(created.mtime),
         })
     }
 
@@ -2261,6 +2265,24 @@ mod tests {
         assert!(
             !error.contains("127.0.0.1"),
             "错误文本不应带出请求 URL：{error}"
+        );
+    }
+
+    #[test]
+    fn created_file_response_parses_mtime_and_server_mtime() {
+        let from_mtime: super::CreatedFileResponse = serde_json::from_str(
+            r#"{"fs_id":101,"size":512,"md5":"abc","mtime":1700000123}"#,
+        )
+        .expect("parse create response with mtime");
+        assert_eq!(from_mtime.server_mtime.or(from_mtime.mtime), Some(1700000123));
+
+        let prefer_server_mtime: super::CreatedFileResponse = serde_json::from_str(
+            r#"{"fs_id":102,"size":512,"mtime":1700000123,"server_mtime":1700000456}"#,
+        )
+        .expect("parse create response with server_mtime");
+        assert_eq!(
+            prefer_server_mtime.server_mtime.or(prefer_server_mtime.mtime),
+            Some(1700000456)
         );
     }
 }

@@ -111,36 +111,65 @@ pub fn start_upload_save_version_task(
     game_uid: String,
     version_id: String,
 ) -> Result<String, String> {
-    let claim = CloudOperationClaim::claim(&state, &game_uid)?;
+    start_upload_save_version_inner(app, &state, game_uid, version_id)
+        .map_err(|(_, error)| error)
+}
+
+pub(crate) fn start_auto_upload_save_version_task(
+    app: AppHandle,
+    game_uid: String,
+    version_id: String,
+) {
+    let state = app.state::<AppState>();
+    if let Err((task_recorded, error)) =
+        start_upload_save_version_inner(app.clone(), &state, game_uid.clone(), version_id.clone())
+    {
+        crate::logging::warn(format!(
+            "游戏退出后启动自动云存档同步失败：game_uid={game_uid} version_id={version_id} error={error}"
+        ));
+        if !task_recorded {
+            record_auto_sync_start_failure(&state, &game_uid, &version_id, &error);
+        }
+    }
+}
+
+fn start_upload_save_version_inner(
+    app: AppHandle,
+    state: &AppState,
+    game_uid: String,
+    version_id: String,
+) -> Result<String, (bool, String)> {
+    let claim = CloudOperationClaim::claim(state, &game_uid).map_err(|error| (false, error))?;
     let store = state
         .store
         .lock()
-        .map_err(|_| "锁定本地存储失败".to_string())?;
+        .map_err(|_| (false, "锁定本地存储失败".to_string()))?;
     let game = store
         .games
         .iter()
         .find(|g| g.game_uid == game_uid)
-        .ok_or_else(|| "未找到指定游戏".to_string())?
+        .ok_or_else(|| (false, "未找到指定游戏".to_string()))?
         .clone();
     let profile = game
         .save_profile_id
         .as_ref()
         .and_then(|pid| store.save_profiles.iter().find(|p| &p.profile_id == pid))
-        .ok_or_else(|| "未找到该游戏的存档保护规则".to_string())?
+        .ok_or_else(|| (false, "未找到该游戏的存档保护规则".to_string()))?
         .clone();
     let version = store
         .save_versions
         .iter()
         .find(|v| v.game_uid == game_uid && v.version_id == version_id)
-        .ok_or_else(|| "未找到指定的本地存档版本".to_string())?
+        .ok_or_else(|| (false, "未找到指定的本地存档版本".to_string()))?
         .clone();
     drop(store);
 
     let app_data_dir = app
         .path()
         .app_data_dir()
-        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-    let keep_limit = BaiduConfigRepository::load(&app_data_dir)?
+        .map_err(|err| (false, format!("解析应用数据目录失败：{err}")))?;
+    let keep_limit = BaiduConfigRepository::load(&app_data_dir)
+        .map_err(|error| (false, error))?
         .map(|c| c.cloud_save_keep_limit)
         .unwrap_or(10);
 
@@ -149,11 +178,12 @@ pub fn start_upload_save_version_task(
     // 而丢掉的那份包已经上传到网盘、又不在清单里，于是永远无法在界面上删除。
     // 退出游戏时的自动同步与用户手动同步正是可以并发的两条路径，所以这里必须互斥。
     let task_id = begin_sync(
-        &state,
+        state,
         "sync_cloud_save",
         &format!("上传【{}】游戏存档至百度网盘", game.display_name),
         &game.game_uid,
-    )?;
+    )
+    .map_err(|error| (false, error))?;
     let task_id_for_thread = task_id.clone();
     let task_id_for_finish = task_id.clone();
     let app_for_thread = app.clone();
@@ -197,7 +227,8 @@ pub fn start_upload_save_version_task(
                 .spawn(job)
                 .map(|_| ())
         },
-    )?;
+    )
+    .map_err(|error| (true, error))?;
 
     Ok(task_id)
 }
@@ -511,6 +542,49 @@ fn finish_sync(
     }
 }
 
+fn record_auto_sync_start_failure(
+    state: &AppState,
+    game_uid: &str,
+    version_id: &str,
+    error: &str,
+) {
+    let display_name = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| {
+            store
+                .games
+                .iter()
+                .find(|g| g.game_uid == game_uid)
+                .map(|g| g.display_name.clone())
+        })
+        .unwrap_or_else(|| game_uid.to_string());
+    let title = format!("上传【{display_name}】游戏存档至百度网盘");
+    let failed_prefix = format!("【{display_name}】游戏存档云端同步失败");
+    let Ok(task_id) = begin_sync(state, "sync_cloud_save", &title, game_uid) else {
+        return;
+    };
+    let retry = TaskRetry {
+        operation: "sync_cloud_save".to_string(),
+        game_uid: game_uid.to_string(),
+        game_key: None,
+        version_id: Some(version_id.to_string()),
+        remote_path: None,
+        remote_fs_id: None,
+    };
+    let _ = TaskService::set_retry(state, &task_id, retry);
+    TaskService::finish(
+        state,
+        &task_id,
+        TaskStatus::Failed,
+        0,
+        format!("{failed_prefix}：{error}"),
+        None,
+        Some(error.to_string()),
+    );
+}
+
 fn load_baidu_client(app: &AppHandle) -> Result<BaiduNetdiskClient, String> {
     let app_data_dir = app
         .path()
@@ -536,7 +610,7 @@ fn load_baidu_client(app: &AppHandle) -> Result<BaiduNetdiskClient, String> {
 /// 这是**有意不做**，不是遗漏。
 #[cfg(test)]
 mod tests {
-    use super::{begin_sync, finish_sync, spawn_sync_worker};
+    use super::{begin_sync, finish_sync, record_auto_sync_start_failure, spawn_sync_worker};
     use crate::{
         app_state::AppState,
         domain::{AppStore, TaskCategory, TaskRetry, TaskStatus},
@@ -974,5 +1048,37 @@ mod tests {
         assert_eq!(task.progress, 42);
         assert!(task.error.is_none());
         assert!(task.retry.is_some());
+    }
+
+    #[test]
+    fn record_auto_sync_start_failure_persists_retryable_task_without_releasing_claims() {
+        let dir = TempWorkspace::new("cloud-save-auto-sync-failure");
+        let state = test_state(&dir);
+        let active_claim = state.claim_cloud_operation("game-1").unwrap();
+
+        record_auto_sync_start_failure(
+            &state,
+            "game-1",
+            "version-9",
+            "该游戏已有云端同步或本体操作正在进行",
+        );
+
+        // 正在进行的其它云端操作锁不能被误释放。
+        assert!(state.save_operations.lock().unwrap().contains(&active_claim));
+        let tasks = TaskRepository::load(&state.tasks_path).unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = tasks.values().next().unwrap();
+        assert_eq!(task.task_type, "sync_cloud_save");
+        assert_eq!(task.category, Some(TaskCategory::CloudSaveSync));
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.progress, 0);
+        assert_eq!(
+            task.error.as_deref(),
+            Some("该游戏已有云端同步或本体操作正在进行")
+        );
+        let retry = task.retry.as_ref().expect("自动同步启动失败必须挂重试载荷");
+        assert_eq!(retry.operation, "sync_cloud_save");
+        assert_eq!(retry.game_uid, "game-1");
+        assert_eq!(retry.version_id.as_deref(), Some("version-9"));
     }
 }

@@ -281,6 +281,11 @@
   box-shadow: 0 0 8px var(--play-bright);
 }
 
+.rail-dot-syncing {
+  background: #6fb6ff;
+  box-shadow: 0 0 8px rgba(111, 182, 255, 0.85);
+}
+
 .rail-dot-danger {
   background: var(--danger);
 }
@@ -461,6 +466,20 @@
   border-radius: 50%;
   background: var(--play-bright);
   box-shadow: 0 0 6px var(--play-bright);
+}
+
+.cover-pill-syncing {
+  color: #dbeeff;
+  background: rgba(24, 68, 122, 0.9);
+  border: 1px solid rgba(111, 182, 255, 0.45);
+}
+
+.cover-pill-syncing i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #6fb6ff;
+  box-shadow: 0 0 6px rgba(111, 182, 255, 0.85);
 }
 
 .cover-pill-upload {

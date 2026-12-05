@@ -1547,6 +1547,236 @@ async function exitGuardChecks() {
   });
 }
 
+async function node5FeedbackChecks() {
+  await check("detail page clears watchedTaskId on completion so subsequent session events attach cleanly", async () => {
+    const taskMap = {
+      t1: { taskId: "t1", taskType: "launch_game", status: "success", progress: 100, message: "会话已结束" },
+      t2: { taskId: "t2", taskType: "launch_game", status: "running", progress: 10, message: "第二场运行中" },
+    };
+    let currentRuntime = null;
+    const requestedTaskIds = [];
+    const detail = load(
+      "src/components/GameDetailPage.vue",
+      ["watchTask", "handleRuntimeChanged", "handleTaskChanged", "reattachRuntimeTask", "runtime", "message"],
+      {
+        getTask: async id => {
+          requestedTaskIds.push(id);
+          return taskMap[id];
+        },
+        getGameRuntime: async () => currentRuntime,
+        getGameDetailView: async () => ({
+          precheck: { canLaunch: true, bodyDirectoryExists: true, executableExists: true, saveProfileReady: true, validScopeCount: 1, issues: [] },
+          versions: [],
+          runtime: currentRuntime,
+          bodyVersions: [],
+          saveProfile: null,
+        }),
+        getBaiduStatus: async () => ({ authorized: false }),
+        getBaiduConfig: async () => ({ configured: false }),
+        useTaskFeed: () => ({ tasks: vue.ref([]), refresh: async () => {}, release() {} }),
+        defineProps: () => ({ game: gameA }),
+      },
+    );
+
+    await detail.watchTask("t1", gameA.gameUid);
+    assert.deepEqual(requestedTaskIds, ["t1"]);
+
+    // 旧会话 t1 即使仍残留在 runtime 中，也不能被 reattachRuntimeTask 重复接回。
+    detail.runtime.value = { gameUid: gameA.gameUid, status: "running", taskId: "t1" };
+    detail.reattachRuntimeTask();
+    await flush();
+    assert.deepEqual(requestedTaskIds, ["t1"]);
+
+    // 新会话 t2 到达时，runtime-changed 必须接回 t2，而不是再去查早已结束的 t1。
+    currentRuntime = { gameUid: gameA.gameUid, status: "running", taskId: "t2" };
+    detail.handleRuntimeChanged({ gameUid: gameA.gameUid });
+    await flush();
+    assert.deepEqual(requestedTaskIds, ["t1", "t2"]);
+    assert.equal(detail.message.value, "第二场运行中");
+
+    // 针对 t2 的 task-changed 应能正常驱动刷新。
+    taskMap.t2 = { taskId: "t2", taskType: "launch_game", status: "running", progress: 60, message: "正在提交新存档" };
+    detail.handleTaskChanged({ taskId: "t2", gameUid: gameA.gameUid });
+    detail.clock.fire(120);
+    await flush();
+    assert.equal(detail.message.value, "正在提交新存档");
+    detail.dispose();
+  });
+
+  await check("detail page surfaces fast-failed auto cloud sync, shows syncing label, and reopens cloud drawer via request key", async () => {
+    const tasks = vue.ref([
+      { taskId: "hist-1", gameUid: gameA.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "success", progress: 100 },
+    ]);
+    const toasts = [];
+    const detailProps = vue.reactive({ game: gameA, initialOpenCloudDrawer: false, cloudDrawerRequestKey: 0 });
+    const detail = load(
+      "src/components/GameDetailPage.vue",
+      ["saveUploadTransfer", "cloudSaveStatusText", "cloudSaveDrawerOpen", "baiduStatus", "baiduConfig"],
+      {
+        useTaskFeed: () => ({ tasks, refresh: async () => {}, release() {} }),
+        showToast: (msg, opts) => toasts.push({ msg, opts }),
+        getGameDetailView: async () => ({
+          precheck: { canLaunch: true, bodyDirectoryExists: true, executableExists: true, saveProfileReady: true, validScopeCount: 1, issues: [] },
+          versions: [],
+          runtime: null,
+          bodyVersions: [],
+          saveProfile: null,
+        }),
+        getBaiduStatus: async () => ({ authorized: true, expired: false, refreshError: null }),
+        getBaiduConfig: async () => ({ configured: true, autoSyncSave: true, checkCloudSaveOnLaunch: true }),
+        getCloudSaveOverview: async () => ({
+          status: { autoSyncSave: true, localVersionCount: 1, cloudVersionCount: 1, syncState: "synced", warnings: [] },
+          versions: [],
+        }),
+        defineProps: () => detailProps,
+      },
+    );
+    detail.baiduStatus.value = { authorized: true, expired: false, refreshError: null };
+    detail.baiduConfig.value = { configured: true, autoSyncSave: true, checkCloudSaveOnLaunch: true };
+
+    // 1) 自动同步运行中时，状态文案直接显示「正在同步至云端...」
+    tasks.value = [
+      ...tasks.value,
+      { taskId: "auto-run", gameUid: gameA.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "running", progress: 35, message: "正在上传存档包" },
+    ];
+    await flush();
+    assert.equal(detail.cloudSaveStatusText(), "正在同步至云端...");
+
+    // 2) 另一条自动同步未经过 running 直接落成 failed（例如撞锁立刻失败）
+    tasks.value = [
+      { taskId: "hist-1", gameUid: gameA.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "success", progress: 100 },
+      { taskId: "auto-run", gameUid: gameA.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "success", progress: 100 },
+      { taskId: "fast-fail", gameUid: gameA.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "failed", progress: 0, error: "该游戏已有云端同步或本体操作正在进行" },
+    ];
+    await flush();
+    assert.equal(detail.saveUploadTransfer.failure.value, "该游戏已有云端同步或本体操作正在进行");
+    assert.ok(toasts.some(entry => entry.msg.includes("该游戏已有云端同步或本体操作正在进行")));
+
+    // 3) 同游戏详情页内再次请求打开云端抽屉（cloudDrawerRequestKey 递增）
+    detail.cloudSaveDrawerOpen.value = false;
+    detailProps.cloudDrawerRequestKey = 1;
+    await flush();
+    assert.equal(detail.cloudSaveDrawerOpen.value, true);
+    detail.dispose();
+  });
+
+  await check("app unsynced indicator ignores restore failures, keeps newest-first ties, tracks syncing, and handles cold-start baseline", async () => {
+    const tasks = vue.ref([]);
+    const loading = vue.ref(true);
+    let cloudInvalidations = 0;
+    const app = load(
+      "src/App.vue",
+      ["games", "unsyncedGameUids", "syncingGameUids", "recentCompletedTransfer"],
+      {
+        useTaskFeed: () => ({ tasks, loading, refresh: async () => {}, release() {} }),
+        invalidateCloudCaches: () => { cloudInvalidations++; },
+      },
+    );
+    app.games.value = [gameA, gameB];
+
+    // 冷启动加载历史任务：只建基线，不误刷云缓存也不弹底栏「已完成」
+    tasks.value = [
+      { taskId: "old-sync", gameUid: gameA.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "success", progress: 100, createdAt: "1000" },
+      { taskId: "restore-fail", gameUid: gameA.gameUid, taskType: "restore_cloud_save", category: "cloud_save_sync", status: "failed", progress: 40, createdAt: "2000" },
+      { taskId: "tie-success", gameUid: gameB.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "success", progress: 100, createdAt: "3000" },
+      { taskId: "tie-fail", gameUid: gameB.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "failed", progress: 0, createdAt: "3000" },
+    ];
+    loading.value = false;
+    await flush();
+    assert.equal(cloudInvalidations, 0);
+    assert.equal(app.recentCompletedTransfer.value, null);
+    assert.equal(app.unsyncedGameUids.value.has(gameA.gameUid), false, "云端还原失败不应标成存档未同步");
+    assert.equal(app.unsyncedGameUids.value.has(gameB.gameUid), false, "同时间戳按新到旧顺序应保留成功状态");
+
+    // 活跃中的同步进入 syncingGameUids
+    tasks.value = [
+      { taskId: "active-sync", gameUid: gameA.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "running", progress: 50, createdAt: "4000" },
+      ...tasks.value,
+    ];
+    await flush();
+    assert.equal(app.syncingGameUids.value.has(gameA.gameUid), true);
+
+    // 基线建立后，一条 <80ms 直接以 success 到达的自动同步仍能触发缓存失效与底栏完成提示
+    tasks.value = [
+      { taskId: "fast-auto-done", gameUid: gameB.gameUid, taskType: "sync_cloud_save", category: "cloud_save_sync", status: "success", progress: 100, message: "存档已同步", createdAt: "5000" },
+      ...tasks.value.filter(t => t.taskId !== "active-sync"),
+    ];
+    await flush();
+    assert.equal(app.syncingGameUids.value.has(gameA.gameUid), false);
+    assert.equal(cloudInvalidations, 1);
+    assert.ok(app.recentCompletedTransfer.value?.label.includes(gameB.displayName));
+    app.dispose();
+  });
+
+  await check("transfer center attention filter handles interrupted tasks and batch retry deduplicates same-game cloud save retries", async () => {
+    const tasks = vue.ref([
+      {
+        taskId: "a-old",
+        gameUid: gameA.gameUid,
+        taskType: "sync_cloud_save",
+        category: "cloud_save_sync",
+        status: "interrupted",
+        progress: 20,
+        createdAt: "1000",
+        retry: { operation: "sync_cloud_save", gameUid: gameA.gameUid, versionId: "v1" },
+      },
+      {
+        taskId: "a-new",
+        gameUid: gameA.gameUid,
+        taskType: "sync_cloud_save",
+        category: "cloud_save_sync",
+        status: "interrupted",
+        progress: 30,
+        createdAt: "2000",
+        retry: { operation: "sync_cloud_save", gameUid: gameA.gameUid, versionId: "v2" },
+      },
+      {
+        taskId: "b-only",
+        gameUid: gameB.gameUid,
+        taskType: "sync_cloud_save",
+        category: "cloud_save_sync",
+        status: "interrupted",
+        progress: 10,
+        createdAt: "1500",
+        retry: { operation: "sync_cloud_save", gameUid: gameB.gameUid, versionId: "vb1" },
+      },
+    ]);
+    const submitted = [];
+    const deleted = [];
+    const center = load(
+      "src/components/TransferCenter.vue",
+      ["statusFilter", "focusAttentionTasks", "retryAllFailed", "actionNotice"],
+      {
+        useTaskFeed: () => ({ tasks, loading: vue.ref(false), error: vue.ref(""), refresh: async () => {}, release() {} }),
+        confirmAction: async () => true,
+        startUploadSaveVersionTask: async (gameUid, versionId) => {
+          submitted.push([gameUid, versionId]);
+          return `retry-${gameUid}-${versionId}`;
+        },
+        deleteTasks: async ids => { deleted.push(...ids); return ids.length; },
+        showToast: () => {},
+        defineProps: () => ({ games: [gameA, gameB], cloudGames: [] }),
+        taskPolicyOf: () => ({ visible: true, cancellable: true, badge: true, label: "云存档同步", cancelHint: "" }),
+        CloudUpload: {}, CloudDownload: {}, Trash2: {}, RefreshCw: {}, History: {}, Play: {},
+      },
+    );
+
+    // 只有 interrupted 没有 failed 时，点击「需关注」应切到 interrupted 而不是空列表 failed
+    center.focusAttentionTasks();
+    assert.equal(center.statusFilter.value, "interrupted");
+
+    // 批量重试同一游戏的多条失败云同步时，仅提交最新一条（gameA 的 v2）与 gameB 的 vb1
+    await center.retryAllFailed();
+    assert.deepEqual(submitted, [
+      [gameA.gameUid, "v2"],
+      [gameB.gameUid, "vb1"],
+    ]);
+    assert.deepEqual(deleted, ["a-new", "b-only"]);
+    assert.match(center.actionNotice.value, /已跳过 1 条同游戏旧同步记录/);
+    center.dispose();
+  });
+}
+
 const watchdog = setTimeout(() => { console.error("State regression timed out"); process.exit(1); }, 15000);
 (async () => {
   await taskFeedChecks();
@@ -1558,5 +1788,6 @@ const watchdog = setTimeout(() => { console.error("State regression timed out");
   await addGameWizardChecks();
   await exitGuardChecks();
   await storeCacheChecks();
+  await node5FeedbackChecks();
   console.log(JSON.stringify({ passed: passed.length, tests: passed }));
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(watchdog));

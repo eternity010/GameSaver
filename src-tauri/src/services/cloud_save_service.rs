@@ -239,8 +239,7 @@ impl CloudSaveService {
         {
             check_progress(&on_progress, 85, "该版本已在云端，正在核对保留策略")?;
             begin_commit()?;
-            manifest.latest_version_id = Some(existing.version_id.clone());
-            manifest.updated_at = now_iso();
+            manifest::merge_uploaded_version(&mut manifest, existing.clone(), now_iso());
             manifest::commit_and_prune(
                 &mut manifest,
                 keep_limit,
@@ -262,7 +261,8 @@ impl CloudSaveService {
             }
             check_progress(&on_progress, 30, "正在上传存档包到百度网盘")?;
             client.upload_file(&zip_path, &remote_pkg, Some(&sha256), |pct, msg| {
-                on_progress(30 + (pct as f32 * 0.5) as u8, msg)
+                let message = format_save_transfer_message(msg);
+                on_progress(30 + (pct as f32 * 0.5) as u8, &message)
             })
         })();
 
@@ -278,6 +278,18 @@ impl CloudSaveService {
             return Err(error);
         }
 
+        // 打包与上传可能持续数十秒，期间另一台设备可能已更新远端清单。
+        // 在写入前重读一次远端清单（未变化时会命中本地缓存），把多端覆盖窗口压到提交瞬间。
+        let mut latest_manifest = Self::fetch_manifest(client, &game.game_key, &game.game_uid)?
+            .unwrap_or_else(|| CloudSaveManifest {
+                format_version: MANIFEST_VERSION,
+                game_key: game.game_key.clone(),
+                game_uid: game.game_uid.clone(),
+                updated_at: now_iso(),
+                latest_version_id: None,
+                versions: Vec::new(),
+            });
+
         let manifest_version = CloudSaveManifestVersion {
             version_id: version.version_id.clone(),
             created_at: version.created_at.clone(),
@@ -290,16 +302,10 @@ impl CloudSaveService {
             device_name: Some(hostname()),
         };
 
-        manifest
-            .versions
-            .retain(|v| v.version_id != version.version_id);
-        manifest.versions.push(manifest_version.clone());
-        manifest::sort_versions(&mut manifest.versions);
-        manifest.latest_version_id = Some(version.version_id.clone());
-        manifest.updated_at = now_iso();
+        manifest::merge_uploaded_version(&mut latest_manifest, manifest_version.clone(), now_iso());
 
         manifest::commit_and_prune(
-            &mut manifest,
+            &mut latest_manifest,
             keep_limit,
             |value| Self::save_manifest(client, &game.game_key, value),
             |path| client.delete_file(path),
@@ -336,7 +342,8 @@ impl CloudSaveService {
         };
 
         let dl_result = client.download_file(&remote_file, &target_zip, |pct, msg| {
-            on_progress(15 + (pct as f32 * 0.5) as u8, msg)
+            let message = format_save_transfer_message(msg);
+            on_progress(15 + (pct as f32 * 0.5) as u8, &message)
         });
 
         let downloaded_sha256 = match dl_result {
@@ -518,7 +525,7 @@ impl CloudSaveService {
         let upload_res = client.upload_file(&temp_file, &remote_manifest, None, |_, _| true);
         let _ = fs::remove_file(&temp_file);
         let uploaded = upload_res?;
-        if uploaded.fs_id > 0 && uploaded.size > 0 {
+        if uploaded.fs_id > 0 && uploaded.size > 0 && uploaded.server_mtime.is_some() {
             let cache_root = client.app_data_dir().join("cloud-save-manifest-cache");
             manifest::save_cached_manifest(&cache_root, game_key, &uploaded, manifest);
         }
@@ -760,6 +767,10 @@ fn package_entries(meta: &CloudSavePackageMeta) -> Result<HashMap<String, (Strin
         }
     }
     Ok(expected_entries)
+}
+
+fn format_save_transfer_message(message: &str) -> String {
+    message.replace("本体包", "存档包")
 }
 
 fn check_progress(
@@ -1757,5 +1768,21 @@ mod tests {
         )
         .expect("应当读取成功");
         assert_eq!(bytes, b"{}");
+    }
+
+    #[test]
+    fn format_save_transfer_message_rewrites_body_package_wording() {
+        assert_eq!(
+            format_save_transfer_message("正在上传本体包分片 1/2"),
+            "正在上传存档包分片 1/2"
+        );
+        assert_eq!(
+            format_save_transfer_message("正在下载本体包 1 / 5 MB"),
+            "正在下载存档包 1 / 5 MB"
+        );
+        assert_eq!(
+            format_save_transfer_message("正在准备上传存档"),
+            "正在准备上传存档"
+        );
     }
 }
