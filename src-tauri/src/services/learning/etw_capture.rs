@@ -139,6 +139,7 @@ pub(crate) fn try_start_etw_capture(
         trace_name,
         etl_path,
         timed_out: Default::default(),
+        watchdog_cancel: Default::default(),
     })
 }
 
@@ -165,7 +166,33 @@ pub(crate) fn stop_etw_capture(trace_name: &str) -> Result<(), String> {
     ))
 }
 
+fn parse_stale_trace_names(output: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for line in output.lines() {
+        let Some(first) = line.split_whitespace().next() else {
+            continue;
+        };
+        if first.starts_with("GameSaverTrace_") && seen.insert(first.to_string()) {
+            names.push(first.to_string());
+        }
+    }
+    names
+}
+
+fn is_artifact_for_traces(path: &Path, trace_names: &HashSet<String>) -> bool {
+    let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    trace_names.iter().any(|trace| {
+        file_name.eq_ignore_ascii_case(&format!("{trace}.etl"))
+            || file_name.eq_ignore_ascii_case(&format!("{trace}.etl.csv"))
+            || file_name.eq_ignore_ascii_case(&format!("{trace}.providers.txt"))
+    })
+}
+
 pub(crate) fn cleanup_stale_captures(app: &AppHandle) {
+    let mut stopped_traces = HashSet::new();
     #[cfg(target_os = "windows")]
     {
         let mut query = Command::new("logman");
@@ -176,14 +203,11 @@ pub(crate) fn cleanup_stale_captures(app: &AppHandle) {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            for trace_name in text
-                .lines()
-                .map(str::trim)
-                .filter(|line| line.starts_with("GameSaverTrace_"))
-            {
+            for trace_name in parse_stale_trace_names(&text) {
                 let mut stop = Command::new("logman");
-                stop.args(["stop", trace_name, "-ets"]);
+                stop.args(["stop", &trace_name, "-ets"]);
                 let _ = apply_background_process_flags(&mut stop).output();
+                stopped_traces.insert(trace_name);
             }
         }
     }
@@ -191,6 +215,10 @@ pub(crate) fn cleanup_stale_captures(app: &AppHandle) {
         if let Ok(entries) = std::fs::read_dir(directory) {
             for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
+                if is_artifact_for_traces(&path, &stopped_traces) {
+                    let _ = std::fs::remove_file(path);
+                    continue;
+                }
                 let is_trace = is_trace_artifact(&path);
                 let old_enough = entry
                     .metadata()
@@ -207,6 +235,13 @@ pub(crate) fn cleanup_stale_captures(app: &AppHandle) {
 }
 
 pub(crate) fn is_trace_artifact(path: &Path) -> bool {
+    let is_providers = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".providers.txt"));
+    if is_providers {
+        return true;
+    }
     path.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("etl"))
@@ -835,9 +870,52 @@ mod tests {
             "C:/appdata/events/trace.etl.csv"
         )));
         assert!(is_trace_artifact(Path::new("C:/appdata/events/trace.CSV")));
+        assert!(is_trace_artifact(Path::new(
+            "C:/appdata/events/GameSaverTrace_abc.providers.txt"
+        )));
         assert!(!is_trace_artifact(Path::new(
             "C:/appdata/events/store.json"
         )));
         assert!(!is_trace_artifact(Path::new("C:/appdata/events/game.exe")));
+    }
+
+    #[test]
+    fn parse_stale_trace_names_extracts_first_column_across_locales() {
+        let sample = "\
+Data Collector Set                      Type                          Status
+-------------------------------------------------------------------------------
+EventLog-Application                    Trace                         Running
+GameSaverTrace_1a2b3c4d5e               Trace                         Running
+  GameSaverTrace_deadbeef00             跟踪                          正在运行
+GameSaverTrace_1a2b3c4d5e               Trace                         Running
+The command completed successfully.
+";
+        assert_eq!(
+            super::parse_stale_trace_names(sample),
+            vec![
+                "GameSaverTrace_1a2b3c4d5e".to_string(),
+                "GameSaverTrace_deadbeef00".to_string(),
+            ]
+        );
+
+        let stopped: std::collections::HashSet<String> = ["GameSaverTrace_1a2b3c4d5e".to_string()]
+            .into_iter()
+            .collect();
+        assert!(super::is_artifact_for_traces(
+            Path::new("C:/events/GameSaverTrace_1a2b3c4d5e.etl"),
+            &stopped
+        ));
+        assert!(super::is_artifact_for_traces(
+            Path::new("C:/events/GameSaverTrace_1a2b3c4d5e.etl.csv"),
+            &stopped
+        ));
+        assert!(super::is_artifact_for_traces(
+            Path::new("C:/events/GameSaverTrace_1a2b3c4d5e.providers.txt"),
+            &stopped
+        ));
+        assert!(!super::is_artifact_for_traces(
+            Path::new("C:/events/GameSaverTrace_other.etl"),
+            &stopped
+        ));
     }
 }

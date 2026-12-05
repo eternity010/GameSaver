@@ -84,6 +84,17 @@ pub struct EtwCaptureHandle {
     pub trace_name: String,
     pub etl_path: PathBuf,
     pub(crate) timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) watchdog_cancel: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl EtwCaptureHandle {
+    pub(crate) fn cancel_watchdog(&self) {
+        let (lock, condvar) = &*self.watchdog_cancel;
+        if let Ok(mut cancelled) = lock.lock() {
+            *cancelled = true;
+            condvar.notify_all();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

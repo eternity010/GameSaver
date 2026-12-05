@@ -295,6 +295,7 @@ impl SaveLearningService {
         arm_capture_watchdog(etw_capture.as_ref(), spawn_capture_watchdog);
         if is_cancelled() {
             if let Some(handle) = etw_capture.as_ref() {
+                handle.cancel_watchdog();
                 let _ = stop_etw_capture(&handle.trace_name);
                 let _ = std::fs::remove_file(&handle.etl_path);
             }
@@ -321,6 +322,7 @@ impl SaveLearningService {
             Ok(child) => child,
             Err(err) => {
                 if let Some(handle) = etw_capture.as_ref() {
+                    handle.cancel_watchdog();
                     let _ = stop_etw_capture(&handle.trace_name);
                     let _ = std::fs::remove_file(&handle.etl_path);
                 }
@@ -388,6 +390,7 @@ impl SaveLearningService {
         let mut notes = Vec::new();
         let mut etw_incomplete = false;
         if let Some(capture) = active.etw_capture.as_ref() {
+            capture.cancel_watchdog();
             notes.push(if active.validation_only {
                 "再次验证只观察已选候选目录".to_string()
             } else {
@@ -570,17 +573,18 @@ fn snapshot_analysis_progress(scan_progress: u8) -> u8 {
 
 /// 到点后停止 ETW 会话，给 `.etl` 一个上界。
 ///
-/// `sleep` / `stop` 做成注入点，是为了让「到点真的会去停会话」可被测试钉住 —— 否则这条
-/// 防护只能靠读代码确认。`stop` 返回错误不算异常：会话已被正常结束或被取消时，看门狗到点
-/// 再停一次必然拿到错误，此时只记日志。
+/// `wait` 返回 `true` 表示确实超时到期，`false` 表示会话已提前结束/取消从而唤醒退出。
+/// `wait` / `stop` 做成注入点，是为了让「到点会停」和「提前取消立即退出」都能被测试钉住。
 fn run_capture_watchdog(
     trace_name: &str,
     duration: Duration,
     timed_out: &AtomicBool,
-    sleep: impl FnOnce(Duration),
+    wait: impl FnOnce(Duration) -> bool,
     stop: impl FnOnce(&str) -> Result<(), String>,
 ) {
-    sleep(duration);
+    if !wait(duration) {
+        return;
+    }
     match stop(trace_name) {
         Ok(()) => {
             timed_out.store(true, Ordering::Release);
@@ -595,24 +599,57 @@ fn run_capture_watchdog(
     }
 }
 
-/// 在后台线程里按 [`MAX_CAPTURE_DURATION`] 兜住一次采集的时长。
-fn spawn_capture_watchdog(trace_name: String, duration: Duration, timed_out: Arc<AtomicBool>) {
+fn wait_for_deadline_or_cancel(
+    cancel: &(Mutex<bool>, std::sync::Condvar),
+    duration: Duration,
+) -> bool {
+    let (lock, condvar) = cancel;
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    let Ok((guard, wait_result)) =
+        condvar.wait_timeout_while(guard, duration, |cancelled| !*cancelled)
+    else {
+        return false;
+    };
+    !*guard && wait_result.timed_out()
+}
+
+/// 在后台线程里按 [`MAX_CAPTURE_DURATION`] 兜住一次采集的时长；会话提前结束时通过 Condvar 立即退出。
+fn spawn_capture_watchdog(
+    trace_name: String,
+    duration: Duration,
+    timed_out: Arc<AtomicBool>,
+    watchdog_cancel: Arc<(Mutex<bool>, std::sync::Condvar)>,
+) {
     thread::spawn(move || {
-        run_capture_watchdog(&trace_name, duration, &timed_out, thread::sleep, stop_etw_capture);
+        run_capture_watchdog(
+            &trace_name,
+            duration,
+            &timed_out,
+            |d| wait_for_deadline_or_cancel(&watchdog_cancel, d),
+            stop_etw_capture,
+        );
     });
 }
 
 /// 装配采集看门狗：有句柄就按上限挂表，没有（ETW 不可用）就什么都不做。
-///
-/// 单独成函数是为了让「到底有没有把看门狗挂上去」可被断言。挂表动作本身只是
-/// `thread::spawn`，删掉它不会有任何测试变红 —— 那样这条防护就会悄无声息地消失，
-/// 而它正是 `.etl` 唯一由我们掌控的时长上界。
 fn arm_capture_watchdog(
     capture: Option<&EtwCaptureHandle>,
-    arm: impl FnOnce(String, Duration, Arc<AtomicBool>),
+    arm: impl FnOnce(
+        String,
+        Duration,
+        Arc<AtomicBool>,
+        Arc<(Mutex<bool>, std::sync::Condvar)>,
+    ),
 ) {
     if let Some(handle) = capture {
-        arm(handle.trace_name.clone(), MAX_CAPTURE_DURATION, Arc::clone(&handle.timed_out));
+        arm(
+            handle.trace_name.clone(),
+            MAX_CAPTURE_DURATION,
+            Arc::clone(&handle.timed_out),
+            Arc::clone(&handle.watchdog_cancel),
+        );
     }
 }
 
@@ -804,6 +841,32 @@ fn environment_scan_roots() -> Vec<(PathBuf, SaveRootType)> {
         .collect()
 }
 
+#[cfg(target_os = "windows")]
+fn local_fixed_drive_letters() -> Vec<char> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut letters = Vec::new();
+    // 从 C: 开始，跳过 A:/B:；并且只探测真实存在的本地固定盘，避免断联网络映射盘触发 SMB 超时。
+    for index in 2..26u32 {
+        if (mask & (1 << index)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + index as u8) as char;
+        let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+        if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED {
+            letters.push(letter);
+        }
+    }
+    letters
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_fixed_drive_letters() -> Vec<char> {
+    Vec::new()
+}
+
 fn find_steam_userdata_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut candidates = Vec::new();
@@ -814,8 +877,7 @@ fn find_steam_userdata_dirs() -> Vec<PathBuf> {
     if let Some(pf) = env::var_os("ProgramFiles") {
         candidates.push(PathBuf::from(pf).join("Steam").join("userdata"));
     }
-    for letter in b'C'..=b'Z' {
-        let drive = letter as char;
+    for drive in local_fixed_drive_letters() {
         candidates.push(PathBuf::from(format!(r"{drive}:\Steam\userdata")));
         candidates.push(PathBuf::from(format!(r"{drive}:\Games\Steam\userdata")));
     }
@@ -1019,15 +1081,89 @@ fn preview_name_hints(game: &Game) -> Vec<String> {
     let executable = Path::new(&game.launch.executable_relative_path)
         .file_stem()
         .and_then(|stem| stem.to_str());
-    std::iter::once(game.display_name.as_str())
-        .chain(executable)
-        .filter(|name| !is_generic_hint(name))
-        .map(|name| {
-            name.chars().filter(|character| character.is_alphanumeric())
-                .collect::<String>().to_lowercase()
-        })
-        .filter(|name| name.chars().count() >= 2 && !is_generic_hint(name))
-        .collect()
+    let mut hints = Vec::new();
+    let mut push_hint = |raw: &str| {
+        if is_generic_hint(raw) {
+            return;
+        }
+        let compact = raw
+            .chars()
+            .filter(|character| character.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        if compact.chars().count() >= 2 && !is_generic_hint(&compact) && !hints.contains(&compact) {
+            hints.push(compact);
+        }
+    };
+    push_hint(&game.display_name);
+    if let Some(stem) = executable {
+        push_hint(stem);
+    }
+    // 中英混合命名（如「空洞骑士 Hollow Knight」）：整体压缩串命中不了英文原名存档目录，
+    // 仅在同时存在非 ASCII 字符与足够长的 ASCII 字母串时补充英文压缩串，仍保持精确匹配口径。
+    let has_non_ascii = game.display_name.chars().any(|c| !c.is_ascii());
+    if has_non_ascii {
+        let ascii_compact: String = game
+            .display_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if ascii_compact.len() >= 4
+            && ascii_compact.chars().any(|c| c.is_ascii_alphabetic())
+            && !is_generic_hint(&ascii_compact)
+            && !hints.contains(&ascii_compact)
+        {
+            hints.push(ascii_compact);
+        }
+    }
+    for appid in discover_steam_appids(Path::new(&game.managed_path)) {
+        if !hints.contains(&appid) {
+            hints.push(appid);
+        }
+    }
+    hints
+}
+
+fn discover_steam_appids(managed: &Path) -> Vec<String> {
+    let mut appids = Vec::new();
+    if !managed.is_dir() {
+        return appids;
+    }
+    for entry in WalkDir::new(managed)
+        .max_depth(4)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let file_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if file_name == "steam_appid.txt" {
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                let appid = content.trim();
+                if !appid.is_empty()
+                    && appid.chars().all(|c| c.is_ascii_digit())
+                    && !appids.iter().any(|existing| existing == appid)
+                {
+                    appids.push(appid.to_string());
+                }
+            }
+        } else if file_name == "steam_emu.ini" {
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.to_ascii_lowercase().starts_with("appid=") {
+                        let appid = trimmed["appid=".len()..].trim();
+                        if !appid.is_empty()
+                            && appid.chars().all(|c| c.is_ascii_digit())
+                            && !appids.iter().any(|existing| existing == appid)
+                        {
+                            appids.push(appid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    appids
 }
 
 /// 目录发现是否**只**找到了游戏安装目录本身。
@@ -1176,9 +1312,17 @@ fn infer_scan_root_for_etw_file(
             } else {
                 base.clone()
             };
+            let physical_path = if candidate_dir.is_dir() {
+                candidate_dir
+                    .canonicalize()
+                    .map(|canonical| strip_verbatim_prefix(&canonical))
+                    .unwrap_or(candidate_dir)
+            } else {
+                candidate_dir
+            };
             return Some(crate::domain::ScanRoot {
                 root_type,
-                physical_path: candidate_dir,
+                physical_path,
             });
         }
     }
@@ -1284,40 +1428,9 @@ fn game_name_hints(game: &Game) -> Vec<String> {
             hints.push(compact_stem);
         }
     }
-    let managed = Path::new(&game.managed_path);
-    if managed.is_dir() {
-        for entry in WalkDir::new(managed)
-            .max_depth(4)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let file_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if file_name == "steam_appid.txt" {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    let appid = content.trim();
-                    if !appid.is_empty()
-                        && appid.chars().all(|c| c.is_ascii_digit())
-                        && !hints.contains(&appid.to_string())
-                    {
-                        hints.push(appid.to_string());
-                    }
-                }
-            } else if file_name == "steam_emu.ini" {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    for line in content.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.to_ascii_lowercase().starts_with("appid=") {
-                            let appid = trimmed["appid=".len()..].trim();
-                            if !appid.is_empty()
-                                && appid.chars().all(|c| c.is_ascii_digit())
-                                && !hints.contains(&appid.to_string())
-                            {
-                                hints.push(appid.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+    for appid in discover_steam_appids(Path::new(&game.managed_path)) {
+        if !hints.contains(&appid) {
+            hints.push(appid);
         }
     }
     hints
@@ -2331,7 +2444,10 @@ mod tests {
             "GameSaverTrace_deadline",
             Duration::from_secs(60),
             &timed_out,
-            |duration| slept = Some(duration),
+            |duration| {
+                slept = Some(duration);
+                true
+            },
             |name| {
                 stopped = Some(name.to_string());
                 Ok(())
@@ -2346,6 +2462,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn capture_watchdog_exits_early_without_stopping_when_cancelled() {
+        let handle = EtwCaptureHandle {
+            trace_name: "GameSaverTrace_cancel".to_string(),
+            etl_path: PathBuf::from(r"C:\logs\cancel.etl"),
+            timed_out: Default::default(),
+            watchdog_cancel: Default::default(),
+        };
+        handle.cancel_watchdog();
+        let mut stop_calls = 0;
+        let started = std::time::Instant::now();
+        run_capture_watchdog(
+            &handle.trace_name,
+            Duration::from_secs(60),
+            &handle.timed_out,
+            |d| super::wait_for_deadline_or_cancel(&handle.watchdog_cancel, d),
+            |_| {
+                stop_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "提前取消必须立刻唤醒退出");
+        assert_eq!(stop_calls, 0, "提前取消不得再执行 logman stop");
+        assert!(!handle.timed_out.load(std::sync::atomic::Ordering::Acquire));
+    }
+
     /// 会话已被正常结束或被取消时，看门狗到点再停一次必然报错 —— 只记日志，不得 panic。
     #[test]
     fn capture_watchdog_tolerates_a_session_that_is_already_gone() {
@@ -2355,7 +2497,7 @@ mod tests {
             "GameSaverTrace_gone",
             Duration::from_secs(1),
             &timed_out,
-            |_| {},
+            |_| true,
             |_| {
                 attempts += 1;
                 Err("找不到数据收集器集".to_string())
@@ -2373,10 +2515,12 @@ mod tests {
             trace_name: "GameSaverTrace_armed".to_string(),
             etl_path: PathBuf::from(r"C:\logs\armed.etl"),
             timed_out: Default::default(),
+            watchdog_cancel: Default::default(),
         };
         let mut armed = None;
-        arm_capture_watchdog(Some(&handle), |name, duration, flag| {
+        arm_capture_watchdog(Some(&handle), |name, duration, flag, cancel| {
             assert!(Arc::ptr_eq(&handle.timed_out, &flag));
+            assert!(Arc::ptr_eq(&handle.watchdog_cancel, &cancel));
             armed = Some((name, duration));
         });
         assert_eq!(
@@ -2389,7 +2533,7 @@ mod tests {
     #[test]
     fn capture_watchdog_is_not_armed_without_a_session() {
         let mut armed = false;
-        arm_capture_watchdog(None, |_, _, _| armed = true);
+        arm_capture_watchdog(None, |_, _, _, _| armed = true);
         assert!(!armed, "ETW 不可用时没有会话可停，不该挂表");
     }
 
@@ -4317,5 +4461,47 @@ mod tests {
         assert_eq!(super::classify_scope_evidence(
             scope_root, &["other.sav".to_string()], false, &analysis.completed_paths,
         ).0, SaveCandidateEvidenceLevel::Review);
+    }
+
+    #[test]
+    fn preview_name_hints_extracts_mixed_script_ascii_and_steam_appid() {
+        let managed = temp_root("preview-hints-steam");
+        fs::write(managed.join("steam_appid.txt"), "367520\n").unwrap();
+        let game = crate::domain::Game::new_pending(
+            "空洞骑士 Hollow Knight",
+            managed.to_string_lossy(),
+            "Game.exe",
+        );
+        let hints = super::preview_name_hints(&game);
+        assert!(hints.contains(&"空洞骑士hollowknight".to_string()));
+        assert!(hints.contains(&"hollowknight".to_string()));
+        assert!(hints.contains(&"367520".to_string()));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn local_fixed_drive_letters_returns_valid_uppercase_drives() {
+        let drives = super::local_fixed_drive_letters();
+        assert!(!drives.is_empty(), "Windows 主机至少应包含一个本地固定盘");
+        assert!(drives.iter().all(|c| ('C'..='Z').contains(c)));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn infer_scan_root_for_etw_file_preserves_disk_casing_when_directory_exists() {
+        let docs = temp_root("etw-casing-docs");
+        let real_dir = docs.join("My Games").join("TeamCherry");
+        fs::create_dir_all(&real_dir).unwrap();
+        let save_file = real_dir.join("slot1.sav");
+        fs::write(&save_file, b"save").unwrap();
+
+        let root = super::infer_scan_root_for_etw_file(&save_file, None, Some(&docs), None)
+            .expect("应识别出 Documents 下的目录");
+        assert_eq!(root.root_type, SaveRootType::Documents);
+        assert!(
+            root.physical_path.to_string_lossy().ends_with(r"My Games\TeamCherry"),
+            "存在的目录应保留磁盘真实大小写，实际为：{}",
+            root.physical_path.display()
+        );
     }
 }

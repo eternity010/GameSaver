@@ -610,6 +610,7 @@ fn cleanup_active_learning(active: &ActiveLearningSession) {
         .process_tracker_stop
         .store(true, std::sync::atomic::Ordering::Release);
     if let Some(capture) = active.etw_capture.as_ref() {
+        capture.cancel_watchdog();
         if let Err(error) = stop_etw_capture(&capture.trace_name) {
             crate::logging::error(format!("取消存档识别时停止 ETW 失败：{error}"));
         }
