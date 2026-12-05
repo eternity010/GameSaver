@@ -1127,6 +1127,57 @@ async function addGameWizardChecks() {
     assert.equal(wizard.error.value, "");
     wizard.dispose();
   });
+
+  await check("wizard form keeps gameKey synced while typing, respects manual edits, and passes defaultPath on executable pick", async () => {
+    const dialogCalls = [];
+    const responses = [
+      "D:\\Games\\FirstTitle",
+      "D:\\Games\\FirstTitle\\first.exe",
+      "D:\\Games\\SecondTitle",
+    ];
+    let idx = 0;
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "displayName", "gameKey", "sourcePath", "executablePath",
+      "handleDisplayNameInput", "handleGameKeyInput", "chooseSource", "chooseExecutable",
+    ], {
+      defineProps: () => ({}),
+      open: async options => { dialogCalls.push(options); return responses[idx++]; },
+    });
+
+    // 连续输入 displayName 时 gameKey 必须持续同步（不能停在第一个字母）
+    wizard.displayName.value = "H";
+    wizard.handleDisplayNameInput();
+    assert.equal(wizard.gameKey.value, "h");
+    wizard.displayName.value = "Hollow   Knight";
+    wizard.handleDisplayNameInput();
+    assert.equal(wizard.gameKey.value, "hollow knight");
+
+    // 用户手改 gameKey 后再改 displayName 不应覆盖 gameKey
+    wizard.gameKey.value = "custom-hk";
+    wizard.handleGameKeyInput();
+    wizard.displayName.value = "Hollow Knight Remastered";
+    wizard.handleDisplayNameInput();
+    assert.equal(wizard.gameKey.value, "custom-hk");
+
+    // 清空后重选目录自动跟随，且 chooseExecutable 必须携带 defaultPath；切换目录时清掉不在新目录内的 EXE
+    wizard.displayName.value = "";
+    wizard.handleDisplayNameInput();
+    wizard.gameKey.value = "";
+    wizard.handleGameKeyInput();
+    await wizard.chooseSource();
+    assert.equal(wizard.displayName.value, "FirstTitle");
+    assert.equal(wizard.gameKey.value, "firsttitle");
+    await wizard.chooseExecutable();
+    assert.equal(dialogCalls[1].defaultPath, "D:\\Games\\FirstTitle");
+    assert.equal(wizard.executablePath.value, "D:\\Games\\FirstTitle\\first.exe");
+
+    await wizard.chooseSource();
+    assert.equal(wizard.sourcePath.value, "D:\\Games\\SecondTitle");
+    assert.equal(wizard.displayName.value, "SecondTitle");
+    assert.equal(wizard.gameKey.value, "secondtitle");
+    assert.equal(wizard.executablePath.value, "");
+    wizard.dispose();
+  });
 }
 
 async function storeCacheChecks() {

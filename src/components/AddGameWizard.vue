@@ -33,6 +33,8 @@ const resumeFailed = ref(false);
 const phase = ref<WizardPhase>("form");
 const displayName = ref("");
 const gameKey = ref("");
+const displayNameManuallyEdited = ref(false);
+const gameKeyManuallyEdited = ref(false);
 const sourcePath = ref("");
 const executablePath = ref("");
 const taskId = ref("");
@@ -219,12 +221,37 @@ function mergeCandidateVerification(result: SaveLearningResult) {
   if (promoted > 0) confidence.value = Math.max(confidence.value, 90);
 }
 
+function handleDisplayNameInput() {
+  displayNameManuallyEdited.value = Boolean(displayName.value.trim());
+  if (!gameKeyManuallyEdited.value) {
+    gameKey.value = normalizeGameKey(displayName.value);
+  }
+}
+
+function handleGameKeyInput() {
+  gameKeyManuallyEdited.value = Boolean(gameKey.value.trim());
+}
+
+function isPathInsideDirectory(filePath: string, directoryPath: string): boolean {
+  const normFile = normalizeComparePath(filePath);
+  const normDir = normalizeComparePath(directoryPath);
+  return Boolean(normDir) && normFile.startsWith(`${normDir}\\`);
+}
+
 async function chooseSource() {
-  const selected = await open({ directory: true, multiple: false });
+  const selected = await open({ directory: true, multiple: false, defaultPath: sourcePath.value.trim() || undefined });
   if (typeof selected !== "string") return;
   sourcePath.value = selected;
-  if (!displayName.value) {
-    displayName.value = selected.split(/[\\/]/).filter(Boolean).pop() || "";
+  if (executablePath.value.trim() && !isPathInsideDirectory(executablePath.value, selected)) {
+    executablePath.value = "";
+  }
+  const folderName = selected.split(/[\\/]/).filter(Boolean).pop() || "";
+  if (!displayNameManuallyEdited.value || !displayName.value.trim()) {
+    displayName.value = folderName;
+    if (!gameKeyManuallyEdited.value) {
+      gameKey.value = normalizeGameKey(folderName);
+    }
+  } else if (!gameKeyManuallyEdited.value && !gameKey.value.trim()) {
     gameKey.value = normalizeGameKey(displayName.value);
   }
 }
@@ -234,7 +261,12 @@ function normalizeGameKey(value: string): string {
 }
 
 async function chooseExecutable() {
-  const selected = await open({ directory: false, multiple: false, filters: [{ name: "Windows 程序", extensions: ["exe"] }] });
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    defaultPath: sourcePath.value.trim() || undefined,
+    filters: [{ name: "Windows 程序", extensions: ["exe"] }],
+  });
   if (typeof selected === "string") executablePath.value = selected;
 }
 
@@ -844,7 +876,7 @@ onUnmounted(() => {
     <section v-if="resuming || resumeFailed" class="wizard-form"><span v-if="resuming" class="loader"></span><p>正在接续添加流程…</p><p v-if="error" class="error-message">{{ error }}</p><button v-if="resumeFailed" class="primary-button" type="button" @click="resumeSetup">重试接续</button></section>
     <section v-else-if="phase === 'discarding'" class="wizard-form"><span class="loader"></span><h2>正在放弃添加</h2><p>{{ message }}</p><p v-if="error" class="error-message">{{ error }}</p></section>
     <form v-else-if="phase === 'form' || phase === 'copying'" class="wizard-form" @submit.prevent="start">
-      <section class="wizard-section"><h2>游戏信息</h2><label class="field"><span>游戏名称</span><input v-model="displayName" :disabled="phase === 'copying'" type="text" placeholder="例如：Black Market" @input="!gameKey && (gameKey = normalizeGameKey(displayName))" /></label><label class="field"><span>游戏标识</span><input v-model="gameKey" :disabled="phase === 'copying'" type="text" placeholder="用于关联云端游戏" /><small class="field-note">默认由游戏名称生成，确认后不随显示名称变化。</small></label></section>
+      <section class="wizard-section"><h2>游戏信息</h2><label class="field"><span>游戏名称</span><input v-model="displayName" :disabled="phase === 'copying'" type="text" placeholder="例如：Black Market" @input="handleDisplayNameInput" /></label><label class="field"><span>游戏标识</span><input v-model="gameKey" :disabled="phase === 'copying'" type="text" placeholder="用于关联云端游戏" @input="handleGameKeyInput" /><small class="field-note">默认由游戏名称生成，确认后不随显示名称变化。</small></label></section>
       <section class="wizard-section"><h2>游戏本体目录</h2><p class="field-note">GameSaver 会复制一份本体到自己的游戏库，原始目录不会被修改。</p><div class="path-row"><input v-model="sourcePath" :disabled="phase === 'copying'" type="text" placeholder="选择游戏所在文件夹" /><button type="button" :disabled="phase === 'copying'" title="选择游戏目录" @click="chooseSource"><FolderOpen :size="17" />选择</button></div></section>
       <section class="wizard-section"><h2>启动程序</h2><p class="field-note">启动程序必须位于游戏本体目录内。</p><div class="path-row"><input v-model="executablePath" :disabled="phase === 'copying'" type="text" placeholder="选择游戏 EXE" /><button type="button" :disabled="phase === 'copying'" title="选择启动程序" @click="chooseExecutable"><Gamepad2 :size="17" />选择</button></div></section>
       <div v-if="phase === 'copying'" class="task-progress"><div class="task-progress-heading"><span>{{ message || "正在处理" }}</span><strong>{{ progress }}%</strong></div><div class="progress-track"><span :style="{ width: `${progress}%` }"></span></div><button class="secondary-button" type="button" :disabled="cancelling" @click="cancelTaskOrLearning"><LoaderCircle v-if="cancelling" :size="16" class="spin" /><X v-else :size="16" />{{ cancelling ? "正在取消" : "取消复制" }}</button></div>
