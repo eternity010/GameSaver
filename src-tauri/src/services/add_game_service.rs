@@ -9,12 +9,17 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use walkdir::WalkDir;
 
 pub const LARGE_SOURCE_WARNING_PREFIX: &str = "LARGE_SOURCE_REQUIRED:";
 pub const LARGE_SOURCE_WARNING_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+const STREAM_COPY_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+const STREAM_COPY_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(120);
 
 pub struct AddGameService;
 
@@ -250,8 +255,9 @@ impl AddGameService {
         }
 
         let mut files = Vec::new();
+        let mut directories = Vec::new();
         let mut total_bytes = 0u64;
-        let mut last_progress = std::time::Instant::now();
+        let mut last_progress = Instant::now();
         for entry in WalkDir::new(&source).follow_links(false) {
             if is_cancelled() {
                 return Err("任务已取消".into());
@@ -263,7 +269,11 @@ impl AddGameService {
                     entry.path().display()
                 ));
             }
-            if entry.file_type().is_file() {
+            if entry.file_type().is_dir() && entry.depth() > 0 {
+                if let Ok(relative) = entry.path().strip_prefix(&source) {
+                    directories.push(relative.to_path_buf());
+                }
+            } else if entry.file_type().is_file() {
                 let metadata = entry
                     .metadata()
                     .map_err(|err| format!("读取游戏文件信息失败：{err}"))?;
@@ -272,7 +282,7 @@ impl AddGameService {
                 if needs_large_source_confirmation(total_bytes, allow_large_source) {
                     return Err(format!("{LARGE_SOURCE_WARNING_PREFIX}已扫描游戏大小至少为 {}，超过 3 GB。请确认游戏大小是否正常；确认后继续扫描和复制。", format_size(total_bytes)));
                 }
-                if last_progress.elapsed() >= std::time::Duration::from_millis(150) {
+                if last_progress.elapsed() >= Duration::from_millis(150) {
                     on_progress(
                         2,
                         &format!(
@@ -281,7 +291,7 @@ impl AddGameService {
                             format_size(total_bytes)
                         ),
                     );
-                    last_progress = std::time::Instant::now();
+                    last_progress = Instant::now();
                 }
             }
         }
@@ -295,7 +305,10 @@ impl AddGameService {
             ));
         }
         disk_space::ensure_available_space(games_root, total_bytes)?;
-        on_progress(5, &format!("已扫描 {} 个文件", files.len()));
+        on_progress(
+            5,
+            &format!("已扫描 {} 个文件（{}）", files.len(), format_size(total_bytes)),
+        );
         let plan = AddPlan {
             game_uid: game_uid.to_string(),
             physical_root: root_key,
@@ -308,7 +321,21 @@ impl AddGameService {
         fs::create_dir_all(&staging_path).map_err(|err| format!("创建游戏暂存目录失败：{err}"))?;
 
         let result = (|| -> Result<CopyResult, String> {
-            for (index, (source_file, _)) in files.iter().enumerate() {
+            // 先重建所有子目录（包含空目录），确保依赖预建空 `save/` 等目录的游戏正常运行。
+            for relative_dir in &directories {
+                if is_cancelled() {
+                    return Err("任务已取消".to_string());
+                }
+                fs::create_dir_all(staging_path.join(relative_dir))
+                    .map_err(|err| format!("创建游戏子目录失败（{}）：{err}", relative_dir.display()))?;
+            }
+            let total_files = files.len();
+            let total_size_label = format_size(total_bytes);
+            let mut copied_bytes = 0u64;
+            let mut last_report = Instant::now() - PROGRESS_REPORT_INTERVAL;
+            let mut last_percent = 5u8;
+            let mut stream_buffer = Vec::new();
+            for (index, (source_file, file_size)) in files.iter().enumerate() {
                 if is_cancelled() {
                     return Err("任务已取消".to_string());
                 }
@@ -320,13 +347,47 @@ impl AddGameService {
                     fs::create_dir_all(parent)
                         .map_err(|err| format!("创建游戏文件目录失败：{err}"))?;
                 }
-                fs::copy(source_file, &target)
-                    .map_err(|err| format!("复制游戏文件失败（{}）：{err}", relative.display()))?;
-                let progress = 5 + (((index + 1) * 90) / files.len()) as u8;
-                on_progress(
-                    progress.min(95),
-                    &format!("正在复制游戏文件 {}/{}", index + 1, files.len()),
-                );
+                let completed_files = index + 1;
+                copy_file_with_threshold(
+                    source_file,
+                    &target,
+                    *file_size,
+                    STREAM_COPY_THRESHOLD_BYTES,
+                    STREAM_COPY_BUFFER_BYTES,
+                    &mut stream_buffer,
+                    &is_cancelled,
+                    |delta| {
+                        copied_bytes = copied_bytes.saturating_add(delta);
+                        let percent = copy_progress_percent(
+                            copied_bytes,
+                            total_bytes,
+                            completed_files,
+                            total_files,
+                        );
+                        let is_final = completed_files == total_files && copied_bytes >= total_bytes;
+                        if is_final
+                            || last_report.elapsed() >= PROGRESS_REPORT_INTERVAL
+                            || percent >= last_percent.saturating_add(2)
+                        {
+                            on_progress(
+                                percent,
+                                &format!(
+                                    "正在复制游戏文件 {completed_files}/{total_files}（{} / {total_size_label}）",
+                                    format_size(copied_bytes)
+                                ),
+                            );
+                            last_report = Instant::now();
+                            last_percent = percent;
+                        }
+                    },
+                )
+                .map_err(|err| {
+                    if err == "任务已取消" {
+                        err
+                    } else {
+                        format!("复制游戏文件失败（{}）：{err}", relative.display())
+                    }
+                })?;
             }
             if is_cancelled() {
                 return Err("任务已取消".to_string());
@@ -347,6 +408,55 @@ impl AddGameService {
         }
         result
     }
+}
+
+fn copy_progress_percent(
+    copied_bytes: u64,
+    total_bytes: u64,
+    copied_files: usize,
+    total_files: usize,
+) -> u8 {
+    let ratio = if total_bytes > 0 {
+        ((u128::from(copied_bytes.min(total_bytes)) * 90) / u128::from(total_bytes)) as u8
+    } else {
+        ((copied_files.min(total_files) * 90) / total_files.max(1)) as u8
+    };
+    (5 + ratio).min(95)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_file_with_threshold(
+    source_file: &Path,
+    target: &Path,
+    size_bytes: u64,
+    stream_threshold_bytes: u64,
+    buffer_bytes: usize,
+    buffer: &mut Vec<u8>,
+    is_cancelled: &impl Fn() -> bool,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<(), String> {
+    if size_bytes < stream_threshold_bytes {
+        let copied = fs::copy(source_file, target).map_err(|err| err.to_string())?;
+        on_chunk(copied);
+        return Ok(());
+    }
+    if buffer.len() < buffer_bytes {
+        buffer.resize(buffer_bytes, 0);
+    }
+    let mut reader = fs::File::open(source_file).map_err(|err| err.to_string())?;
+    let mut writer = fs::File::create(target).map_err(|err| err.to_string())?;
+    loop {
+        if is_cancelled() {
+            return Err("任务已取消".to_string());
+        }
+        let read = reader.read(&mut buffer[..buffer_bytes]).map_err(|err| err.to_string())?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read]).map_err(|err| err.to_string())?;
+        on_chunk(read as u64);
+    }
+    Ok(())
 }
 
 fn add_plan_path(games_root: &Path, game_uid: &str) -> PathBuf {
@@ -674,6 +784,79 @@ mod tests {
         assert!(AddGameService::recover_interrupted(&games, &store, &[]).is_err());
         assert!(games.join(".pending.discarding/game.exe").is_file());
         assert!(games.join("pending/keep.dat").is_file());
+    }
+
+    #[test]
+    fn copies_game_and_preserves_empty_subdirectories() {
+        let root = temp_root();
+        let source = root.join("source");
+        let games_root = root.join("games");
+        fs::create_dir_all(source.join("save")).unwrap();
+        fs::create_dir_all(source.join("mods").join("empty")).unwrap();
+        fs::write(source.join("game.exe"), b"exe").unwrap();
+
+        let result = AddGameService::copy_to_managed(
+            &source,
+            &games_root,
+            "game-empty-dirs",
+            "game.exe".to_string(),
+            false,
+            |_, _| {},
+            || false,
+        )
+        .expect("复制应成功");
+
+        assert!(result.managed_path.join("save").is_dir(), "空 save 目录必须保留");
+        assert!(
+            result.managed_path.join("mods").join("empty").is_dir(),
+            "嵌套空目录必须保留"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copy_progress_tracks_bytes_and_handles_zero_byte_files() {
+        // 100 KB / 1000 KB => 5 + 9 = 14%（而不是按文件数跳到 50%）
+        assert_eq!(super::copy_progress_percent(100, 1000, 9, 10), 14);
+        assert_eq!(super::copy_progress_percent(500, 1000, 1, 10), 50);
+        assert_eq!(super::copy_progress_percent(1000, 1000, 10, 10), 95);
+        // 0 字节文件安全退化为文件数，不除零
+        assert_eq!(super::copy_progress_percent(0, 0, 1, 2), 50);
+        assert_eq!(super::copy_progress_percent(0, 0, 2, 2), 95);
+    }
+
+    #[test]
+    fn streaming_copy_cancels_mid_file() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let root = temp_root();
+        let src = root.join("large.pak");
+        let dst = root.join("large.pak.copy");
+        fs::write(&src, vec![42u8; 64 * 1024]).unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let copied = AtomicU64::new(0);
+        let mut buffer = Vec::new();
+        let err = super::copy_file_with_threshold(
+            &src,
+            &dst,
+            64 * 1024,
+            16 * 1024,
+            8 * 1024,
+            &mut buffer,
+            &|| cancelled.load(Ordering::Acquire),
+            |delta| {
+                let total = copied.fetch_add(delta, Ordering::AcqRel) + delta;
+                if total >= 16 * 1024 {
+                    cancelled.store(true, Ordering::Release);
+                }
+            },
+        )
+        .expect_err("大文件流式复制中途取消必须立即中断");
+
+        assert_eq!(err, "任务已取消");
+        assert!(copied.load(Ordering::Acquire) < 64 * 1024);
+        let _ = fs::remove_dir_all(root);
     }
 }
 
