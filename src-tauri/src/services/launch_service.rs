@@ -286,6 +286,49 @@ enum GameSessionOutcome {
     Cancelled,
 }
 
+fn has_running_process_in_directory(managed_path: &Path) -> bool {
+    if !managed_path.is_dir() {
+        return false;
+    }
+    crate::services::process_service::find_processes_in_directory(managed_path)
+        .into_iter()
+        .any(|pid| {
+            let Some(handle) = TrackedProcessHandle::open(pid) else {
+                return false;
+            };
+            if !handle.is_alive() {
+                return false;
+            }
+            if let Some(image_path) = crate::services::process_service::get_process_image_path(pid)
+            {
+                let file_name = image_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if crate::services::process_service::is_ignored_process_name(file_name) {
+                    return false;
+                }
+            }
+            true
+        })
+}
+
+fn format_spawn_error(err: &std::io::Error) -> String {
+    if err.raw_os_error() == Some(740) {
+        "启动游戏失败：该游戏需要管理员权限运行，请以管理员身份重启 GameSaver 后重试".to_string()
+    } else {
+        format!("启动游戏失败：{err}")
+    }
+}
+
+fn session_failure_message(error: &str) -> &'static str {
+    if error.starts_with("启动游戏失败") {
+        "启动游戏失败"
+    } else {
+        "游戏会话结束，但存档版本提交失败"
+    }
+}
+
 fn run_game_session(
     app: &AppHandle,
     game: &Game,
@@ -298,6 +341,9 @@ fn run_game_session(
     // 就不要再拉起一个没人跟踪的游戏进程。
     if TaskService::is_cancelled(&state, task_id) {
         return Ok(GameSessionOutcome::Cancelled);
+    }
+    if has_running_process_in_directory(Path::new(&game.managed_path)) {
+        return Err("启动游戏失败：检测到该游戏已在运行，请先关闭当前游戏窗口".to_string());
     }
     let executable = managed_executable_path(game)?;
     let working_directory = game
@@ -318,7 +364,7 @@ fn run_game_session(
         .current_dir(&working_directory);
     let child = command
         .spawn()
-        .map_err(|err| format!("启动游戏失败：{err}"))?;
+        .map_err(|err| format_spawn_error(&err))?;
     let pid = child.id();
     state.set_runtime(GameRuntime {
         game_uid: game.game_uid.clone(),
@@ -737,7 +783,7 @@ fn conclude_session(
             task_id,
             TaskStatus::Failed,
             100,
-            "游戏会话结束，但存档版本提交失败",
+            session_failure_message(&error),
             None,
             Some(error),
         ),
@@ -1272,6 +1318,124 @@ mod tests {
         assert_eq!(
             super::exit_settle_grace(Duration::from_secs(60), false),
             super::NORMAL_EXIT_SETTLE_GRACE
+        );
+    }
+
+    #[test]
+    fn session_failure_message_distinguishes_launch_and_commit_errors() {
+        assert_eq!(
+            super::session_failure_message("启动游戏失败：拒绝访问"),
+            "启动游戏失败"
+        );
+        assert_eq!(
+            super::session_failure_message("读取存档目录失败"),
+            "游戏会话结束，但存档版本提交失败"
+        );
+        let elevation = std::io::Error::from_raw_os_error(740);
+        assert!(super::format_spawn_error(&elevation).contains("管理员权限"));
+    }
+
+    #[test]
+    fn precheck_validates_lifecycle_body_executable_traversal_and_save_profile() {
+        use crate::domain::{SaveProfile, SaveScope};
+
+        let dir = temp_root();
+        let game_dir = dir.join("game-ok");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(game_dir.join("run.exe"), b"exe").unwrap();
+        let save_dir = dir.join("saves");
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        // 1. 正常 Active + 有效 SaveProfile -> 可启动且 save_profile_ready = true
+        let mut active_game = Game::new_pending("OK", game_dir.to_string_lossy(), "run.exe");
+        let profile = SaveProfile::new(
+            active_game.game_uid.clone(),
+            "hash".into(),
+            vec![SaveScope::new_manual(save_dir.to_string_lossy().into_owned())],
+            90,
+            "0".into(),
+        );
+        active_game.activate(profile.profile_id.clone());
+
+        // 2. PendingSetup + 缺失目录/EXE
+        let mut broken = Game::new_pending("Broken", dir.join("missing").to_string_lossy(), "missing.exe");
+        broken.game_uid = "uid-broken".into();
+
+        // 3. 路径穿越相对 EXE
+        let mut traversal = Game::new_pending("Traversal", game_dir.to_string_lossy(), "../escape.exe");
+        traversal.game_uid = "uid-traversal".into();
+        traversal.lifecycle = GameLifecycle::Active;
+
+        // 4. 跳过存档保护的 Active 游戏 -> 可启动但 save_profile_ready = false
+        let mut unprotected = Game::new_pending("NoSave", game_dir.to_string_lossy(), "run.exe");
+        unprotected.game_uid = "uid-nosave".into();
+        unprotected.lifecycle = GameLifecycle::Active;
+        unprotected.save_protection_skipped = true;
+
+        let store = AppStore {
+            games: vec![active_game.clone(), broken, traversal, unprotected],
+            save_profiles: vec![profile],
+            ..AppStore::default()
+        };
+
+        let ok = LaunchService::precheck(&store, &active_game.game_uid).unwrap();
+        assert!(ok.can_launch);
+        assert!(ok.body_directory_exists && ok.executable_exists && ok.save_profile_ready);
+        assert_eq!(ok.valid_scope_count, 1);
+        assert!(ok.issues.is_empty());
+
+        let bad = LaunchService::precheck(&store, "uid-broken").unwrap();
+        assert!(!bad.can_launch);
+        assert!(bad.issues.iter().any(|i| i.contains("尚未完成设置")));
+        assert!(bad.issues.iter().any(|i| i.contains("本体目录不存在")));
+        assert!(bad.issues.iter().any(|i| i.contains("启动程序不存在")));
+
+        let esc = LaunchService::precheck(&store, "uid-traversal").unwrap();
+        assert!(!esc.can_launch);
+        assert!(esc.issues.iter().any(|i| i.contains("上级目录")));
+
+        let nosave = LaunchService::precheck(&store, "uid-nosave").unwrap();
+        assert!(nosave.can_launch);
+        assert!(!nosave.save_profile_ready);
+        assert_eq!(nosave.valid_scope_count, 0);
+
+        assert!(LaunchService::precheck(&store, "non-existent").is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn has_running_process_in_directory_blocks_external_duplicate_instance() {
+        let dir = temp_root();
+        let game_dir = dir.join("game-dup");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let executable = game_dir.join("game_dup_probe.exe");
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::fs::copy(
+            PathBuf::from(system_root).join("System32").join("PING.EXE"),
+            &executable,
+        )
+        .expect("copy ping.exe");
+
+        assert!(!super::has_running_process_in_directory(&dir.join("missing")));
+        assert!(!super::has_running_process_in_directory(&game_dir));
+
+        let mut child = Command::new(&executable)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn external game process");
+
+        assert!(
+            super::has_running_process_in_directory(&game_dir),
+            "目录内存在外部存活进程时必须检出以阻止双开"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            !super::has_running_process_in_directory(&game_dir),
+            "外部进程退出后应恢复允许启动"
         );
     }
 }

@@ -416,6 +416,110 @@ async function navigationChecks() {
     assert.equal(launches, 1);
     app.dispose();
   });
+  await check("quickLaunch aborts launch if user navigates away during cloud precheck and opens cloud drawer on cancel", async () => {
+    const cloudCheck = deferred();
+    let launched = 0;
+    const app = load("src/App.vue", ["activePage", "selectedGameOpenCloudDrawer", "quickLaunch"], {
+      getGameRuntime: async () => null,
+      getBaiduConfig: async () => ({ configured: true, checkCloudSaveOnLaunch: true }),
+      getBaiduStatus: async () => ({ authorized: true, expired: false, refreshError: null }),
+      getCachedCloudSaveOverview: () => null,
+      getCloudSaveOverview: () => cloudCheck.promise,
+      confirmAction: async () => false,
+      launchGame: async () => { launched++; return "task-1"; },
+    });
+    const pending = app.quickLaunch({ ...gameA, saveProfileId: "profile-a" });
+    await flush();
+    app.activePage.value = "settings";
+    cloudCheck.resolve({ status: { syncState: "synced" }, versions: [] });
+    await pending;
+    assert.equal(launched, 0);
+    assert.equal(app.activePage.value, "settings");
+
+    const app2 = load("src/App.vue", ["activePage", "selectedGameOpenCloudDrawer", "quickLaunch"], {
+      getGameRuntime: async () => null,
+      getBaiduConfig: async () => ({ configured: true, checkCloudSaveOnLaunch: true }),
+      getBaiduStatus: async () => ({ authorized: true, expired: false, refreshError: null }),
+      getCachedCloudSaveOverview: () => ({ data: { status: { syncState: "cloud_ahead" }, versions: [] }, stale: false }),
+      confirmAction: async () => false,
+      launchGame: async () => { launched++; return "task-2"; },
+    });
+    await app2.quickLaunch({ ...gameA, saveProfileId: "profile-a" });
+    assert.equal(launched, 0);
+    assert.equal(app2.activePage.value, "detail");
+    assert.equal(app2.selectedGameOpenCloudDrawer.value, true);
+    app.dispose();
+    app2.dispose();
+  });
+  await check("detail page launch rechecks cloud overview when cached overview is stale", async () => {
+    let overviewCalls = 0;
+    let launched = 0;
+    const detail = load("src/components/GameDetailPage.vue", [
+      "precheck", "baiduConfig", "baiduStatus", "cloudSaveLoaded", "cloudSaveLoading",
+      "cloudSaveStatus", "cloudSaveDrawerOpen", "start",
+    ], {
+      defineProps: () => ({ game: { ...gameA, saveProfileId: "profile-a" } }),
+      getCachedCloudSaveOverview: () => ({ data: { status: { syncState: "synced" }, versions: [] }, stale: true }),
+      getCloudSaveOverview: async () => {
+        overviewCalls++;
+        return { status: { syncState: "cloud_ahead", latestCloudCreatedAt: "1700000000" }, versions: [] };
+      },
+      confirmAction: async () => false,
+      launchGame: async () => { launched++; return "task-1"; },
+    });
+    detail.precheck.value = { canLaunch: true };
+    detail.baiduConfig.value = { configured: true, checkCloudSaveOnLaunch: true };
+    detail.baiduStatus.value = { authorized: true, expired: false };
+    detail.cloudSaveLoaded.value = true;
+    detail.cloudSaveLoading.value = false;
+    detail.cloudSaveStatus.value = { syncState: "synced" };
+
+    await detail.start();
+    assert.equal(overviewCalls, 1);
+    assert.equal(launched, 0);
+    assert.equal(detail.cloudSaveDrawerOpen.value, true);
+    detail.dispose();
+  });
+  await check("quickLaunch degrades cleanly on cloud precheck timeout or error and always clears pending state", async () => {
+    const hungOverview = deferred();
+    let launched = 0;
+    const app = load("src/App.vue", ["activePage", "quickLaunchPending", "quickLaunch"], {
+      getGameRuntime: async () => null,
+      getBaiduConfig: async () => ({ configured: true, checkCloudSaveOnLaunch: true }),
+      getBaiduStatus: async () => ({ authorized: true, expired: false, refreshError: null }),
+      getCachedCloudSaveOverview: () => null,
+      getCloudSaveOverview: () => hungOverview.promise,
+      launchGame: async () => { launched++; return "task-timeout"; },
+    });
+    const protectedGame = { ...gameA, saveProfileId: "profile-a" };
+    const launching = app.quickLaunch(protectedGame);
+    await flush();
+    assert.equal(app.quickLaunchPending.value.has(protectedGame.gameUid), true);
+    assert.ok(app.clock.delays().includes(2500));
+
+    // 2500ms 超时降级放行本地启动，且释放 quickLaunchPending
+    app.clock.fire(2500);
+    await launching;
+    assert.equal(launched, 1);
+    assert.equal(app.quickLaunchPending.value.has(protectedGame.gameUid), false);
+    assert.equal(app.activePage.value, "detail");
+
+    // 网络报错同样降级放行本地启动且释放 pending
+    app.activePage.value = "library";
+    const appErr = load("src/App.vue", ["activePage", "quickLaunchPending", "quickLaunch"], {
+      getGameRuntime: async () => null,
+      getBaiduConfig: async () => ({ configured: true, checkCloudSaveOnLaunch: true }),
+      getBaiduStatus: async () => ({ authorized: true, expired: false, refreshError: null }),
+      getCachedCloudSaveOverview: () => null,
+      getCloudSaveOverview: async () => { throw new Error("network down"); },
+      launchGame: async () => { launched++; return "task-neterr"; },
+    });
+    await appErr.quickLaunch(protectedGame);
+    assert.equal(launched, 2);
+    assert.equal(appErr.quickLaunchPending.value.has(protectedGame.gameUid), false);
+    app.dispose();
+    appErr.dispose();
+  });
   await check("opening a game from transfers preserves transfers as back page and footer completion jumps to game", async () => {
     const tasks = vue.ref([]);
     const app = load("src/App.vue", ["activePage", "detailBackPage", "selectedGame", "games", "openTransferGame", "recentCompletedTransfer", "handleFooterTransferClick"], {

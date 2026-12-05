@@ -45,6 +45,7 @@ const gamesLoaded = ref(false);
 let gamesLoadedAt = 0;
 const selectedGame = ref<Game | null>(null);
 const selectedGameError = ref("");
+const selectedGameOpenCloudDrawer = ref(false);
 const pendingCoverCapture = ref<{ captureId: string; gameUid: string } | null>(null);
 const cloudInstallUid = ref("");
 const cloudOperationTaskId = ref("");
@@ -1036,7 +1037,7 @@ function findGameInStore(game: Game) {
   }
 }
 
-function openGame(game: Game, detailError = "") {
+function openGame(game: Game, detailError = "", openCloudDrawer = false) {
   detailBackPage.value = activePage.value === "storage"
     ? "storage"
     : activePage.value === "transfers"
@@ -1045,6 +1046,7 @@ function openGame(game: Game, detailError = "") {
   pendingCoverCapture.value = null;
   selectedGame.value = game;
   selectedGameError.value = detailError;
+  selectedGameOpenCloudDrawer.value = openCloudDrawer;
   activePage.value = "detail";
   document.querySelector(".library-stage")?.scrollTo({ top: 0 });
 }
@@ -1154,9 +1156,10 @@ async function quickLaunch(game: Game) {
   quickLaunchPending.value = new Set([...quickLaunchPending.value, game.gameUid]);
   const generation = ++quickLaunchGeneration;
   const sourcePage = activePage.value;
-  const showResult = (failure = "") => {
-    if (!appDisposed && generation === quickLaunchGeneration && activePage.value === sourcePage) {
-      openGame(game, failure);
+  const isStillCurrent = () => !appDisposed && generation === quickLaunchGeneration && activePage.value === sourcePage;
+  const showResult = (failure = "", openCloudDrawer = false) => {
+    if (isStillCurrent()) {
+      openGame(game, failure, openCloudDrawer);
     }
   };
   try {
@@ -1167,11 +1170,11 @@ async function quickLaunch(game: Game) {
       }
     } catch {
     }
-    if (appDisposed) return;
+    if (!isStillCurrent()) return;
     const proceed = await confirmCloudSaveBeforeQuickLaunch(game);
-    if (appDisposed) return;
+    if (!isStillCurrent()) return;
     if (!proceed) {
-      showResult();
+      showResult("", true);
       return;
     }
     try {
@@ -1587,6 +1590,7 @@ async function finishAddGame(completedGame?: Game) {
             :game="selectedGame"
             :cover-url="selectedGame ? coverUrls[selectedGame.gameUid] : ''"
             :initial-error="selectedGameError"
+            :initial-open-cloud-drawer="selectedGameOpenCloudDrawer"
             :pending-cover-capture="pendingCoverCapture"
             @back="activePage = detailBackPage"
             @settings="activePage = 'settings'"

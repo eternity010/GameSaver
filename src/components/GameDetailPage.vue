@@ -22,6 +22,7 @@ import { showToast } from "../toast";
 const props = defineProps<{
   game: Game;
   initialError?: string;
+  initialOpenCloudDrawer?: boolean;
   coverUrl?: string;
   pendingCoverCapture?: { captureId: string; gameUid: string } | null;
 }>();
@@ -41,7 +42,7 @@ const versions = ref<SaveVersionSummary[]>([]);
 const bodyVersions = ref<GameBodyVersion[]>([]);
 const cloudSaveStatus = ref<CloudSaveSyncStatusView | null>(null);
 const cloudSaveVersions = ref<CloudSaveManifestVersion[]>([]);
-const cloudSaveDrawerOpen = ref(false);
+const cloudSaveDrawerOpen = ref(Boolean(props.initialOpenCloudDrawer));
 const manageMenuOpen = ref(false);
 const activeTab = ref<"saves" | "scopes" | "body">("saves");
 const localZipCount = computed(() => bodyVersions.value.filter((version) => version.packageSize != null).length);
@@ -542,9 +543,11 @@ async function confirmCloudSaveBeforeLaunch(): Promise<boolean> {
   if (!saveProtectionEnabled.value || !baiduReady() || !baiduConfig.value?.checkCloudSaveOnLaunch) {
     return true;
   }
-  if (!cloudSaveLoaded.value || cloudSaveLoading.value) {
+  const cached = getCachedCloudSaveOverview(props.game.gameUid);
+  const needsFreshCheck = !cloudSaveLoaded.value || cloudSaveLoading.value || !cached || cached.stale;
+  if (needsFreshCheck) {
     await Promise.race([
-      loadCloudSaveOverview(false).catch(() => {}),
+      loadCloudSaveOverview(Boolean(cloudSaveLoaded.value && (!cached || cached.stale))).catch(() => {}),
       new Promise<void>((resolve) => setTimeout(resolve, 2500)),
     ]);
   }
