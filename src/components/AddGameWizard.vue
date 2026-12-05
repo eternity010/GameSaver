@@ -643,10 +643,35 @@ async function openFolder(path: string) {
   }
 }
 
+function normalizeComparePath(rawPath: string): string {
+  return cleanDisplayPath(rawPath)
+    .replace(/[\\/]+/g, "\\")
+    .replace(/\\+$/, "")
+    .toLocaleLowerCase();
+}
+
+function inferManualRootType(selectedPath: string): SaveRootType {
+  const managed = completedGame.value?.managedPath;
+  if (managed) {
+    const normManaged = normalizeComparePath(managed);
+    const normSelected = normalizeComparePath(selectedPath);
+    if (normManaged && (normSelected === normManaged || normSelected.startsWith(`${normManaged}\\`))) {
+      return "managed_game";
+    }
+  }
+  return "custom";
+}
+
 async function addDirectoryScope() {
   const selected = await open({ directory: true, multiple: false });
-  if (typeof selected !== "string") return;
-  const scope = createDefaultSaveScope(selected, "custom");
+  if (typeof selected !== "string" || !selected.trim()) return;
+  const targetKey = normalizeComparePath(selected);
+  if (reviewScopes.value.some((existing) => normalizeComparePath(existing.rootPath) === targetKey)) {
+    error.value = `该存档目录已在保护列表中：${cleanDisplayPath(selected)}`;
+    return;
+  }
+  error.value = "";
+  const scope = createDefaultSaveScope(selected, inferManualRootType(selected));
   reviewScopes.value.push(scope);
   scopeEvidence.value[scopeEvidenceKey(scope)] = { level: "review", reason: "手动添加的范围，请在确认前检查内容。" };
 }

@@ -2,9 +2,10 @@ use crate::{
     app_state::AppState,
     commands::save_version_commands::{release_maintenance, reserve_maintenance},
     domain::{
-        path_utils::{normalize_path, strip_verbatim_prefix}, save_profile::SaveRootBinding,
-        Game, SaveLearningResult, SaveProfile, SaveRootType, SaveScope,
-        TaskCategory, TaskStatus,
+        known_folders::{documents_root, public_documents_root},
+        path_utils::{normalize_path, strip_verbatim_prefix},
+        save_profile::SaveRootBinding,
+        Game, SaveLearningResult, SaveProfile, SaveRootType, SaveScope, TaskCategory, TaskStatus,
     },
     repositories::{
         save_repository::{matching_directory_exclusion, matching_exclusion},
@@ -17,7 +18,8 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    collections::HashSet,
+    env, fs,
     io::Read,
     path::{Path, PathBuf},
 };
@@ -653,6 +655,149 @@ pub async fn confirm_save_profile(
     .await
 }
 
+fn ensure_no_active_learning_session(
+    state: &AppState,
+    game_uid: &str,
+    message: &str,
+) -> Result<(), String> {
+    if state
+        .learning_sessions
+        .lock()
+        .map_err(|_| "读取存档识别会话失败")?
+        .values()
+        .any(|session| session.view.game_uid == game_uid)
+    {
+        return Err(message.to_string());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct KnownRootBases {
+    local_low: Option<PathBuf>,
+    app_data: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    saved_games: Option<PathBuf>,
+    documents: Option<PathBuf>,
+    public_documents: Option<PathBuf>,
+    program_data: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+}
+
+impl KnownRootBases {
+    fn from_system() -> Self {
+        let user_profile = env::var_os("USERPROFILE").map(PathBuf::from);
+        let local_low = user_profile
+            .as_ref()
+            .map(|root| root.join("AppData").join("LocalLow"));
+        let saved_games = user_profile.as_ref().map(|root| root.join("Saved Games"));
+        let program_data = env::var_os("PROGRAMDATA").map(PathBuf::from).or_else(|| {
+            env::var_os("SystemDrive")
+                .map(|d| PathBuf::from(format!(r"{}\ProgramData", d.to_string_lossy())))
+        });
+        Self {
+            local_low,
+            app_data: env::var_os("APPDATA").map(PathBuf::from),
+            local_app_data: env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            saved_games,
+            documents: documents_root(),
+            public_documents: public_documents_root(),
+            program_data,
+            user_profile,
+        }
+    }
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .map(|canonical| strip_verbatim_prefix(&canonical))
+        .unwrap_or_else(|_| strip_verbatim_prefix(path))
+}
+
+fn path_is_under(path: &Path, base: &Path) -> bool {
+    let norm_path = normalize_path(path);
+    let norm_base = normalize_path(base);
+    !norm_base.is_empty()
+        && (norm_path == norm_base || norm_path.starts_with(&(norm_base + "\\")))
+}
+
+fn classify_save_root_type(
+    canonical_scope: &Path,
+    managed_path: Option<&Path>,
+    bases: &KnownRootBases,
+) -> SaveRootType {
+    if let Some(managed) = managed_path {
+        let canonical_managed = canonical_or_self(managed);
+        if path_is_under(canonical_scope, &canonical_managed) {
+            return SaveRootType::ManagedGame;
+        }
+    }
+    let ordered: [(&Option<PathBuf>, SaveRootType); 8] = [
+        (&bases.local_low, SaveRootType::LocalLow),
+        (&bases.app_data, SaveRootType::AppData),
+        (&bases.local_app_data, SaveRootType::LocalAppData),
+        (&bases.saved_games, SaveRootType::SavedGames),
+        (&bases.documents, SaveRootType::Documents),
+        (&bases.public_documents, SaveRootType::Documents),
+        (&bases.program_data, SaveRootType::ProgramData),
+        (&bases.user_profile, SaveRootType::UserProfile),
+    ];
+    for (base_opt, root_type) in ordered {
+        let Some(base) = base_opt else { continue };
+        let canonical_base = canonical_or_self(base);
+        if path_is_under(canonical_scope, &canonical_base) {
+            return root_type;
+        }
+    }
+    SaveRootType::Custom
+}
+
+fn prepare_scopes_for_confirmation(
+    game: &Game,
+    scopes: Vec<SaveScope>,
+) -> Result<Vec<SaveScope>, String> {
+    prepare_scopes_for_confirmation_with_bases(game, scopes, &KnownRootBases::from_system())
+}
+
+fn prepare_scopes_for_confirmation_with_bases(
+    game: &Game,
+    scopes: Vec<SaveScope>,
+    bases: &KnownRootBases,
+) -> Result<Vec<SaveScope>, String> {
+    if scopes.is_empty() {
+        return Err("至少需要一个存档保护范围".to_string());
+    }
+    let managed = Path::new(&game.managed_path);
+    let mut seen_roots = HashSet::new();
+    let mut prepared = Vec::with_capacity(scopes.len());
+    for mut scope in scopes {
+        let trimmed = scope.root_path.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+            return Err(format!("存档目录不存在：{}", scope.root_path));
+        }
+        let canonical_root = strip_verbatim_prefix(
+            &Path::new(trimmed)
+                .canonicalize()
+                .map_err(|error| format!("无法解析存档目录「{trimmed}」：{error}"))?,
+        );
+        let root_key = normalize_path(&canonical_root);
+        if !seen_roots.insert(root_key) {
+            return Err(format!(
+                "存档范围包含重复目录：{}",
+                canonical_root.display()
+            ));
+        }
+        scope.root_path = canonical_root.to_string_lossy().into_owned();
+        let inferred_type = classify_save_root_type(&canonical_root, Some(managed), bases);
+        if scope.root_type == SaveRootType::Custom || inferred_type == SaveRootType::ManagedGame {
+            scope.root_type = inferred_type;
+        }
+        validate_scope_for_confirmation(&scope)?;
+        prepared.push(scope);
+    }
+    Ok(prepared)
+}
+
 fn confirm_save_profile_blocking(
     app: AppHandle,
     game_uid: String,
@@ -677,66 +822,79 @@ fn confirm_save_profile_blocking(
         active: true,
     };
     state.ensure_save_restore_idle(&game_uid)?;
-    // 读 → 改 → 持久化 → 提交必须在**一次**加锁里完成。
-    //
-    // 旧写法先在一把锁里取 `game` 并检查 `PendingSetup`，释放锁后再在另一把锁里写入：
-    // 两次加锁之间任何一次并发改动都能让生命周期判定失效，而且持久化还握着第二把锁。
-    // 现在复核与提交同处一个闭包，判定和落盘之间不再留窗口。
-    //
-    // 代价是启动程序哈希与持久化发生在锁内（本机文件 IO，毫秒到几百毫秒量级），
-    // 这正是项目里 `with_store_mut` 的既定形态。
-    let profile = state.with_store_mut(|store| {
+    ensure_no_active_learning_session(&state, &game_uid, "请先停止存档识别，再确认存档保护")?;
+
+    // 在独占 operation 锁保护下，先短锁读取游戏信息，把磁盘扫描与大 EXE 哈希移出全局 store 锁，
+    // 随后再进入 `with_store_mut` 复核状态一致性并原子提交落盘。
+    let game = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "lock GameSaver store failed".to_string())?;
         let game =
-            GameLibraryService::find(store, &game_uid).ok_or_else(|| "游戏不存在".to_string())?;
+            GameLibraryService::find(&store, &game_uid).ok_or_else(|| "游戏不存在".to_string())?;
         if !game.can_configure_save_protection() {
             return Err("该游戏已启用存档保护，或当前状态不允许设置".to_string());
         }
-        SaveLearningService::ensure_game_exited(Path::new(&game.managed_path), None)?;
-        for scope in &scopes {
-            validate_scope_for_confirmation(scope)?;
-        }
-        crate::logging::info(format!(
-            "存档保护范围校验完成：game_uid={game_uid} scopes={}",
-            scopes.len()
+        game
+    };
+
+    SaveLearningService::ensure_game_exited(Path::new(&game.managed_path), None)?;
+    let prepared_scopes = prepare_scopes_for_confirmation(&game, scopes)?;
+    crate::logging::info(format!(
+        "存档保护范围校验完成：game_uid={game_uid} scopes={}",
+        prepared_scopes.len()
+    ));
+    let executable_path = managed_executable_path(&game).map_err(|error| {
+        crate::logging::error(format!(
+            "确认存档保护失败：启动程序路径无效：game_uid={game_uid} error={error}"
         ));
-        let executable_path = managed_executable_path(&game).map_err(|error| {
-            crate::logging::error(format!(
-                "确认存档保护失败：启动程序路径无效：game_uid={game_uid} error={error}"
-            ));
-            error
-        })?;
-        let executable_metadata = fs::metadata(&executable_path).map_err(|error| {
-            let message = format!(
-                "读取启动程序信息失败：{}：{error}",
-                executable_path.display()
-            );
-            crate::logging::error(format!(
-                "确认存档保护失败：game_uid={game_uid} error={message}"
-            ));
-            message
-        })?;
-        if !executable_metadata.is_file() {
-            return Err(format!(
-                "启动程序不是有效文件：{}",
-                executable_path.display()
-            ));
-        }
-        crate::logging::info(format!(
-            "启动程序路径已确认：game_uid={game_uid} path={} size={}",
-            executable_path.display(),
-            executable_metadata.len()
+        error
+    })?;
+    let executable_metadata = fs::metadata(&executable_path).map_err(|error| {
+        let message = format!(
+            "读取启动程序信息失败：{}：{error}",
+            executable_path.display()
+        );
+        crate::logging::error(format!(
+            "确认存档保护失败：game_uid={game_uid} error={message}"
         ));
-        let executable_hash = sha256_file(&executable_path).map_err(|error| {
-            crate::logging::error(format!(
-                "确认存档保护失败：启动程序哈希失败：game_uid={game_uid} error={error}"
-            ));
-            error
-        })?;
-        crate::logging::info(format!("启动程序哈希完成：game_uid={game_uid}"));
+        message
+    })?;
+    if !executable_metadata.is_file() {
+        return Err(format!(
+            "启动程序不是有效文件：{}",
+            executable_path.display()
+        ));
+    }
+    crate::logging::info(format!(
+        "启动程序路径已确认：game_uid={game_uid} path={} size={}",
+        executable_path.display(),
+        executable_metadata.len()
+    ));
+    let executable_hash = sha256_file(&executable_path).map_err(|error| {
+        crate::logging::error(format!(
+            "确认存档保护失败：启动程序哈希失败：game_uid={game_uid} error={error}"
+        ));
+        error
+    })?;
+    crate::logging::info(format!("启动程序哈希完成：game_uid={game_uid}"));
+
+    let profile = state.with_store_mut(|store| {
+        let current =
+            GameLibraryService::find(store, &game_uid).ok_or_else(|| "游戏不存在".to_string())?;
+        if !current.can_configure_save_protection() {
+            return Err("该游戏已启用存档保护，或当前状态不允许设置".to_string());
+        }
+        if current.managed_path != game.managed_path
+            || current.launch.executable_relative_path != game.launch.executable_relative_path
+        {
+            return Err("游戏本体路径已变化，请刷新后重新确认存档保护".to_string());
+        }
         let profile = SaveProfile::new(
             game_uid.clone(),
-            executable_hash,
-            scopes,
+            executable_hash.clone(),
+            prepared_scopes.clone(),
             confidence.min(100),
             now_iso(),
         )
@@ -785,15 +943,7 @@ pub async fn finish_add_game_without_save_protection(
             active: true,
         };
         state.ensure_save_restore_idle(game_uid)?;
-        if state
-            .learning_sessions
-            .lock()
-            .map_err(|_| "读取存档识别会话失败")?
-            .values()
-            .any(|session| session.view.game_uid == game_uid)
-        {
-            return Err("请先停止存档识别，再确认添加游戏".into());
-        }
+        ensure_no_active_learning_session(&state, game_uid, "请先停止存档识别，再确认添加游戏")?;
         state.with_store_mut(|store| {
             let game = GameLibraryService::finish_without_save_protection(store, game_uid)?;
             SaveLearningService::ensure_game_exited(Path::new(&game.managed_path), None)?;
@@ -1601,5 +1751,105 @@ mod tests {
         scope.confirmed_files = vec!["../secret.sav".into()];
         assert!(super::validate_scope(&scope)
             .is_err_and(|err| err.contains("无效相对路径")));
+    }
+
+    #[test]
+    fn prepare_scopes_normalizes_classifies_roots_and_rejects_duplicates() {
+        use crate::domain::{Game, SaveRootType};
+
+        let workspace = crate::test_support::TempWorkspace::new("save-prepare-scopes");
+        let managed = workspace.join("ManagedGame");
+        let managed_save = managed.join("SaveData");
+        let user_profile = workspace.join("User");
+        let local_low = user_profile.join("AppData").join("LocalLow");
+        let locallow_save = local_low.join("Studio").join("Title");
+        let docs = user_profile.join("Documents");
+        let docs_save = docs.join("My Games").join("Title");
+        let custom_save = workspace.join("ExternalSaves");
+        for dir in [&managed_save, &locallow_save, &docs_save, &custom_save] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let game = Game::new_pending("Title", managed.to_string_lossy(), "game.exe");
+        let bases = super::KnownRootBases {
+            local_low: Some(local_low),
+            documents: Some(docs),
+            user_profile: Some(user_profile),
+            ..Default::default()
+        };
+
+        // 1. 自动归类 + 规范化末尾斜杠与大小写
+        let scopes = vec![
+            SaveScope::new_manual(format!("{}/", managed_save.to_string_lossy())),
+            SaveScope::new_manual(locallow_save.to_string_lossy().to_lowercase()),
+            SaveScope::new_manual(docs_save.to_string_lossy().into_owned()),
+            SaveScope::new_manual(custom_save.to_string_lossy().into_owned()),
+        ];
+        let prepared = super::prepare_scopes_for_confirmation_with_bases(&game, scopes, &bases)
+            .expect("合法多范围应通过并自动归类");
+        assert_eq!(prepared[0].root_type, SaveRootType::ManagedGame);
+        assert_eq!(prepared[1].root_type, SaveRootType::LocalLow);
+        assert_eq!(prepared[2].root_type, SaveRootType::Documents);
+        assert_eq!(prepared[3].root_type, SaveRootType::Custom);
+        assert!(!prepared[0].root_path.ends_with(['\\', '/']));
+
+        // 2. 指向同一物理目录（即使路径大小写和斜杠不同）必须被拒绝
+        let duplicated = vec![
+            SaveScope::new_manual(managed_save.to_string_lossy().into_owned()),
+            SaveScope::new_manual(format!("{}/", managed_save.to_string_lossy().to_lowercase())),
+        ];
+        assert!(
+            super::prepare_scopes_for_confirmation_with_bases(&game, duplicated, &bases)
+                .is_err_and(|err| err.contains("重复目录"))
+        );
+    }
+
+    #[test]
+    fn ensure_no_active_learning_session_blocks_while_session_exists() {
+        use crate::{
+            app_state::AppState,
+            domain::{AppStore, LearningSessionView, LearningStatus},
+            services::{
+                process_service::LearningProcessTracker,
+                save_learning_service::ActiveLearningSession,
+            },
+        };
+        use std::{
+            collections::HashMap,
+            path::PathBuf,
+            sync::{atomic::AtomicBool, Arc, Mutex},
+        };
+
+        let state = AppState::new(
+            AppStore::default(),
+            PathBuf::from("."),
+            HashMap::new(),
+            PathBuf::from("."),
+        );
+        super::ensure_no_active_learning_session(&state, "uid-1", "blocked").unwrap();
+        state.learning_sessions.lock().unwrap().insert(
+            "sess-active".into(),
+            ActiveLearningSession {
+                view: LearningSessionView {
+                    session_id: "sess-active".into(),
+                    game_uid: "uid-1".into(),
+                    root_pid: 123,
+                    started_at: "100".into(),
+                    status: LearningStatus::Capturing,
+                },
+                roots: Vec::new(),
+                baseline: None,
+                tracked_processes: Arc::new(Mutex::new(LearningProcessTracker::default())),
+                process_tracker_stop: Arc::new(AtomicBool::new(false)),
+                process_tracker_done: Arc::new(AtomicBool::new(true)),
+                etw_capture: None,
+                etw_start_error: None,
+                validation_only: false,
+            },
+        );
+        assert!(
+            super::ensure_no_active_learning_session(&state, "uid-1", "请先停止存档识别")
+                .is_err_and(|err| err.contains("请先停止存档识别"))
+        );
+        super::ensure_no_active_learning_session(&state, "uid-2", "blocked").unwrap();
     }
 }

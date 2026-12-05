@@ -1081,6 +1081,52 @@ async function addGameWizardChecks() {
     assert.deepEqual(emitted.at(-1), ["back"]);
     wizard.dispose();
   });
+
+  await check("manual addDirectoryScope classifies managed subdirectories and prevents duplicate roots", async () => {
+    const pendingGame = { ...gameA, lifecycle: "pending_setup", managedPath: "D:\\Library\\games\\game-a" };
+    const picks = [
+      "D:\\Library\\games\\game-a\\SaveData",
+      "d:/library/games/game-a/savedata/",
+      "E:\\External\\Saves",
+    ];
+    let pickIndex = 0;
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "reviewScopes", "error", "resumeSetup", "addDirectoryScope",
+    ], {
+      defineProps: () => ({ gameUid: pendingGame.gameUid }),
+      getPendingGameSetup: async () => ({ game: pendingGame, session: null, validationOnly: false, taskId: null, taskType: null }),
+      previewSaveScopes: async () => ({ sessionId: "", eventCaptureMode: "preview", confidence: 0, changedFiles: [], scopeDrafts: [], notes: [] }),
+      open: async () => picks[pickIndex++],
+      createDefaultSaveScope: (rootPath, rootType = "custom") => ({
+        rootType,
+        rootPath,
+        confirmedFiles: [],
+        includeDirectories: ["."],
+        excludeExact: [],
+        excludePatterns: [],
+        excludeDirectories: [],
+        unknownFilePolicy: "protect",
+      }),
+    });
+
+    await wizard.resumeSetup();
+    await wizard.addDirectoryScope();
+    assert.equal(wizard.reviewScopes.value.length, 1);
+    assert.equal(wizard.reviewScopes.value[0].rootType, "managed_game");
+    assert.equal(wizard.error.value, "");
+
+    // 同一目录不同大小写和斜杠应被拒绝且不重复追加
+    await wizard.addDirectoryScope();
+    assert.equal(wizard.reviewScopes.value.length, 1);
+    assert.match(wizard.error.value, /已在保护列表中/);
+
+    // 外部目录标记为 custom 并清除上一次提示
+    await wizard.addDirectoryScope();
+    assert.equal(wizard.reviewScopes.value.length, 2);
+    assert.equal(wizard.reviewScopes.value[1].rootType, "custom");
+    assert.equal(wizard.error.value, "");
+    wizard.dispose();
+  });
 }
 
 async function storeCacheChecks() {
