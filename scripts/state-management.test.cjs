@@ -800,6 +800,289 @@ async function optionalSaveProtectionChecks() {
   });
 }
 
+async function addGameWizardChecks() {
+  await check("wizard form fills defaults, intercepts large source warning, and retries with allowLargeSource", async () => {
+    const pendingGame = { ...gameA, lifecycle: "pending_setup" };
+    const submitted = [];
+    const emitted = [];
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "phase", "displayName", "gameKey", "sourcePath", "executablePath",
+      "showLargeConfirmModal", "largeConfirmMessage", "error", "completedGame",
+      "resumeSetup", "chooseSource", "chooseExecutable", "start", "handleConfirmLargeSource",
+    ], {
+      defineProps: () => ({}),
+      defineEmits: () => (...event) => emitted.push(event),
+      getPendingGameSetup: async () => ({ game: null, session: null, validationOnly: false, taskId: null, taskType: null }),
+      open: async options => (options.directory ? "D:\\Downloads\\Hollow Knight" : "D:\\Downloads\\Hollow Knight\\hollow_knight.exe"),
+      startAddGameTask: async payload => { submitted.push(payload); return `add-${submitted.length}`; },
+      getTask: async id => (id === "add-1"
+        ? { taskId: id, taskType: "add_game", status: "failed", progress: 2, message: "扫描中断", error: "LARGE_SOURCE_REQUIRED:已扫描游戏大小至少为 4.20 GB，超过 3 GB。" }
+        : { taskId: id, taskType: "add_game", status: "success", progress: 100, message: "完成", result: pendingGame }),
+      previewSaveScopes: async () => ({ sessionId: "", eventCaptureMode: "preview", confidence: 0, changedFiles: [], scopeDrafts: [], notes: [] }),
+    });
+
+    await wizard.resumeSetup();
+    await wizard.chooseSource();
+    assert.equal(wizard.displayName.value, "Hollow Knight");
+    assert.equal(wizard.gameKey.value, "hollow knight");
+    await wizard.chooseExecutable();
+    assert.equal(wizard.executablePath.value, "D:\\Downloads\\Hollow Knight\\hollow_knight.exe");
+
+    await wizard.start();
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].allowLargeSource, false);
+    assert.equal(wizard.phase.value, "form");
+    assert.equal(wizard.showLargeConfirmModal.value, true);
+    assert.match(wizard.largeConfirmMessage.value, /4\.20 GB/);
+    assert.equal(wizard.error.value, "");
+
+    wizard.handleConfirmLargeSource();
+    await flush();
+    assert.equal(submitted.length, 2);
+    assert.equal(submitted[1].allowLargeSource, true);
+    assert.equal(wizard.showLargeConfirmModal.value, false);
+    assert.equal(wizard.phase.value, "ready");
+    assert.deepEqual(wizard.completedGame.value, pendingGame);
+    assert.ok(emitted.some(event => event[0] === "pending" && event[1] === pendingGame.gameUid));
+    wizard.dispose();
+  });
+
+  await check("wizard watchTask wakes on matching task-changed events and recovers from transient getTask errors", async () => {
+    const pendingGame = { ...gameA, lifecycle: "pending_setup" };
+    let taskListener;
+    let reads = 0;
+    let mode = "running";
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "phase", "displayName", "sourcePath", "executablePath", "progress", "error", "start",
+    ], {
+      defineProps: () => ({}),
+      onMounted: callback => callback(),
+      getPendingGameSetup: async () => ({ game: null, session: null, validationOnly: false, taskId: null, taskType: null }),
+      subscribeTaskChanged: callback => { taskListener = callback; return () => { taskListener = null; }; },
+      startAddGameTask: async () => "task-copy-1",
+      previewSaveScopes: async () => ({ sessionId: "", eventCaptureMode: "preview", confidence: 0, changedFiles: [], scopeDrafts: [], notes: [] }),
+      getTask: async id => {
+        reads++;
+        if (mode === "error") throw new Error("ipc timeout");
+        if (mode === "running") return { taskId: id, taskType: "add_game", status: "running", progress: 40, message: "复制中" };
+        return { taskId: id, taskType: "add_game", status: "success", progress: 100, message: "完成", result: pendingGame };
+      },
+    });
+    await flush();
+    wizard.displayName.value = "Game A";
+    wizard.sourcePath.value = "D:\\GameA";
+    wizard.executablePath.value = "D:\\GameA\\game.exe";
+
+    await wizard.start();
+    assert.equal(wizard.phase.value, "copying");
+    assert.equal(wizard.progress.value, 40);
+    assert.equal(reads, 1);
+    assert.ok(wizard.clock.delays().includes(2500));
+
+    // 不匹配的 taskId 事件不唤醒
+    taskListener({ taskId: "other-task" });
+    wizard.clock.fire(60);
+    await flush();
+    assert.equal(reads, 1);
+
+    // 临时失败后切入 1200ms 重试
+    mode = "error";
+    taskListener({ taskId: "task-copy-1" });
+    wizard.clock.fire(60);
+    await flush();
+    assert.equal(reads, 2);
+    assert.match(wizard.error.value, /读取任务状态暂时失败/);
+    assert.ok(wizard.clock.delays().includes(1200));
+
+    // 重试成功并推进到 ready
+    mode = "success";
+    wizard.clock.fire(1200);
+    await flush();
+    assert.equal(reads, 3);
+    assert.equal(wizard.phase.value, "ready");
+    assert.equal(wizard.error.value, "");
+    wizard.dispose();
+  });
+
+  await check("wizard auto-infers draft scopes on ready, ignores stale inference responses, and switches cleanly between draft and full learning", async () => {
+    const pendingGame = { ...gameA, lifecycle: "pending_setup" };
+    const requests = [];
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "phase", "inferredDrafts", "reviewScopes", "isPreviewDraft",
+      "resumeSetup", "inferDraftsAhead", "openInferredDraft", "backToFullLearning",
+    ], {
+      defineProps: () => ({ gameUid: pendingGame.gameUid }),
+      getPendingGameSetup: async () => ({ game: pendingGame, session: null, validationOnly: false, taskId: null, taskType: null }),
+      previewSaveScopes: () => { const req = deferred(); requests.push(req); return req.promise; },
+    });
+
+    await wizard.resumeSetup();
+    await flush();
+    assert.equal(wizard.phase.value, "ready");
+    assert.equal(requests.length, 1);
+
+    // 强制重推产生新代次，旧请求晚返回不得覆盖新结果
+    const secondRun = wizard.inferDraftsAhead(pendingGame.gameUid, true);
+    assert.equal(requests.length, 2);
+    const freshDraft = {
+      sessionId: "",
+      eventCaptureMode: "preview",
+      confidence: 0,
+      changedFiles: [],
+      scopeDrafts: [{
+        scope: { rootPath: "C:\\Saves\\Fresh", rootType: "documents", confirmedFiles: ["fresh.sav"], includeDirectories: [], excludeExact: [], excludePatterns: [], excludeDirectories: [], unknownFilePolicy: "ignore" },
+        changedFiles: [],
+        proposedFiles: [],
+        evidenceLevel: "review",
+        evidenceReason: "只读推断",
+      }],
+      notes: ["fresh"],
+    };
+    const staleDraft = { ...freshDraft, scopeDrafts: [{ ...freshDraft.scopeDrafts[0], scope: { ...freshDraft.scopeDrafts[0].scope, rootPath: "C:\\Saves\\Stale" } }], notes: ["stale"] };
+
+    requests[1].resolve(freshDraft);
+    await secondRun;
+    requests[0].resolve(staleDraft);
+    await flush();
+    assert.equal(wizard.inferredDrafts.value.scopeDrafts[0].scope.rootPath, "C:\\Saves\\Fresh");
+
+    // 直接复用已推断初稿进入 review，不额外发请求
+    wizard.openInferredDraft();
+    assert.equal(requests.length, 2);
+    assert.equal(wizard.phase.value, "review");
+    assert.equal(wizard.isPreviewDraft.value, true);
+    assert.equal(wizard.reviewScopes.value[0].rootPath, "C:\\Saves\\Fresh");
+
+    // 退回完整识别应清空 review 状态且回到 ready
+    wizard.backToFullLearning();
+    assert.equal(wizard.phase.value, "ready");
+    assert.equal(wizard.reviewScopes.value.length, 0);
+    wizard.dispose();
+  });
+
+  await check("wizard learning and candidate verification promotes repeated observations, respects exclusions, and enforces canConfirm", async () => {
+    const pendingGame = { ...gameA, lifecycle: "pending_setup" };
+    let analyzeRound = 0;
+    const baseScope = () => ({
+      rootPath: "C:\\Saves\\GameA",
+      rootType: "app_data",
+      confirmedFiles: ["slot1.sav", "noise.tmp"],
+      includeDirectories: ["slots"],
+      excludeExact: [],
+      excludePatterns: [],
+      excludeDirectories: [],
+      unknownFilePolicy: "ignore",
+    });
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "phase", "reviewScopes", "scopeEvidence", "proposedByScope", "confidence", "canConfirm", "hasReviewCandidates",
+      "newFileByScope", "resumeSetup", "beginLearning", "analyze", "beginCandidateVerification",
+      "removeFile", "addFile", "adoptProposedFiles", "toggleScopePolicy",
+    ], {
+      defineProps: () => ({ gameUid: pendingGame.gameUid }),
+      getPendingGameSetup: async () => ({ game: pendingGame, session: null, validationOnly: false, taskId: null, taskType: null }),
+      previewSaveScopes: async () => ({ sessionId: "", eventCaptureMode: "preview", confidence: 0, changedFiles: [], scopeDrafts: [], notes: [] }),
+      startSaveLearningTask: async () => "task-learn-1",
+      startSaveCandidateVerificationTask: async () => `task-verify-${analyzeRound}`,
+      startFinishSaveLearningTask: async () => `task-analyze-${++analyzeRound}`,
+      getTask: async id => {
+        if (id === "task-learn-1") {
+          return { taskId: id, taskType: "learn_saves", status: "success", progress: 100, message: "started", result: { sessionId: "sess-1", rootPid: 1001 } };
+        }
+        if (id === "task-verify-1") {
+          return { taskId: id, taskType: "verify_save_candidates", status: "success", progress: 100, message: "started", result: { sessionId: "sess-1", rootPid: 1002 } };
+        }
+        if (id === "task-verify-2") {
+          return { taskId: id, taskType: "verify_save_candidates", status: "success", progress: 100, message: "started", result: { sessionId: "sess-2", rootPid: 1003 } };
+        }
+        if (id === "task-analyze-1") {
+          return {
+            taskId: id, taskType: "analyze_saves", status: "success", progress: 100, message: "done",
+            result: {
+              sessionId: "sess-1", eventCaptureMode: "snapshot", confidence: 68, changedFiles: ["slot1.sav", "noise.tmp"], notes: [],
+              scopeDrafts: [{ scope: baseScope(), changedFiles: ["slot1.sav", "noise.tmp"], proposedFiles: ["old.sav"], evidenceLevel: "review", evidenceReason: "快照差异" }],
+            },
+          };
+        }
+        // Round 2 (同 sessionId 不应误升) vs Round 3 (独立 sessionId 应升 strong，且已排除的 noise.tmp 不回流)
+        const sid = id === "task-analyze-2" ? "sess-1" : "sess-2";
+        return {
+          taskId: id, taskType: "analyze_saves", status: "success", progress: 100, message: "done",
+          result: {
+            sessionId: sid, eventCaptureMode: "snapshot", confidence: 70, changedFiles: ["slot1.sav", "noise.tmp"], notes: [],
+            scopeDrafts: [{ scope: baseScope(), changedFiles: ["slot1.sav", "noise.tmp"], proposedFiles: ["noise.tmp", "slot2.sav"], evidenceLevel: "review", evidenceReason: "再次快照" }],
+          },
+        };
+      },
+    });
+
+    await wizard.resumeSetup();
+    await wizard.beginLearning();
+    assert.equal(wizard.phase.value, "capturing");
+    await wizard.analyze();
+    assert.equal(wizard.phase.value, "review");
+    assert.equal(wizard.hasReviewCandidates.value, true);
+
+    // 移除 noise.tmp 应同时写入 excludeExact
+    wizard.removeFile(0, 1);
+    assert.deepEqual(wizard.reviewScopes.value[0].confirmedFiles, ["slot1.sav"]);
+    assert.deepEqual(wizard.reviewScopes.value[0].excludeExact, ["noise.tmp"]);
+
+    // 同 sessionId 的验证不得提升为 strong
+    await wizard.beginCandidateVerification();
+    await wizard.analyze();
+    assert.equal(wizard.scopeEvidence.value["c:\\saves\\gamea"].level, "review");
+
+    // 独立 sessionId 再次观察到 slot1.sav -> 提升为 strong，且 noise.tmp 不回流
+    await wizard.beginCandidateVerification();
+    await wizard.analyze();
+    assert.equal(wizard.scopeEvidence.value["c:\\saves\\gamea"].level, "strong");
+    assert.ok(wizard.confidence.value >= 90);
+    assert.ok(!wizard.reviewScopes.value[0].confirmedFiles.includes("noise.tmp"));
+    assert.ok(!wizard.proposedByScope.value["c:\\saves\\gamea"].includes("noise.tmp"));
+
+    // 采纳未变化疑似存档
+    wizard.adoptProposedFiles(0);
+    assert.ok(wizard.reviewScopes.value[0].confirmedFiles.includes("old.sav"));
+    assert.ok(wizard.reviewScopes.value[0].confirmedFiles.includes("slot2.sav"));
+
+    // 手动加回 noise.tmp 时应从 excludeExact 清除
+    wizard.newFileByScope.value[0] = "noise.tmp";
+    wizard.addFile(0);
+    assert.deepEqual(wizard.reviewScopes.value[0].excludeExact, []);
+    assert.ok(wizard.reviewScopes.value[0].confirmedFiles.includes("noise.tmp"));
+
+    // 清空 confirmedFiles 后在 ignore 模式下不可确认，切回 protect（且有 includeDirectories）可确认
+    wizard.reviewScopes.value[0].confirmedFiles = [];
+    assert.equal(wizard.canConfirm.value, false);
+    wizard.toggleScopePolicy(0);
+    assert.equal(wizard.canConfirm.value, true);
+    wizard.dispose();
+  });
+
+  await check("abandoning a pending new game cancels active learning and runs discardPendingGame before emitting back", async () => {
+    const pendingGame = { ...gameA, lifecycle: "pending_setup" };
+    const order = [];
+    const emitted = [];
+    const wizard = load("src/components/AddGameWizard.vue", [
+      "phase", "resumeSetup", "abandonPendingGame",
+    ], {
+      defineProps: () => ({ gameUid: pendingGame.gameUid }),
+      defineEmits: () => (...event) => emitted.push(event),
+      getPendingGameSetup: async () => ({ game: pendingGame, session: { sessionId: "sess-pending" }, validationOnly: false, taskId: null, taskType: null }),
+      cancelSaveLearning: async sid => { order.push(`cancel:${sid}`); },
+      discardPendingGame: async uid => { order.push(`discard:${uid}`); return "task-discard-1"; },
+      getTask: async id => ({ taskId: id, taskType: "remove_game", status: "success", progress: 100, message: "removed" }),
+    });
+
+    await wizard.resumeSetup();
+    assert.equal(wizard.phase.value, "capturing");
+    await wizard.abandonPendingGame();
+    assert.deepEqual(order, ["cancel:sess-pending", `discard:${pendingGame.gameUid}`]);
+    assert.deepEqual(emitted.at(-1), ["back"]);
+    wizard.dispose();
+  });
+}
+
 async function storeCacheChecks() {
   await check("store pages remain cached beyond thirty seconds and expire after five minutes", async () => {
     let now = 1_000_000;
@@ -966,6 +1249,7 @@ const watchdog = setTimeout(() => { console.error("State regression timed out");
   await navigationChecks();
   await searchAndPaginationChecks();
   await optionalSaveProtectionChecks();
+  await addGameWizardChecks();
   await exitGuardChecks();
   await storeCacheChecks();
   console.log(JSON.stringify({ passed: passed.length, tests: passed }));

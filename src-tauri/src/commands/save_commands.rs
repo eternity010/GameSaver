@@ -28,6 +28,13 @@ pub fn get_pending_game_setup(
     state: State<AppState>,
     game_uid: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    pending_game_setup_from_state(&state, game_uid)
+}
+
+fn pending_game_setup_from_state(
+    state: &AppState,
+    game_uid: Option<String>,
+) -> Result<serde_json::Value, String> {
     let game_uid = game_uid.filter(|uid| !uid.trim().is_empty());
     let game = match game_uid.as_deref() {
         Some(uid) => {
@@ -560,6 +567,10 @@ fn start_finish_save_learning(app: AppHandle, session_id: String) -> Result<Stri
 
 #[tauri::command]
 pub fn cancel_save_learning(state: State<AppState>, session_id: String) -> Result<(), String> {
+    cancel_save_learning_on_state(&state, &session_id)
+}
+
+fn cancel_save_learning_on_state(state: &AppState, session_id: &str) -> Result<(), String> {
     let session_id = session_id.trim();
     let game_uid = state
         .learning_sessions
@@ -570,8 +581,8 @@ pub fn cancel_save_learning(state: State<AppState>, session_id: String) -> Resul
     let _reservation = if let Some(uid) = game_uid {
         state.claim_operation(&uid, "当前分析尚未结束，请取消分析任务后再操作")?;
         Some(SaveProfileOperationGuard {
-            state: &state,
-            key: uid,
+            state,
+            key: AppState::game_operation_key(&uid),
             active: true,
         })
     } else {
@@ -1372,5 +1383,222 @@ mod tests {
             super::open_path_in_explorer(r"Z:\non_existent_drive_12345\not_real".to_string())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pending_game_setup_resumes_add_task_or_latest_learning_state() {
+        use crate::{
+            app_state::AppState,
+            domain::{
+                AppStore, AppTask, Game, GameLifecycle, LearningSessionView, LearningStatus,
+                TaskCategory, TaskStatus,
+            },
+            services::{
+                process_service::LearningProcessTracker,
+                save_learning_service::ActiveLearningSession,
+            },
+        };
+        use std::{
+            collections::HashMap,
+            path::PathBuf,
+            sync::{atomic::AtomicBool, Arc, Mutex},
+        };
+
+        let make_task = |id: &str, task_type: &str, game_uid: &str, status: TaskStatus, created_at: &str| {
+            AppTask {
+                task_id: id.into(),
+                task_type: task_type.into(),
+                category: Some(TaskCategory::Maintenance),
+                game_uid: Some(game_uid.into()),
+                status,
+                progress: 10,
+                message: "msg".into(),
+                result: None,
+                error: None,
+                retry: None,
+                created_at: created_at.into(),
+                cancel_requested: false,
+                cancellable: Some(true),
+            }
+        };
+
+        let pending_game = Game::new_pending("Pending", r"D:\Games\uid-1", "game.exe");
+        let uid = pending_game.game_uid.clone();
+        let mut active_game = Game::new_pending("Active", r"D:\Games\uid-2", "game.exe");
+        active_game.lifecycle = GameLifecycle::Active;
+        let active_uid = active_game.game_uid.clone();
+
+        let mut tasks = HashMap::new();
+        tasks.insert(
+            "t-add-running".into(),
+            make_task("t-add-running", "add_game", "other-uid", TaskStatus::Running, "100"),
+        );
+        tasks.insert(
+            "t-analyze-old".into(),
+            make_task("t-analyze-old", "analyze_saves", &uid, TaskStatus::Success, "200"),
+        );
+        tasks.insert(
+            "t-active-analyze".into(),
+            make_task("t-active-analyze", "analyze_saves", &active_uid, TaskStatus::Success, "300"),
+        );
+
+        let state = AppState::new(
+            AppStore {
+                games: vec![pending_game, active_game],
+                ..AppStore::default()
+            },
+            PathBuf::from("."),
+            tasks,
+            PathBuf::from("."),
+        );
+
+        // 1. 不传 game_uid 时，接续正在运行的 add_game 任务
+        let no_uid = super::pending_game_setup_from_state(&state, None).unwrap();
+        assert_eq!(no_uid["taskId"], "t-add-running");
+        assert_eq!(no_uid["taskType"], "add_game");
+        assert!(no_uid["game"].is_null());
+
+        // 2. pending_setup 游戏可接续已成功的 analyze_saves 以进入 review
+        let pending_res = super::pending_game_setup_from_state(&state, Some(uid.clone())).unwrap();
+        assert_eq!(pending_res["taskId"], "t-analyze-old");
+        assert_eq!(pending_res["taskType"], "analyze_saves");
+        assert_eq!(pending_res["validationOnly"], false);
+
+        // 3. active 游戏不接续已成功的 analyze_saves
+        let active_res = super::pending_game_setup_from_state(&state, Some(active_uid)).unwrap();
+        assert!(active_res["taskId"].is_null());
+
+        // 4. 存在更新的运行中验证任务 + 活跃验证会话时优先返回并带上 validationOnly=true
+        state.tasks.lock().unwrap().insert(
+            "t-verify".into(),
+            make_task("t-verify", "verify_save_candidates", &uid, TaskStatus::Running, "400"),
+        );
+        state.learning_sessions.lock().unwrap().insert(
+            "sess-1".into(),
+            ActiveLearningSession {
+                view: LearningSessionView {
+                    session_id: "sess-1".into(),
+                    game_uid: uid.clone(),
+                    root_pid: 4242,
+                    started_at: "400".into(),
+                    status: LearningStatus::Capturing,
+                },
+                roots: Vec::new(),
+                baseline: None,
+                tracked_processes: Arc::new(Mutex::new(LearningProcessTracker::default())),
+                process_tracker_stop: Arc::new(AtomicBool::new(false)),
+                process_tracker_done: Arc::new(AtomicBool::new(true)),
+                etw_capture: None,
+                etw_start_error: None,
+                validation_only: true,
+            },
+        );
+        let verifying = super::pending_game_setup_from_state(&state, Some(uid)).unwrap();
+        assert_eq!(verifying["taskId"], "t-verify");
+        assert_eq!(verifying["taskType"], "verify_save_candidates");
+        assert_eq!(verifying["session"]["sessionId"], "sess-1");
+        assert_eq!(verifying["validationOnly"], true);
+
+        // 5. 不存在的 game_uid 报错
+        assert!(super::pending_game_setup_from_state(&state, Some("missing".into())).is_err());
+    }
+
+    #[test]
+    fn cancel_save_learning_stops_tracker_clears_runtime_and_releases_operation_lock() {
+        use crate::{
+            app_state::AppState,
+            domain::{AppStore, GameRuntime, GameRuntimeStatus, LearningSessionView, LearningStatus},
+            services::{
+                process_service::LearningProcessTracker,
+                save_learning_service::ActiveLearningSession,
+            },
+        };
+        use std::{
+            collections::HashMap,
+            path::PathBuf,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc, Mutex,
+            },
+        };
+
+        let state = AppState::new(
+            AppStore::default(),
+            PathBuf::from("."),
+            HashMap::new(),
+            PathBuf::from("."),
+        );
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        state.learning_sessions.lock().unwrap().insert(
+            "sess-cancel".into(),
+            ActiveLearningSession {
+                view: LearningSessionView {
+                    session_id: "sess-cancel".into(),
+                    game_uid: "uid-1".into(),
+                    root_pid: 999,
+                    started_at: "100".into(),
+                    status: LearningStatus::Capturing,
+                },
+                roots: Vec::new(),
+                baseline: None,
+                tracked_processes: Arc::new(Mutex::new(LearningProcessTracker::default())),
+                process_tracker_stop: Arc::clone(&stop_flag),
+                process_tracker_done: Arc::new(AtomicBool::new(true)),
+                etw_capture: None,
+                etw_start_error: None,
+                validation_only: false,
+            },
+        );
+        state.set_runtime(GameRuntime {
+            game_uid: "uid-1".into(),
+            pid: Some(999),
+            status: GameRuntimeStatus::Running,
+            started_at: Some("100".into()),
+            task_id: None,
+        });
+
+        // 分析占用时必须拒绝取消会话
+        state.claim_operation("uid-1", "busy").unwrap();
+        assert!(super::cancel_save_learning_on_state(&state, "sess-cancel")
+            .is_err_and(|err| err.contains("当前分析尚未结束")));
+        state.release_operation(&AppState::game_operation_key("uid-1"));
+
+        // 正常取消：停止追踪器、移除会话、清理运行态，且释放操作锁（后续可再次 claim）
+        super::cancel_save_learning_on_state(&state, "sess-cancel").unwrap();
+        assert!(stop_flag.load(Ordering::Acquire));
+        assert!(state.learning_sessions.lock().unwrap().is_empty());
+        assert!(state.runtime_of("uid-1").is_none());
+        state
+            .claim_operation("uid-1", "should-succeed")
+            .expect("取消后必须释放游戏操作锁");
+        state.release_operation(&AppState::game_operation_key("uid-1"));
+
+        // 幂等取消不存在的会话不报错
+        super::cancel_save_learning_on_state(&state, "sess-cancel").unwrap();
+    }
+
+    #[test]
+    fn managed_executable_path_and_validate_scope_reject_path_traversal() {
+        use crate::domain::Game;
+
+        let workspace = crate::test_support::TempWorkspace::new("save-path-guard");
+        let managed = workspace.join("game");
+        fs::create_dir_all(&managed).unwrap();
+
+        let ok_game = Game::new_pending("OK", managed.to_string_lossy(), "bin/run.exe");
+        assert!(super::managed_executable_path(&ok_game).is_ok());
+
+        for bad_rel in ["", r"..\escape.exe", r"C:\Windows\notepad.exe"] {
+            let bad = Game::new_pending("Bad", managed.to_string_lossy(), bad_rel);
+            assert!(
+                super::managed_executable_path(&bad).is_err(),
+                "非法相对路径 `{bad_rel}` 必须被拒绝"
+            );
+        }
+
+        let mut scope = SaveScope::new_manual(managed.to_string_lossy().into_owned());
+        scope.confirmed_files = vec!["../secret.sav".into()];
+        assert!(super::validate_scope(&scope)
+            .is_err_and(|err| err.contains("无效相对路径")));
     }
 }
