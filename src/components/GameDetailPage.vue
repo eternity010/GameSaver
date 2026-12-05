@@ -35,6 +35,21 @@ const cloudSaveStatus = ref<CloudSaveSyncStatusView | null>(null);
 const cloudSaveVersions = ref<CloudSaveManifestVersion[]>([]);
 const cloudSaveDrawerOpen = ref(false);
 const manageMenuOpen = ref(false);
+const activeTab = ref<"saves" | "scopes" | "body">("saves");
+const localZipCount = computed(() => bodyVersions.value.filter((version) => version.packageSize != null).length);
+const hasLaunchIssues = computed(() => Boolean(precheck.value && (!precheck.value.canLaunch || precheck.value.issues.length > 0)));
+const showHeroSubtitle = computed(() => Boolean(
+  message.value
+  || runtime.value
+  || needsGameBody.value
+  || props.game.lifecycle === "pending_setup"
+  || hasLaunchIssues.value,
+));
+const hasPendingUploadedPackage = computed(() => Boolean(
+  props.game.pendingBodyUpload?.packageVersionIds.some((id) =>
+    bodyVersions.value.some((version) => version.versionId === id && version.packageSize != null),
+  ),
+));
 
 function runManagedAction(action: () => void) {
   manageMenuOpen.value = false;
@@ -1203,7 +1218,22 @@ function trackDetailTransfer(taskType: "package_game_body" | "sync_cloud_save", 
   return { active, task, failure, label, start };
 }
 
+function handleDetailKeydown(event: KeyboardEvent) {
+  if (event.key !== "Escape") return;
+  if (manageMenuOpen.value) {
+    manageMenuOpen.value = false;
+    event.preventDefault();
+  } else if (cloudSaveDrawerOpen.value) {
+    cloudSaveDrawerOpen.value = false;
+    event.preventDefault();
+  } else if (coverEditorOpen.value) {
+    closeCoverEditor();
+    event.preventDefault();
+  }
+}
+
 onMounted(() => {
+  window.addEventListener("keydown", handleDetailKeydown);
   void refresh();
   void taskFeed.refresh();
   void loadCover();
@@ -1238,6 +1268,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   detailListenersDisposed = true;
+  window.removeEventListener("keydown", handleDetailKeydown);
   refreshGeneration++;
   cloudOverviewGeneration++;
   cloudOverviewPromise = null;
@@ -1329,7 +1360,7 @@ onUnmounted(() => {
               </button>
             </div>
             <p v-if="renameError" class="detail-rename-error">{{ renameError }}</p>
-            <p v-else class="steam-hero-subtitle">{{ heroTitle }} · {{ heroDescription }}</p>
+            <p v-else-if="showHeroSubtitle" class="steam-hero-subtitle">{{ heroTitle }} · {{ heroDescription }}</p>
           </div>
         </div>
 
@@ -1356,7 +1387,7 @@ onUnmounted(() => {
               <div class="steam-stat">
                 <span class="steam-stat-label">存档保护</span>
                 <span v-if="saveProtectionEnabled" class="steam-stat-value is-good">
-                  <ShieldCheck :size="14" />{{ loading && !precheck ? "..." : versions.length }} 个保存版本
+                  <ShieldCheck :size="14" />{{ loading && !precheck ? "..." : versions.length }} 个版本
                 </span>
                 <button v-else-if="canConfigureSaveProtection" class="steam-stat-link" type="button" :disabled="exclusiveBusy || !!runtime || !precheck?.canLaunch" @click="configureSaveProtection">
                   <ShieldCheck :size="14" />立即启用保护
@@ -1373,11 +1404,6 @@ onUnmounted(() => {
                   <Cloud :size="14" />配置网盘
                 </button>
                 <span v-else class="steam-stat-value">检测中...</span>
-              </div>
-
-              <div class="steam-stat">
-                <span class="steam-stat-label">本地本体包</span>
-                <span class="steam-stat-value">{{ loading && !precheck ? "..." : bodyVersions.filter((version) => version.packageSize != null).length }} 个 ZIP</span>
               </div>
             </div>
           </div>
@@ -1431,13 +1457,26 @@ onUnmounted(() => {
         </div>
       </section>
 
+      <div v-if="hasLaunchIssues" class="detail-issue-banner" role="alert">
+        <AlertTriangle :size="17" class="detail-issue-icon" />
+        <div class="detail-issue-copy">
+          <strong>启动前需要处理</strong>
+          <p v-if="precheck?.issues.length">{{ precheck.issues.join("；") }}</p>
+          <p v-else>游戏本体目录或启动程序存在异常，请先检查并修复。</p>
+        </div>
+        <button class="secondary-button compact-button" type="button" @click="activeTab = 'body'">查看环境检查</button>
+      </div>
+
       <div v-if="precheck?.executableExists && needsStoreUpload(game)" class="upload-reminder-card">
         <div class="upload-reminder-copy">
           <span class="store-upload-badge">待上传商店</span>
-          <p v-if="game.pendingBodyUpload?.packageVersionIds.some((id) => bodyVersions.some((version) => version.versionId === id && version.packageSize != null))">上传当前本体包后，云端商店才会提供这个版本。</p>
+          <p v-if="hasPendingUploadedPackage">上传当前本地 ZIP 本体包后，云端商店才会提供这个版本。</p>
           <p v-else>创建本体包并上传后，云端商店才会提供这个版本。</p>
         </div>
-        <button v-if="!game.pendingBodyUpload?.packageVersionIds.some((id) => bodyVersions.some((version) => version.versionId === id && version.packageSize != null))" class="secondary-button compact-button" type="button" :disabled="!canPackageBody" @click="packageBody">
+        <button v-if="hasPendingUploadedPackage" class="secondary-button compact-button" type="button" @click="activeTab = 'body'">
+          <Upload :size="14" />前往上传
+        </button>
+        <button v-else class="secondary-button compact-button" type="button" :disabled="!canPackageBody" @click="packageBody">
           <LoaderCircle v-if="bodyPackageTransfer.active.value" :size="14" class="spin" />
           <Archive v-else :size="14" />创建本体包
         </button>
@@ -1457,40 +1496,61 @@ onUnmounted(() => {
         <p v-if="transfer.failure.value" class="error-message" role="alert">{{ transfer.label }}：{{ transfer.failure.value }}</p>
       </template>
 
-      <div class="steam-detail-grid">
-        <div class="steam-detail-primary">
-          <section class="detail-section save-timeline">
-            <header class="detail-section-header version-header">
-              <div>
-                <p class="eyebrow">存档保护</p>
-                <h2>{{ saveProtectionEnabled ? "保存版本与云同步" : "未启用存档保护" }}</h2>
-              </div>
-              <div v-if="saveProtectionEnabled" class="version-tools">
-                <label>保留
-                  <select :value="keepVersions" :disabled="exclusiveBusy || !!runtime" aria-label="保留保存版本数量" @change="changeKeepVersions(Number(($event.target as HTMLSelectElement).value))">
-                    <option :value="1">1 个</option><option :value="3">3 个</option><option :value="5">5 个</option><option :value="10">10 个</option><option :value="20">20 个</option>
-                  </select>
-                </label>
-                <button class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime || versions.length <= keepVersions" title="清理旧保存版本" @click="pruneVersions"><Trash2 :size="15" />清理</button>
-              </div>
-            </header>
+      <div class="detail-tabs-shell">
+        <nav class="detail-tabs-bar" role="tablist" aria-label="游戏详情分区">
+          <button
+            class="detail-tab-btn"
+            :class="{ active: activeTab === 'saves' }"
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'saves'"
+            @click="activeTab = 'saves'"
+          >
+            <ShieldCheck :size="15" />
+            <span>存档与云同步</span>
+            <span v-if="versions.length > 0" class="detail-tab-badge">{{ versions.length }}</span>
+          </button>
+          <button
+            class="detail-tab-btn"
+            :class="{ active: activeTab === 'scopes' }"
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'scopes'"
+            @click="activeTab = 'scopes'"
+          >
+            <Folder :size="15" />
+            <span>存档目录与策略</span>
+            <span v-if="saveProfile?.scopes?.length" class="detail-tab-badge">{{ saveProfile.scopes.length }}</span>
+          </button>
+          <button
+            class="detail-tab-btn"
+            :class="{ active: activeTab === 'body' }"
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'body'"
+            @click="activeTab = 'body'"
+          >
+            <HardDrive :size="15" />
+            <span>本体与环境</span>
+            <span v-if="localZipCount > 0" class="detail-tab-badge">{{ localZipCount }}</span>
+            <i v-if="hasLaunchIssues" class="detail-tab-dot" aria-hidden="true"></i>
+          </button>
+        </nav>
 
-            <div v-if="saveProtectionEnabled" class="cloud-save-banner">
-              <div class="cloud-save-main">
-                <div class="cloud-save-icon"><Cloud :size="18" /></div>
-                <div class="cloud-save-info">
-                  <div class="cloud-save-status-row">
-                    <strong>存档云同步</strong>
-                    <span class="cloud-badge" :class="cloudSaveStatusBadgeClass()">{{ cloudSaveStatusText() }}</span>
-                  </div>
-                  <small v-if="baiduReady() && cloudSaveStatus">
-                    本地 {{ cloudSaveStatus.localVersionCount }} 个版本 · 云端 {{ cloudSaveStatus.cloudVersionCount }} 个版本
-                    <template v-if="cloudSaveStatus.latestCloudCreatedAt"> · 云端最新：{{ formatDate(cloudSaveStatus.latestCloudCreatedAt) }}</template>
-                  </small>
-                  <small v-else-if="cloudConnectionLoading">正在后台读取百度网盘状态，不影响本地游戏操作。</small>
-                  <small v-else-if="!baiduReady()">请先在【设置】中完成百度网盘授权，以启用云端跨设备同步。</small>
-                  <small v-else-if="cloudSaveError">云端存档暂时无法读取，可打开列表重试。</small>
-                </div>
+        <section v-if="activeTab === 'saves'" class="detail-section detail-tab-panel" role="tabpanel">
+          <template v-if="saveProtectionEnabled">
+            <div class="cloud-save-strip">
+              <div class="cloud-save-strip-left">
+                <Cloud :size="16" class="cloud-strip-icon" />
+                <strong>云同步</strong>
+                <span class="cloud-badge" :class="cloudSaveStatusBadgeClass()">{{ cloudSaveStatusText() }}</span>
+                <small v-if="baiduReady() && cloudSaveStatus" class="cloud-strip-meta">
+                  本地 {{ cloudSaveStatus.localVersionCount }} · 云端 {{ cloudSaveStatus.cloudVersionCount }}
+                  <template v-if="cloudSaveStatus.latestCloudCreatedAt"> · 最新 {{ formatDate(cloudSaveStatus.latestCloudCreatedAt) }}</template>
+                </small>
+                <small v-else-if="cloudConnectionLoading" class="cloud-strip-meta">正在后台检查网盘连接...</small>
+                <small v-else-if="!baiduReady()" class="cloud-strip-meta">授权百度网盘后即可跨设备同步</small>
+                <small v-else-if="cloudSaveError" class="cloud-strip-meta">云端存档暂时无法读取</small>
               </div>
               <div v-if="baiduReady()" class="cloud-save-actions">
                 <button class="secondary-button compact-button" type="button" :disabled="!canSyncLatest" title="立即与云端同步" @click="syncLatestSave"><RefreshCw :size="14" />同步最新</button>
@@ -1501,40 +1561,24 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="detail-scopes-card">
-              <div class="detail-scopes-header">
-                <p class="timeline-caption">受保护的存档目录</p>
-                <button v-if="canConfigureSaveProtection" class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime || !precheck?.canLaunch" @click="configureSaveProtection"><ShieldCheck :size="14" />设置存档保护</button>
+            <div class="detail-panel-subhead">
+              <div>
+                <h2>本地保存版本</h2>
+                <p>退出游戏后自动记录；恢复前会先保护当前进度。</p>
               </div>
-              <div v-if="saveProfile?.scopes?.length">
-                <div v-for="(scope, scopeIndex) in saveProfile.scopes" :key="scopeIndex" class="detail-scope-row">
-                  <div class="detail-scope-info">
-                    <span class="scope-type">{{ rootTypeLabel[scope.rootType] || "存档目录" }}</span>
-                    <p class="detail-scope-path" :title="cleanDisplayPath(scope.rootPath)">{{ formatScopeDisplay(scope) }}</p>
-                    <small v-if="scope.rootType === 'managed_game' && formatScopeDisplay(scope) !== cleanDisplayPath(scope.rootPath)" class="scope-subtitle" :title="cleanDisplayPath(scope.rootPath)">实际物理路径：{{ cleanDisplayPath(scope.rootPath) }}</small>
-                  </div>
-                  <button class="secondary-button compact-button" type="button" title="在文件资源管理器中打开这个存档目录" @click="openFolder(scope.rootPath)">
-                    <FolderOpen :size="14" />打开
-                  </button>
-                  <button class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime" @click="changeSaveDirectory(scope, scopeIndex)">
-                    <Pencil :size="14" />更改
-                  </button>
-                </div>
-              </div>
-              <div v-else-if="loading && !precheck" class="detail-scope-empty">
-                <p class="empty-hint">正在读取受保护的存档目录...</p>
-              </div>
-              <div v-else class="detail-scope-empty">
-                <p class="empty-hint">未启用存档保护。可以正常游玩，GameSaver 不会自动备份或同步存档。</p>
-              </div>
+              <button class="detail-subtle-link" type="button" @click="activeTab = 'scopes'">
+                保留策略：最多 {{ keepVersions }} 个 · 管理
+              </button>
             </div>
 
-            <p v-if="saveProtectionEnabled" class="timeline-caption">游戏退出后自动提交；恢复前会先保护当前存档，恢复后不属于该版本的存档文件会被移除</p>
             <div v-if="loading && !precheck" class="timeline-empty">
               <span class="loader"></span>
               <p>正在载入保存历史...</p>
             </div>
-            <div v-else-if="!versions.length" class="timeline-empty"><ShieldCheck :size="22" /><p>{{ !saveProtectionEnabled ? "未启用存档保护。确认存档范围并启用后，才会创建存档版本。" : "还没有保存版本。启动游戏并正常退出一次后，GameSaver 会在这里记录版本。" }}</p></div>
+            <div v-else-if="!versions.length" class="timeline-empty">
+              <ShieldCheck :size="22" />
+              <p>还没有保存版本。启动游戏并正常退出一次后，GameSaver 会自动在这里记录。</p>
+            </div>
             <div v-else class="version-list">
               <article v-for="(version, index) in versions" :key="version.versionId" class="version-row" :class="{ 'is-current': version.isCurrent }">
                 <div class="version-icon"><Clock3 :size="17" /></div>
@@ -1547,18 +1591,130 @@ onUnmounted(() => {
                 </div>
               </article>
             </div>
-          </section>
-        </div>
+          </template>
 
-        <aside class="steam-detail-aside">
-          <section class="detail-section">
-            <header class="detail-section-header">
-              <div><p class="eyebrow">启动前检查</p><h2>运行环境</h2></div>
+          <div v-else class="detail-unprotected-state">
+            <div class="empty-icon"><ShieldCheck :size="26" /></div>
+            <strong>尚未启用存档保护</strong>
+            <p>现在可以正常游玩，但 GameSaver 不会自动记录保存版本或同步到百度网盘。</p>
+            <button v-if="canConfigureSaveProtection" class="primary-button" type="button" :disabled="exclusiveBusy || !!runtime || !precheck?.canLaunch" @click="configureSaveProtection">
+              <ShieldCheck :size="16" />立即设置存档保护
+            </button>
+          </div>
+        </section>
+
+        <section v-else-if="activeTab === 'scopes'" class="detail-section detail-tab-panel" role="tabpanel">
+          <div class="detail-panel-subhead">
+            <div>
+              <h2>受保护的存档目录</h2>
+              <p>每次退出游戏时，GameSaver 会对以下目录中的存档文件生成版本快照。</p>
+            </div>
+            <button v-if="canConfigureSaveProtection" class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime || !precheck?.canLaunch" @click="configureSaveProtection">
+              <ShieldCheck :size="14" />设置存档保护
+            </button>
+          </div>
+
+          <div v-if="saveProfile?.scopes?.length" class="detail-scopes-list">
+            <div v-for="(scope, scopeIndex) in saveProfile.scopes" :key="scopeIndex" class="detail-scope-row">
+              <div class="detail-scope-info">
+                <span class="scope-type">{{ rootTypeLabel[scope.rootType] || "存档目录" }}</span>
+                <p class="detail-scope-path" :title="cleanDisplayPath(scope.rootPath)">{{ formatScopeDisplay(scope) }}</p>
+                <small v-if="scope.rootType === 'managed_game' && formatScopeDisplay(scope) !== cleanDisplayPath(scope.rootPath)" class="scope-subtitle" :title="cleanDisplayPath(scope.rootPath)">实际物理路径：{{ cleanDisplayPath(scope.rootPath) }}</small>
+              </div>
+              <button class="secondary-button compact-button" type="button" title="在文件资源管理器中打开这个存档目录" @click="openFolder(scope.rootPath)">
+                <FolderOpen :size="14" />打开
+              </button>
+              <button class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime" @click="changeSaveDirectory(scope, scopeIndex)">
+                <Pencil :size="14" />更改
+              </button>
+            </div>
+          </div>
+          <div v-else-if="loading && !precheck" class="detail-scope-empty">
+            <p class="empty-hint">正在读取受保护的存档目录...</p>
+          </div>
+          <div v-else class="detail-scope-empty">
+            <p class="empty-hint">未启用存档保护，暂无受保护目录。</p>
+          </div>
+
+          <div v-if="saveProtectionEnabled" class="detail-retention-bar">
+            <div class="detail-retention-copy">
+              <strong>本地版本保留上限</strong>
+              <p>超过上限的旧本地版本可在退出游戏后自动清理，也可在此手动清理（当前 {{ versions.length }} 个版本）。</p>
+            </div>
+            <div class="version-tools">
+              <label>保留
+                <select :value="keepVersions" :disabled="exclusiveBusy || !!runtime" aria-label="保留保存版本数量" @change="changeKeepVersions(Number(($event.target as HTMLSelectElement).value))">
+                  <option :value="1">1 个</option><option :value="3">3 个</option><option :value="5">5 个</option><option :value="10">10 个</option><option :value="20">20 个</option>
+                </select>
+              </label>
+              <button class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime || versions.length <= keepVersions" title="清理旧保存版本" @click="pruneVersions"><Trash2 :size="15" />立即清理</button>
+            </div>
+          </div>
+        </section>
+
+        <section v-else class="detail-body-tab-grid" role="tabpanel">
+          <div class="detail-section detail-tab-panel">
+            <div class="detail-panel-subhead">
+              <div>
+                <h2>游戏本体与本地包</h2>
+                <p>管理本地受管文件夹与可上传到游戏商店的 ZIP 本体包。</p>
+              </div>
+              <button v-if="precheck?.bodyDirectoryExists" class="secondary-button compact-button" type="button" :disabled="!canPackageBody" @click="packageBody">
+                <LoaderCircle v-if="bodyPackageTransfer.active.value" :size="14" class="spin" />
+                <Archive v-else :size="14" />创建本体 ZIP 包
+              </button>
+            </div>
+
+            <div v-if="precheck?.bodyDirectoryExists" class="detail-managed-box">
+              <span class="detail-managed-label">受管目录</span>
+              <code class="detail-managed-path" :title="game.managedPath">{{ game.managedPath }}</code>
+              <button class="secondary-button compact-button" type="button" @click="openFolder(game.managedPath)">
+                <FolderOpen :size="14" />打开
+              </button>
+            </div>
+            <p v-else class="field-note">{{ precheck ? "游戏本体未安装。可到游戏商店下载，或手动添加本地目录。" : "正在检测游戏本体目录..." }}</p>
+
+            <dl class="detail-facts detail-facts-inline">
+              <div><dt>启动文件</dt><dd>{{ game.launch.executableRelativePath }}</dd></div>
+              <div><dt>云端标识</dt><dd>{{ game.gameKey }}</dd></div>
+              <div>
+                <dt>百度网盘</dt>
+                <dd class="detail-fact-baidu">
+                  <span class="status-dot" :class="{ active: baiduReady() }"></span>
+                  <span>{{ baiduLabel() }}</span>
+                  <button v-if="!cloudConnectionLoading && !baiduReady()" class="detail-subtle-link" type="button" @click="emit('settings')">{{ baiduActionLabel() }}</button>
+                </dd>
+              </div>
+            </dl>
+
+            <div v-if="bodyVersions.length" class="body-version-list">
+              <p class="timeline-caption">本地本体包（{{ bodyVersions.length }}）</p>
+              <article v-for="version in bodyVersions" :key="version.versionId" class="body-version-row">
+                <div class="body-version-info">
+                  <div class="body-version-title"><strong>{{ version.packagePath ? "ZIP 本体包" : "旧本体目录" }}</strong><span>{{ formatDate(version.createdAt) }}</span></div>
+                  <small v-if="version.packagePath">本地缓存 · {{ version.excludedItems.length }} 项排除 · {{ bodyUploadLabel(version) }}</small>
+                </div>
+                <div class="body-version-size"><strong>{{ version.fileCount }} 个文件</strong><span>原始 {{ formatBytes(version.totalBytes) }}<template v-if="version.packageSize"> · ZIP {{ formatBytes(version.packageSize) }}</template></span></div>
+                <div v-if="version.packagePath" class="version-actions body-version-actions">
+                  <button class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime || !baiduReady()" title="上传本体包到百度网盘" @click="uploadBody(version)"><Upload :size="14" />上传</button>
+                  <button class="icon-button danger-button" type="button" :disabled="exclusiveBusy || !!runtime" title="删除本地本体包" aria-label="删除本地本体包" @click="deleteBodyPackage(version)"><Trash2 :size="14" /></button>
+                </div>
+              </article>
+            </div>
+            <p v-else class="empty-hint detail-no-zip-hint">当前没有本地 ZIP 缓存包。需要上传到云端商店时点击右上角「创建本体 ZIP 包」即可。</p>
+          </div>
+
+          <div class="detail-section detail-tab-panel detail-env-strip-card">
+            <div class="detail-panel-subhead">
+              <div>
+                <h2>启动前环境检查</h2>
+                <p>{{ precheck?.canLaunch ? "本体目录、启动程序与环境检查正常。" : "请根据下方检查结果处理缺失项。" }}</p>
+              </div>
               <CheckCircle2 v-if="precheck?.canLaunch" class="detail-ok" :size="20" />
               <AlertTriangle v-else-if="precheck" class="detail-warning" :size="20" />
               <Clock3 v-else class="detail-muted" :size="20" />
-            </header>
-            <div class="check-list">
+            </div>
+            <div class="detail-env-checks">
               <div class="check-row">
                 <span><Folder :size="15" />游戏本体目录</span>
                 <strong v-if="precheck" :class="{ good: precheck.bodyDirectoryExists }">{{ precheck.bodyDirectoryExists ? "已找到" : "缺失" }}</strong>
@@ -1576,44 +1732,8 @@ onUnmounted(() => {
               </div>
             </div>
             <div v-if="precheck?.issues.length" class="issue-list"><p v-for="issue in precheck.issues" :key="issue">{{ issue }}</p></div>
-          </section>
-
-          <section class="detail-section">
-            <header class="detail-section-header">
-              <div><p class="eyebrow">游戏本体</p><h2>受管目录与本地包</h2></div>
-              <HardDrive :size="19" class="detail-muted" />
-            </header>
-            <div v-if="precheck?.bodyDirectoryExists" class="managed-path-row">
-              <p class="managed-path">{{ game.managedPath }}</p>
-            </div>
-            <p v-else class="field-note">{{ precheck ? "游戏本体未安装。可到游戏商店下载，或手动添加本地目录。" : "正在检测游戏本体目录..." }}</p>
-            <dl class="detail-facts">
-              <div><dt>启动文件</dt><dd>{{ game.launch.executableRelativePath }}</dd></div>
-              <div><dt>云端标识</dt><dd>{{ game.gameKey }}</dd></div>
-            </dl>
-            <div class="cloud-summary">
-              <span class="status-dot" :class="{ active: baiduReady() }"></span>
-              <strong>百度网盘</strong>
-              <span>{{ baiduLabel() }}</span>
-              <button v-if="!cloudConnectionLoading && !baiduReady()" class="secondary-button compact-button" type="button" title="配置或授权百度网盘" @click="emit('settings')">{{ baiduActionLabel() }}</button>
-            </div>
-
-            <div v-if="bodyVersions.length" class="body-version-list">
-              <p class="timeline-caption">本地本体包</p>
-              <article v-for="version in bodyVersions" :key="version.versionId" class="body-version-row">
-                <div class="body-version-info">
-                  <div class="body-version-title"><strong>{{ version.packagePath ? "ZIP 本体包" : "旧本体目录" }}</strong><span>{{ formatDate(version.createdAt) }}</span></div>
-                  <small v-if="version.packagePath">本地缓存 · {{ version.excludedItems.length }} 项排除 · {{ bodyUploadLabel(version) }}</small>
-                </div>
-                <div class="body-version-size"><strong>{{ version.fileCount }} 个文件</strong><span>原始 {{ formatBytes(version.totalBytes) }}<template v-if="version.packageSize"> · ZIP {{ formatBytes(version.packageSize) }}</template></span></div>
-                <div v-if="version.packagePath" class="version-actions body-version-actions">
-                  <button class="secondary-button compact-button" type="button" :disabled="exclusiveBusy || !!runtime || !baiduReady()" title="上传本体包到百度网盘" @click="uploadBody(version)"><Upload :size="14" />上传</button>
-                  <button class="icon-button danger-button" type="button" :disabled="exclusiveBusy || !!runtime" title="删除本地本体包" aria-label="删除本地本体包" @click="deleteBodyPackage(version)"><Trash2 :size="14" /></button>
-                </div>
-              </article>
-            </div>
-          </section>
-        </aside>
+          </div>
+        </section>
       </div>
     </template>
   </section>

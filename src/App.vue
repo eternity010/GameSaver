@@ -874,7 +874,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 function hasOpenOverlay(): boolean {
-  return Boolean(document.querySelector(".modal-backdrop, .cover-editor-backdrop, .detail-manage-popover"));
+  return Boolean(document.querySelector(".modal-backdrop, .cover-editor-overlay, .manage-menu-popover"));
 }
 
 function navigateBackByShortcut() {
