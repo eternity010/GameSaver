@@ -4,15 +4,18 @@ import { ArrowLeft, ChevronRight, FolderOpen, Gamepad2, HardDrive, Package, Refr
 import {
   confirmAction,
   deleteGameBodyPackage,
-  getCachedLibraryStorageOverview,
   getLibraryStorageOverview,
   getTask,
-  invalidateLibraryStorageOverviewCache,
   listGameBodyVersions,
   openPathInExplorer,
-  rememberLibraryStorageOverview,
   type LibraryStorageOverview,
 } from "../api";
+import {
+  getCachedStorageOverview,
+  getStorageCacheEpoch,
+  invalidateLocalStorageCaches,
+  rememberStorageOverview,
+} from "../cacheControl";
 import type { Game } from "../domain/game";
 import { showToast } from "../toast";
 
@@ -34,7 +37,7 @@ const emit = defineEmits<{
   refreshLibrary: [];
 }>();
 
-const initialCache = getCachedLibraryStorageOverview();
+const initialCache = getCachedStorageOverview();
 const overview = ref<LibraryStorageOverview | null>(initialCache?.data ?? null);
 const measuredAt = ref(initialCache?.measuredAt ?? "");
 const loading = ref(false);
@@ -165,7 +168,7 @@ async function cleanupLocalPackages(row: { gameUid: string; displayName: string;
     const localPackages = versions.filter((version) => Boolean(version.packagePath));
     if (!localPackages.length) {
       actionNotice.value = `「${row.displayName}」当前没有可清理的本地 ZIP 缓存，已刷新统计。`;
-      invalidateLibraryStorageOverviewCache();
+      invalidateLocalStorageCaches();
       await refresh(false);
       return;
     }
@@ -182,7 +185,7 @@ async function cleanupLocalPackages(row: { gameUid: string; displayName: string;
     if (disposed) return;
     actionNotice.value = `已清理「${row.displayName}」的 ${localPackages.length} 个本地 ZIP 缓存（释放约 ${sizeLabel(row.packageBytes)}）。`;
     showToast(`已释放「${row.displayName}」约 ${sizeLabel(row.packageBytes)} 本地 ZIP 缓存`, { kind: "success" });
-    invalidateLibraryStorageOverviewCache();
+    invalidateLocalStorageCaches();
     emit("refreshLibrary");
     await refresh(true);
   } catch (reason) {
@@ -197,6 +200,7 @@ async function cleanupLocalPackages(row: { gameUid: string; displayName: string;
 
 async function refresh(silent = false) {
   if (loading.value || syncing.value) return;
+  const startedEpoch = getStorageCacheEpoch();
   if (silent && overview.value) {
     syncing.value = true;
   } else {
@@ -209,7 +213,7 @@ async function refresh(silent = false) {
     const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
     overview.value = result;
     measuredAt.value = stamp;
-    rememberLibraryStorageOverview(result, stamp);
+    rememberStorageOverview(result, stamp, startedEpoch);
   } catch (reason) {
     if (!disposed) error.value = String(reason);
   } finally {

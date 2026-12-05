@@ -7,6 +7,7 @@ import type { AppTask, ElevationStatus } from "./api";
 import type { CloudGamePage, CloudGameSummary, CloudGameVersion } from "./api";
 import { gameStatusLabel, needsStoreUpload, type Game } from "./domain/game";
 import { taskPolicyOf, useTaskFeed } from "./taskFeed";
+import { invalidateCloudCaches, invalidateLocalStorageCaches } from "./cacheControl";
 import { useToasts } from "./toast";
 import AddGameWizard from "./components/AddGameWizard.vue";
 import GameDetailPage from "./components/GameDetailPage.vue";
@@ -458,9 +459,12 @@ watch(tasks, (nextTasks) => {
   let localRemovalChanged = false;
   let cloudStoreChanged = false;
   let cloudPublicationFinished = false;
+  let localStorageChanged = false;
+  let cloudContentChanged = false;
   let newlyCompletedTransfer: AppTask | null = null;
   for (const task of nextTasks) {
     const previousStatus = observedTaskStatuses.get(task.taskId);
+    const transitionedToDone = !isActiveTask(task) && previousStatus !== task.status;
     if (
       taskPolicyOf(task).badge
       && task.category !== "session"
@@ -471,8 +475,17 @@ watch(tasks, (nextTasks) => {
       newlyCompletedTransfer = task;
     }
     if (["upload_game_body_package", "delete_remote_body_package", "repair_cloud_body_manifest"].includes(task.taskType)
-        && !isActiveTask(task) && previousStatus !== task.status) {
+        && transitionedToDone) {
       cloudStoreChanged = true;
+      cloudContentChanged = true;
+    }
+    if (["sync_cloud_save", "cloud_account_sync", "restore_cloud_account"].includes(task.taskType)
+        && transitionedToDone) {
+      cloudContentChanged = true;
+    }
+    if (["add_game", "package_game_body", "delete_game_body_package", "restore_save_version", "restore_cloud_save", "delete_save_version", "prune_save_versions"].includes(task.taskType)
+        && transitionedToDone) {
+      localStorageChanged = true;
     }
     if (["upload_game_body_package", "repair_cloud_body_manifest"].includes(task.taskType)
         && task.status === "success" && previousStatus !== "success") {
@@ -480,7 +493,7 @@ watch(tasks, (nextTasks) => {
     }
     if (["uninstall_game_body", "remove_game_from_library", "retry_game_removal", "update_game_body", "retry_game_body_update"].includes(task.taskType)) {
       if ((task.progress >= 30 && !observedRemovalCommits.has(task.taskId))
-          || (!isActiveTask(task) && previousStatus !== task.status)) {
+          || transitionedToDone) {
         observedRemovalCommits.add(task.taskId);
         localRemovalChanged = true;
       }
@@ -503,6 +516,12 @@ watch(tasks, (nextTasks) => {
     clearRecentCompletedTransfer();
   } else if (newlyCompletedTransfer) {
     showRecentCompletedTransfer(newlyCompletedTransfer);
+  }
+  if (sessionFinished || installationFinished || accountRestored || libraryMigrated || localRemovalChanged || localStorageChanged) {
+    invalidateLocalStorageCaches();
+  }
+  if (cloudContentChanged) {
+    invalidateCloudCaches();
   }
   if (sessionFinished || installationFinished || accountRestored || libraryMigrated || localRemovalChanged || cloudPublicationFinished) {
     if (accountRestored || libraryMigrated || localRemovalChanged || cloudPublicationFinished) gamesLoadedAt = 0;
@@ -534,6 +553,7 @@ function handleStoreInvalidated(payload: { reset?: boolean } | undefined) {
   if (appDisposed) return;
   invalidateStoreCache();
   if (payload?.reset) {
+    invalidateCloudCaches({ accountChanged: true });
     clearCloudGameCoverCache();
     cloudGames.value = [];
     storeLoaded.value = false;
@@ -545,6 +565,8 @@ function handleStoreInvalidated(payload: { reset?: boolean } | undefined) {
     storeError.value = "";
     endCloudOperation();
     clearCloudInstallFeedback();
+  } else {
+    invalidateCloudCaches();
   }
   if (activePage.value === "store") void loadStore(false);
 }
@@ -843,6 +865,7 @@ async function submitRailRename() {
       selectedGame.value = { ...selectedGame.value, displayName: updated.displayName };
     }
     railRenameGame.value = null;
+    invalidateLocalStorageCaches();
     toastState.showToast(`已重命名为「${updated.displayName}」`, { kind: "success" });
     void loadGames(true);
   } catch (reason) {
@@ -962,6 +985,7 @@ function resumeGameSetup(gameUid: string) {
 
 function leaveAddGame() {
   pendingSetupUid.value = undefined;
+  invalidateLocalStorageCaches();
   activePage.value = "library";
   void loadGames(true);
 }
@@ -1281,6 +1305,7 @@ async function watchCloudInstall(taskId: string, cloudGame: CloudGameSummary, ge
 
 async function finishAddGame(completedGame?: Game) {
   pendingSetupUid.value = undefined;
+  invalidateLocalStorageCaches();
   activePage.value = "library";
   activeView.value = "all";
   librarySearch.value = "";

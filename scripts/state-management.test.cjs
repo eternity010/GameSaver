@@ -56,6 +56,8 @@ function load(relative, exposed, replacements = {}) {
       useToasts: () => ({ toasts: vue.ref([]), showToast() {}, dismissToast() {} }),
       showToast() {},
       dismissToast() {},
+      invalidateLocalStorageCaches() {},
+      invalidateCloudCaches() {},
     } : {}),
     openPathInExplorer: async () => {},
     renameGame: async (_, displayName) => ({ ...gameA, displayName }),
@@ -387,6 +389,75 @@ async function navigationChecks() {
     mod.clock.fire(1000);
     assert.equal(toasts.value.length, 0);
     mod.dispose();
+  });
+  await check("cross-page cache control tracks storage and cloud slices independently and clears on account reset", async () => {
+    let now = 5_000_000;
+    let coverClears = 0;
+    const ctrl = load("src/cacheControl.ts", [
+      "getStorageCacheEpoch", "getCloudCacheEpoch",
+      "getCachedStorageOverview", "rememberStorageOverview",
+      "getCachedSettingsSnapshot", "rememberSettingsSnapshot",
+      "invalidateLocalStorageCaches", "invalidateCloudCaches",
+      "resetViewCachesForTest",
+    ], {
+      Date: { now: () => now },
+      clearCloudGameCoverCache: () => { coverClears++; },
+    });
+    ctrl.resetViewCachesForTest();
+    const sEpoch = ctrl.getStorageCacheEpoch();
+    const cEpoch = ctrl.getCloudCacheEpoch();
+    ctrl.rememberStorageOverview({ totalBytes: 100, games: [] }, "10:00:00", sEpoch);
+    ctrl.rememberSettingsSnapshot({ config: { appKey: "k1" }, library: { totalBytes: 100 }, quota: { used: 50 } }, { refreshAll: true, libraryEpoch: sEpoch, cloudEpoch: cEpoch });
+
+    assert.equal(ctrl.getCachedStorageOverview().stale, false);
+    assert.equal(ctrl.getCachedSettingsSnapshot().staleLibrary, false);
+    assert.equal(ctrl.getCachedSettingsSnapshot().staleCloud, false);
+
+    // 本地存储变更：只让存储总览与设置页 library 分片过期，云端分片保持新鲜
+    ctrl.invalidateLocalStorageCaches();
+    assert.equal(ctrl.getCachedStorageOverview().stale, true);
+    assert.equal(ctrl.getCachedSettingsSnapshot().staleLibrary, true);
+    assert.equal(ctrl.getCachedSettingsSnapshot().staleCloud, false);
+
+    // 过期前发起的扫描在失效后才写回：仍保持 stale，不能把陈旧结果标成新鲜
+    ctrl.rememberStorageOverview({ totalBytes: 99, games: [] }, "10:00:01", sEpoch);
+    assert.equal(ctrl.getCachedStorageOverview().stale, true);
+
+    // 仅云端文件变化：只让云端分片过期，不清空配置
+    ctrl.invalidateCloudCaches();
+    assert.equal(ctrl.getCachedSettingsSnapshot().staleCloud, true);
+    assert.equal(coverClears, 0);
+
+    // 切换账号：彻底清空设置缓存并清掉商店封面缓存
+    ctrl.invalidateCloudCaches({ accountChanged: true });
+    assert.equal(ctrl.getCachedSettingsSnapshot(), null);
+    assert.equal(coverClears, 1);
+    ctrl.dispose();
+  });
+  await check("completed background tasks in App.vue trigger matching cross-page cache invalidations", async () => {
+    const tasks = vue.ref([]);
+    let localInvalidations = 0;
+    let cloudInvalidations = 0;
+    const app = load("src/App.vue", ["handleStoreInvalidated"], {
+      useTaskFeed: () => ({ tasks, release() {} }),
+      invalidateLocalStorageCaches: () => { localInvalidations++; },
+      invalidateCloudCaches: () => { cloudInvalidations++; },
+    });
+    tasks.value = [{ taskId: "pkg-1", taskType: "package_game_body", category: "body_transfer", status: "success", progress: 100 }];
+    await flush();
+    assert.equal(localInvalidations, 1);
+    assert.equal(cloudInvalidations, 0);
+
+    tasks.value = [
+      ...tasks.value,
+      { taskId: "sync-1", taskType: "sync_cloud_save", category: "cloud_save_sync", status: "success", progress: 100 },
+    ];
+    await flush();
+    assert.equal(cloudInvalidations, 1);
+
+    app.handleStoreInvalidated({ reset: true });
+    assert.equal(cloudInvalidations, 2);
+    app.dispose();
   });
 }
 

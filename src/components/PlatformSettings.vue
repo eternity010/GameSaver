@@ -1,24 +1,9 @@
-<script lang="ts">
-import type { BaiduConfigView, BaiduQuota, BaiduStatus, CloudAccountStatus, LibrarySettings } from "../api";
-
-interface SettingsSnapshot {
-  config: BaiduConfigView | null;
-  status: BaiduStatus | null;
-  library: LibrarySettings | null;
-  quota: BaiduQuota | null;
-  cloudAccount: CloudAccountStatus | null;
-  updatedAt: number;
-}
-
-const SETTINGS_CACHE_TTL_MS = 60_000;
-let cachedSettings: SettingsSnapshot | null = null;
-</script>
-
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { CheckCircle2, CloudDownload, CloudUpload, ExternalLink, FolderOpen, HardDrive, KeyRound, RefreshCw, Save, ShieldCheck, XCircle } from "@lucide/vue";
 import { buildBaiduAuthorizeUrl, confirmAction, exchangeBaiduCode, getBaiduConfig, getBaiduQuota, getBaiduStatus, getCloudAccountStatus, getLibrarySettings, openBaiduAuthorizePage, openBaiduDeveloperPage, resumeLibraryMigrationTask, saveBaiduConfig, setBaiduAutoUpload, startDownloadCloudAccountTask, startSetLibraryRootTask, startUploadCloudAccountTask, updateBaiduSaveSyncSettings } from "../api";
-import type { AppTask } from "../api";
+import type { AppTask, BaiduConfigView, BaiduQuota, BaiduStatus, CloudAccountStatus, LibrarySettings } from "../api";
+import { getCachedSettingsSnapshot, getCloudCacheEpoch, getStorageCacheEpoch, invalidateCloudCaches, rememberSettingsSnapshot, type SettingsSnapshot } from "../cacheControl";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useTaskFeed } from "../taskFeed";
 
@@ -26,6 +11,7 @@ const emit = defineEmits<{ storage: [] }>();
 type SettingsSection = "storage" | "baidu" | "auth" | "account";
 const activeSection = ref<SettingsSection>("storage");
 
+const initialCachedSettings = getCachedSettingsSnapshot();
 const appKey = ref("");
 const secretKey = ref("");
 const config = ref<BaiduConfigView | null>(null);
@@ -33,7 +19,7 @@ const status = ref<BaiduStatus | null>(null);
 const quota = ref<BaiduQuota | null>(null);
 const authorizeUrl = ref("");
 const code = ref("");
-const loading = ref(!cachedSettings);
+const loading = ref(!initialCachedSettings);
 const refreshing = ref(false);
 const libraryLoading = ref(false);
 const quotaLoading = ref(false);
@@ -87,15 +73,14 @@ watch([appKey, secretKey], () => {
   browserOpenError.value = "";
 });
 
-function syncCache() {
-  cachedSettings = {
+function syncCache(options?: { refreshAll?: boolean; libraryEpoch?: number; cloudEpoch?: number }) {
+  rememberSettingsSnapshot({
     config: config.value,
     status: status.value,
     library: library.value,
     quota: quota.value,
     cloudAccount: cloudAccount.value,
-    updatedAt: Date.now(),
-  };
+  }, options);
 }
 
 function hydrateFromCache(snapshot: SettingsSnapshot) {
@@ -109,9 +94,10 @@ function hydrateFromCache(snapshot: SettingsSnapshot) {
 }
 
 async function refresh(force = false) {
-  if (!force && cachedSettings) {
-    hydrateFromCache(cachedSettings);
-    if (Date.now() - cachedSettings.updatedAt < SETTINGS_CACHE_TTL_MS) {
+  const cached = !force ? getCachedSettingsSnapshot() : null;
+  if (cached) {
+    hydrateFromCache(cached.data);
+    if (!cached.staleAll && !cached.staleLibrary && !cached.staleCloud) {
       return;
     }
   }
@@ -123,76 +109,89 @@ async function refresh(force = false) {
   refreshing.value = true;
   error.value = "";
 
-  // 1. 先并发拉取本地轻量配置（几毫秒完成），立即显示整个设置页，不再被磁盘遍历和网盘请求挡住
-  const libraryPromise = (() => {
+  const needAll = force || !cached || cached.staleAll;
+  const needLibrary = needAll || Boolean(cached?.staleLibrary);
+  const needCloud = needAll || Boolean(cached?.staleCloud);
+
+  const backgroundPromises: Promise<void>[] = [];
+
+  if (needLibrary) {
+    const startedLibraryEpoch = getStorageCacheEpoch();
     libraryLoading.value = true;
-    return getLibrarySettings()
-      .then((nextLibrary) => {
-        if (!isCurrent()) return;
-        library.value = nextLibrary;
-        syncCache();
-      })
-      .catch((reason) => {
-        if (isCurrent()) error.value = String(reason);
-      })
-      .finally(() => {
-        if (!disposed && generation === refreshGeneration) libraryLoading.value = false;
-      });
-  })();
-
-  let nextStatus: BaiduStatus | null = null;
-  try {
-    const [nextConfig, fetchedStatus] = await Promise.all([getBaiduConfig(), getBaiduStatus()]);
-    if (!isCurrent()) return;
-    config.value = nextConfig;
-    status.value = fetchedStatus;
-    nextStatus = fetchedStatus;
-    appKey.value = nextConfig.appKey || "";
-    syncCache();
-  } catch (reason) {
-    if (isCurrent()) error.value = String(reason);
-  } finally {
-    if (!disposed && generation === refreshGeneration) loading.value = false;
-  }
-
-  // 2. 网盘空间与云端档案在后台独立拉取，互不阻塞，也绝不遮挡页面
-  const cloudPromises: Promise<void>[] = [libraryPromise];
-  if (nextStatus && nextStatus.authorized && !nextStatus.expired && !nextStatus.refreshError) {
-    quotaLoading.value = true;
-    cloudAccountLoading.value = true;
-    cloudPromises.push(
-      getBaiduQuota()
-        .then((nextQuota) => {
+    backgroundPromises.push(
+      getLibrarySettings()
+        .then((nextLibrary) => {
           if (!isCurrent()) return;
-          quota.value = nextQuota;
-          syncCache();
+          library.value = nextLibrary;
+          syncCache({ libraryEpoch: startedLibraryEpoch });
         })
         .catch((reason) => {
-          if (isCurrent() && !error.value) error.value = String(reason);
+          if (isCurrent()) error.value = String(reason);
         })
         .finally(() => {
-          if (!disposed && generation === refreshGeneration) quotaLoading.value = false;
-        }),
-      getCloudAccountStatus()
-        .then((nextAccount) => {
-          if (!isCurrent()) return;
-          cloudAccount.value = nextAccount;
-          syncCache();
-        })
-        .catch((reason) => {
-          if (isCurrent() && !error.value) error.value = String(reason);
-        })
-        .finally(() => {
-          if (!disposed && generation === refreshGeneration) cloudAccountLoading.value = false;
+          if (!disposed && generation === refreshGeneration) libraryLoading.value = false;
         }),
     );
-  } else if (nextStatus) {
-    quota.value = null;
-    cloudAccount.value = null;
-    syncCache();
   }
 
-  await Promise.all(cloudPromises);
+  let nextStatus: BaiduStatus | null = status.value;
+  if (needAll) {
+    try {
+      const [nextConfig, fetchedStatus] = await Promise.all([getBaiduConfig(), getBaiduStatus()]);
+      if (!isCurrent()) return;
+      config.value = nextConfig;
+      status.value = fetchedStatus;
+      nextStatus = fetchedStatus;
+      appKey.value = nextConfig.appKey || "";
+      syncCache({ refreshAll: true });
+    } catch (reason) {
+      if (isCurrent()) error.value = String(reason);
+    } finally {
+      if (!disposed && generation === refreshGeneration) loading.value = false;
+    }
+  } else {
+    loading.value = false;
+  }
+
+  if (needCloud) {
+    const startedCloudEpoch = getCloudCacheEpoch();
+    if (nextStatus && nextStatus.authorized && !nextStatus.expired && !nextStatus.refreshError) {
+      quotaLoading.value = true;
+      cloudAccountLoading.value = true;
+      backgroundPromises.push(
+        getBaiduQuota()
+          .then((nextQuota) => {
+            if (!isCurrent()) return;
+            quota.value = nextQuota;
+            syncCache({ cloudEpoch: startedCloudEpoch });
+          })
+          .catch((reason) => {
+            if (isCurrent() && !error.value) error.value = String(reason);
+          })
+          .finally(() => {
+            if (!disposed && generation === refreshGeneration) quotaLoading.value = false;
+          }),
+        getCloudAccountStatus()
+          .then((nextAccount) => {
+            if (!isCurrent()) return;
+            cloudAccount.value = nextAccount;
+            syncCache({ cloudEpoch: startedCloudEpoch });
+          })
+          .catch((reason) => {
+            if (isCurrent() && !error.value) error.value = String(reason);
+          })
+          .finally(() => {
+            if (!disposed && generation === refreshGeneration) cloudAccountLoading.value = false;
+          }),
+      );
+    } else if (nextStatus) {
+      quota.value = null;
+      cloudAccount.value = null;
+      syncCache({ cloudEpoch: startedCloudEpoch });
+    }
+  }
+
+  await Promise.all(backgroundPromises);
   if (!disposed && generation === refreshGeneration) refreshing.value = false;
 }
 
@@ -466,7 +465,7 @@ async function exchangeCode() {
     code.value = "";
     authorizeUrl.value = "";
     message.value = "百度网盘授权成功";
-    cachedSettings = null;
+    invalidateCloudCaches({ accountChanged: true });
     await refresh(true);
   } catch (reason) {
     if (!disposed && generation === authorizationGeneration) error.value = String(reason);

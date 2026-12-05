@@ -9,6 +9,7 @@ import type { BaiduConfigView, BaiduStatus } from "../api";
 import { gameStatusLabel, needsStoreUpload } from "../domain/game";
 import type { CloudSaveManifestVersion, CloudSaveSyncStatusView, CoverCrop, CoverPosition, Game, GameBodyVersion, GameRuntime, LaunchPrecheck, SaveProfile, SaveRootType, SaveScope, SaveVersionSummary } from "../domain/game";
 import { useTaskFeed } from "../taskFeed";
+import { invalidateCloudCaches, invalidateLocalStorageCaches } from "../cacheControl";
 import { showToast } from "../toast";
 
 const props = defineProps<{
@@ -267,6 +268,7 @@ async function submitRename() {
     const updated = await renameGame(props.game.gameUid, trimmed);
     props.game.displayName = updated.displayName;
     renaming.value = false;
+    invalidateLocalStorageCaches();
     showToast(`已重命名为「${updated.displayName}」`, { kind: "success" });
     emit("refresh");
   } catch (reason) {
@@ -426,6 +428,7 @@ async function deleteCloudSave(cloudVersion: CloudSaveManifestVersion) {
   try {
     await deleteCloudSaveVersion(props.game.gameUid, cloudVersion.versionId);
     cloudSaveLoaded.value = false;
+    invalidateCloudCaches();
     await loadCloudSaveOverview(true);
     message.value = "云端存档已删除";
     showToast("云端存档已删除", { kind: "success" });
@@ -1137,6 +1140,7 @@ async function saveCover() {
     await saveGameCover(gameUid, originalBytes, displayBytes, extension, crop, position);
     if (detailListenersDisposed) return;
     coverDisplayUrl.value = getGameCoverUrl(gameUid, Date.now());
+    invalidateLocalStorageCaches();
     dismissCoverEditor();
     emit("refresh");
   } catch (reason) {
