@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver_next"
-version = "1.0.44"
+version = "1.0.45"
 dependencies = [
  "hex",
  "image",
