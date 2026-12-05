@@ -614,6 +614,9 @@ async function watchTask(taskId: string, gameUid: string = props.game.gameUid) {
     taskProgress.value = task.progress;
     if (task.status === "success") {
       busy.value = false;
+      if (task.taskType === "launch_game") {
+        void taskFeed.refresh();
+      }
       await refresh();
       if (isCurrent()) emit("refresh");
       return;
@@ -1226,6 +1229,58 @@ watch(() => props.initialError, (value) => {
 
 watch(coverZoom, clampCoverPosition);
 
+const seenTerminalCloudSyncIds = new Set<string>();
+let cloudSyncTaskBaselineCaptured = false;
+
+function isTerminalTaskStatus(status: string): boolean {
+  return status === "success" || status === "failed" || status === "cancelled" || status === "interrupted";
+}
+
+function captureCloudSyncTaskBaseline(tasks: typeof taskFeed.tasks.value) {
+  for (const entry of tasks) {
+    if (
+      entry.gameUid === props.game.gameUid &&
+      (entry.taskType === "sync_cloud_save" || entry.taskType === "restore_cloud_save") &&
+      isTerminalTaskStatus(entry.status)
+    ) {
+      seenTerminalCloudSyncIds.add(entry.taskId);
+    }
+  }
+  cloudSyncTaskBaselineCaptured = true;
+}
+
+if (taskFeed.tasks.value.length > 0) {
+  captureCloudSyncTaskBaseline(taskFeed.tasks.value);
+}
+
+watch(taskFeed.tasks, (tasks) => {
+  if (detailListenersDisposed) return;
+  if (!cloudSyncTaskBaselineCaptured) {
+    captureCloudSyncTaskBaseline(tasks);
+    return;
+  }
+  let newlyCompletedCloudTask = false;
+  let newlySucceededCloudTask = false;
+  for (const entry of tasks) {
+    if (
+      entry.gameUid !== props.game.gameUid ||
+      (entry.taskType !== "sync_cloud_save" && entry.taskType !== "restore_cloud_save") ||
+      !isTerminalTaskStatus(entry.status)
+    ) {
+      continue;
+    }
+    if (seenTerminalCloudSyncIds.has(entry.taskId)) continue;
+    seenTerminalCloudSyncIds.add(entry.taskId);
+    newlyCompletedCloudTask = true;
+    if (entry.status === "success") newlySucceededCloudTask = true;
+  }
+  if (!newlyCompletedCloudTask) return;
+  invalidateCloudCaches();
+  void refresh(true).then(() => {
+    if (!detailListenersDisposed && newlySucceededCloudTask) emit("refresh");
+  });
+});
+
 function trackDetailTransfer(taskType: "package_game_body" | "sync_cloud_save", label: string) {
   const taskId = ref<string>();
   const submitting = ref(false);
@@ -1244,9 +1299,14 @@ function trackDetailTransfer(taskType: "package_game_body" | "sync_cloud_save", 
       failure.value = "";
       return;
     }
+    const finishedId = entry?.taskId ?? taskId.value;
     taskId.value = undefined;
     if (entry && entry.status !== "success") failure.value = entry.error || entry.message;
-    await refresh();
+    if (taskType === "sync_cloud_save") {
+      if (finishedId) seenTerminalCloudSyncIds.add(finishedId);
+      invalidateCloudCaches();
+    }
+    await refresh(true);
     if (!detailListenersDisposed && entry?.status === "success") emit("refresh");
   });
   if (task.value) taskId.value = task.value.taskId;
@@ -1287,7 +1347,11 @@ function handleDetailKeydown(event: KeyboardEvent) {
 onMounted(() => {
   window.addEventListener("keydown", handleDetailKeydown);
   void refresh(false);
-  void taskFeed.refresh();
+  void taskFeed.refresh().finally(() => {
+    if (!detailListenersDisposed && !cloudSyncTaskBaselineCaptured) {
+      captureCloudSyncTaskBaseline(taskFeed.tasks.value);
+    }
+  });
   void loadCover();
   void listen<{ captureId: string; gameUid: string }>("cover-capture-ready", (event) => {
     void handleCoverCaptureReady(event.payload);

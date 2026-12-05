@@ -195,7 +195,7 @@ let gamesLoadGeneration = 0;
 let storeLoadGeneration = 0;
 let cloudOperationGeneration = 0;
 let quickLaunchGeneration = 0;
-const quickLaunchPending = new Set<string>();
+const quickLaunchPending = ref<Set<string>>(new Set());
 let libraryRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 let libraryRefreshCheckTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1144,14 +1144,14 @@ async function confirmCloudSaveBeforeQuickLaunch(game: Game): Promise<boolean> {
 }
 
 async function quickLaunch(game: Game) {
-  if (appDisposed || quickLaunchPending.has(game.gameUid)) return;
+  if (appDisposed || quickLaunchPending.value.has(game.gameUid)) return;
   if (game.lifecycle !== "active") {
     openGame(game);
     return;
   }
   // 已在运行的游戏绝不再拉起第二个实例：后端最终也会拒绝，但先跳到详情页更符合
   // 预期 —— 那里能看到「运行中」和本次会话的提交进度。
-  quickLaunchPending.add(game.gameUid);
+  quickLaunchPending.value = new Set([...quickLaunchPending.value, game.gameUid]);
   const generation = ++quickLaunchGeneration;
   const sourcePage = activePage.value;
   const showResult = (failure = "") => {
@@ -1181,7 +1181,9 @@ async function quickLaunch(game: Game) {
       showResult(String(reason));
     }
   } finally {
-    quickLaunchPending.delete(game.gameUid);
+    const nextPending = new Set(quickLaunchPending.value);
+    nextPending.delete(game.gameUid);
+    quickLaunchPending.value = nextPending;
   }
 }
 
@@ -1675,12 +1677,12 @@ async function finishAddGame(completedGame?: Game) {
                         v-else
                         class="steam-card-play"
                         type="button"
-                        :disabled="runningGameUids.has(game.gameUid)"
+                        :disabled="runningGameUids.has(game.gameUid) || quickLaunchPending.has(game.gameUid)"
                         @click.stop="quickLaunch(game)"
                         @keyup.enter.stop
                       >
-                        <Play v-if="!runningGameUids.has(game.gameUid)" :size="12" />
-                        <span>{{ runningGameUids.has(game.gameUid) ? "运行中" : "启动" }}</span>
+                        <Play v-if="!runningGameUids.has(game.gameUid) && !quickLaunchPending.has(game.gameUid)" :size="12" />
+                        <span>{{ runningGameUids.has(game.gameUid) ? "运行中" : quickLaunchPending.has(game.gameUid) ? "启动中..." : "启动" }}</span>
                       </button>
                     </div>
                   </div>
@@ -1770,11 +1772,11 @@ async function finishAddGame(completedGame?: Game) {
         class="rail-context-item is-primary"
         type="button"
         role="menuitem"
-        :disabled="runningGameUids.has(railContextMenu.game.gameUid)"
+        :disabled="runningGameUids.has(railContextMenu.game.gameUid) || quickLaunchPending.has(railContextMenu.game.gameUid)"
         @click="quickLaunch(railContextMenu.game); closeRailContextMenu()"
       >
         <Play :size="14" />
-        <span>{{ runningGameUids.has(railContextMenu.game.gameUid) ? "正在运行" : "启动游戏" }}</span>
+        <span>{{ runningGameUids.has(railContextMenu.game.gameUid) ? "正在运行" : quickLaunchPending.has(railContextMenu.game.gameUid) ? "正在启动..." : "启动游戏" }}</span>
       </button>
       <button
         class="rail-context-item"

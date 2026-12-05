@@ -517,7 +517,12 @@ impl CloudSaveService {
         let remote_manifest = Self::remote_manifest_path(game_key)?;
         let upload_res = client.upload_file(&temp_file, &remote_manifest, None, |_, _| true);
         let _ = fs::remove_file(&temp_file);
-        upload_res.map(|_| ())
+        let uploaded = upload_res?;
+        if uploaded.fs_id > 0 && uploaded.size > 0 {
+            let cache_root = client.app_data_dir().join("cloud-save-manifest-cache");
+            manifest::save_cached_manifest(&cache_root, game_key, &uploaded, manifest);
+        }
+        Ok(())
     }
 
     pub fn delete_cloud_version(

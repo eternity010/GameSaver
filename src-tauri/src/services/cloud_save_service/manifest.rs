@@ -34,7 +34,7 @@ fn load_cached_manifest(
     }
 }
 
-fn save_cached_manifest(
+pub(super) fn save_cached_manifest(
     cache_root: &Path,
     game_key: &str,
     remote: &RemoteFile,
@@ -55,6 +55,7 @@ fn save_cached_manifest(
     let _ = crate::repositories::store_file::atomic_replace(&path, &bytes, "云端存档清单缓存");
 }
 
+#[cfg(test)]
 pub(super) fn read_manifest(
     game_key: &str,
     files: Option<Vec<RemoteFile>>,

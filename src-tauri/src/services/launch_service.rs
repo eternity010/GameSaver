@@ -475,6 +475,33 @@ fn finish_game_session(
     })
 }
 
+const LAUNCHER_HANDOFF_SESSION_WINDOW: Duration = Duration::from_secs(15);
+const LAUNCHER_HANDOFF_GRACE: Duration = Duration::from_secs(2);
+const NORMAL_EXIT_SETTLE_GRACE: Duration = Duration::from_millis(500);
+
+fn exit_settle_grace(session_elapsed: Duration, saw_child_processes: bool) -> Duration {
+    if !saw_child_processes && session_elapsed < LAUNCHER_HANDOFF_SESSION_WINDOW {
+        LAUNCHER_HANDOFF_GRACE
+    } else {
+        NORMAL_EXIT_SETTLE_GRACE
+    }
+}
+
+fn should_auto_sync_save(app_data_dir: Option<&Path>) -> bool {
+    let Some(dir) = app_data_dir else {
+        return false;
+    };
+    let auto_sync_enabled = crate::repositories::BaiduConfigRepository::load(dir)
+        .ok()
+        .flatten()
+        .map(|config| config.auto_sync_save)
+        .unwrap_or(true);
+    if !auto_sync_enabled {
+        return false;
+    }
+    crate::services::BaiduNetdiskClient::load_configured(dir).is_ok()
+}
+
 fn wait_for_game_session(
     root: &mut SessionRoot,
     managed_path: &Path,
@@ -486,6 +513,9 @@ fn wait_for_game_session(
     let mut tracked_handles: HashMap<u32, TrackedProcessHandle> = HashMap::new();
     let mut root_exited = false;
     let mut root_status: Option<ExitStatus> = None;
+    let session_started = Instant::now();
+    let mut saw_child_processes = false;
+    let mut empty_since: Option<Instant> = None;
     let mut last_scan = Instant::now();
 
     let refresh_processes =
@@ -571,11 +601,30 @@ fn wait_for_game_session(
         // Because TrackedProcessHandle keeps an open handle, Windows cannot recycle the PID.
         // Once is_alive() returns false, the handle is dropped (closing it), and pruned.
         tracked_handles.retain(|_, handle| handle.is_alive());
+        if !tracked_handles.is_empty() {
+            saw_child_processes = true;
+            empty_since = None;
+        }
 
         // Exit evaluation:
-        // When root process has exited and no non-ignored child/directory processes remain alive:
+        // When root process has exited and no non-ignored child/directory processes remain alive,
+        // wait briefly so thin launchers can hand off to the real game executable and exiting games
+        // finish flushing save handles before SaveRepository::commit runs.
         if root_exited && tracked_handles.is_empty() {
-            return Ok(GameSessionEnd::Exited(root_status));
+            let since = *empty_since.get_or_insert_with(Instant::now);
+            let grace = exit_settle_grace(session_started.elapsed(), saw_child_processes);
+            if since.elapsed() >= grace {
+                if let Err(error) = refresh_processes(&mut tracked_pids, &mut tracked_handles) {
+                    terminate_session(root, root_exited, &mut tracked_handles);
+                    return Err(error);
+                }
+                tracked_handles.retain(|_, handle| handle.is_alive());
+                if tracked_handles.is_empty() {
+                    return Ok(GameSessionEnd::Exited(root_status));
+                }
+                saw_child_processes = true;
+                empty_since = None;
+            }
         }
 
         thread::sleep(Duration::from_millis(500));
@@ -655,19 +704,19 @@ fn conclude_session(
             {
                 if let Some(version_id) = summary.get("versionId").and_then(|v| v.as_str()) {
                     let app_data_dir = app.path().app_data_dir().ok();
-                    let config = app_data_dir.as_deref().and_then(|dir| {
-                        crate::repositories::BaiduConfigRepository::load(dir)
-                            .ok()
-                            .flatten()
-                    });
-                    if config.map(|c| c.auto_sync_save).unwrap_or(true) {
-                        let _ =
+                    if should_auto_sync_save(app_data_dir.as_deref()) {
+                        if let Err(error) =
                             crate::commands::cloud_save_commands::start_upload_save_version_task(
                                 app.clone(),
                                 app.state::<AppState>(),
                                 game_uid.to_string(),
                                 version_id.to_string(),
-                            );
+                            )
+                        {
+                            crate::logging::warn(format!(
+                                "游戏退出后启动自动云存档同步失败：game_uid={game_uid} version_id={version_id} error={error}"
+                            ));
+                        }
                     }
                 }
             }
@@ -1188,5 +1237,41 @@ mod tests {
         );
         // 进程已被取消流程终止，这里只是回收它的退出状态。
         let _ = child.wait();
+    }
+
+    #[test]
+    fn auto_sync_save_skips_when_unconfigured_or_disabled() {
+        let dir = temp_root();
+        // 空目录（未配置/未授权百度网盘）：必须跳过，不能创建注定失败的上传任务
+        assert!(!super::should_auto_sync_save(Some(&dir)));
+        assert!(!super::should_auto_sync_save(None));
+
+        // 即使写入配置但无授权令牌，仍应跳过
+        let cfg = crate::repositories::BaiduConfig {
+            app_key: "key".into(),
+            secret_key: "secret".into(),
+            auto_upload_body: false,
+            auto_sync_save: true,
+            check_cloud_save_on_launch: true,
+            cloud_save_keep_limit: 10,
+        };
+        crate::repositories::BaiduConfigRepository::save(&dir, cfg).unwrap();
+        assert!(!super::should_auto_sync_save(Some(&dir)));
+    }
+
+    #[test]
+    fn exit_settle_grace_gives_launcher_handoff_window_only_for_short_childless_sessions() {
+        assert_eq!(
+            super::exit_settle_grace(Duration::from_secs(3), false),
+            super::LAUNCHER_HANDOFF_GRACE
+        );
+        assert_eq!(
+            super::exit_settle_grace(Duration::from_secs(3), true),
+            super::NORMAL_EXIT_SETTLE_GRACE
+        );
+        assert_eq!(
+            super::exit_settle_grace(Duration::from_secs(60), false),
+            super::NORMAL_EXIT_SETTLE_GRACE
+        );
     }
 }

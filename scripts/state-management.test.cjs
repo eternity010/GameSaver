@@ -230,6 +230,42 @@ async function overviewChecks() {
     assert.equal(toasts[0].opts.kind, "warning");
     detail.dispose();
   });
+  await check("detail page catches fast-completing auto cloud save sync and invalidates cloud cache", async () => {
+    const tasksRef = vue.ref([
+      { taskId: "old-sync", gameUid: gameA.gameUid, taskType: "sync_cloud_save", status: "success" },
+    ]);
+    let cloudInvalidations = 0;
+    let overviewCalls = 0;
+    const emitted = [];
+    const detail = load("src/components/GameDetailPage.vue", ["cloudSaveStatus"], {
+      defineProps: () => ({ game: { ...gameA, saveProfileId: "profile-a" } }),
+      defineEmits: () => (...event) => emitted.push(event),
+      useTaskFeed: () => ({ tasks: tasksRef, loading: vue.ref(false), error: vue.ref(""), refresh: async () => {}, release() {} }),
+      invalidateCloudCaches: () => { cloudInvalidations++; },
+      getBaiduStatus: async () => ({ authorized: true, expired: false }),
+      getBaiduConfig: async () => ({ configured: true, autoSyncSave: true, checkCloudSaveOnLaunch: false }),
+      getGameDetailView: async () => ({ precheck: { canLaunch: true }, versions: [], runtime: null, bodyVersions: [], saveProfile: null }),
+      getCloudSaveOverview: async () => {
+        overviewCalls++;
+        return { status: { syncState: "synced" }, versions: [] };
+      },
+    });
+    await flush();
+    assert.equal(cloudInvalidations, 0);
+    assert.equal(overviewCalls, 0);
+
+    // 模拟自动云同步在 80ms 防抖窗口内直接以 success 出现（从未被看到过 running）
+    tasksRef.value = [
+      { taskId: "fast-auto-sync", gameUid: gameA.gameUid, taskType: "sync_cloud_save", status: "success" },
+      ...tasksRef.value,
+    ];
+    await flush();
+    assert.equal(cloudInvalidations, 1);
+    assert.equal(overviewCalls, 1);
+    assert.equal(detail.cloudSaveStatus.value.syncState, "synced");
+    assert.ok(emitted.some(e => e[0] === "refresh"));
+    detail.dispose();
+  });
 }
 
 async function cloudOperationChecks() {
