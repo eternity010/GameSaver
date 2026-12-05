@@ -1040,6 +1040,7 @@ pub fn update_save_profile_keep_versions(
             *store = candidate;
             (updated_profile, pruned)
         };
+        crate::events::library_changed(&state);
         // 版本清单已落盘，此时回收旧对象才安全（顺序不可颠倒，见
         // SaveRepository::prune_game_save_versions）；放在守卫块之外，顺带让 store 锁早于
         // GC 的全盘扫描释放。
@@ -1093,6 +1094,8 @@ pub fn rebind_save_scope(
 
         GameRepository::persist(&app, &candidate)?;
         *store = candidate;
+        drop(store);
+        crate::events::library_changed(&state);
         crate::logging::info(format!(
             "存档保护范围已更新：game_uid={game_uid} profile_id={}",
             updated_profile.profile_id

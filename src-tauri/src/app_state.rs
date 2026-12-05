@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
 };
@@ -33,6 +33,8 @@ pub struct AppState {
     pub(crate) cloud_store_cache: crate::services::cloud_store_cache::CloudStoreCache,
     /// 用户是否已确认在游戏或后台任务未结束时退出。
     exit_confirmed: AtomicBool,
+    /// 游戏库数据提交代次，每次 `AppStore` 变更提交递增，随 `library-changed` 广播给前端。
+    library_revision: AtomicU64,
     /// 应用级事件推送器，setup 阶段注入（见 [`EventEmitter`]）。
     ///
     /// 放在 `AppState` 而不是全局静态量里，是为了让服务层在被注入 `&AppState`
@@ -62,6 +64,7 @@ impl AppState {
             cloud_account_sync: Mutex::new(false),
             cloud_store_cache: Default::default(),
             exit_confirmed: AtomicBool::new(false),
+            library_revision: AtomicU64::new(0),
             event_emitter: Mutex::new(None),
         }
     }
@@ -82,14 +85,22 @@ impl AppState {
         &self,
         mutate: impl FnOnce(&mut AppStore) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut guard = self
-            .store
-            .lock()
-            .map_err(|_| "锁定 GameSaver 数据失败".to_string())?;
-        let mut candidate = guard.clone();
-        let value = mutate(&mut candidate)?;
-        *guard = candidate;
+        let value = {
+            let mut guard = self
+                .store
+                .lock()
+                .map_err(|_| "锁定 GameSaver 数据失败".to_string())?;
+            let mut candidate = guard.clone();
+            let value = mutate(&mut candidate)?;
+            *guard = candidate;
+            value
+        };
+        crate::events::library_changed(self);
         Ok(value)
+    }
+
+    pub(crate) fn bump_library_revision(&self) -> u64 {
+        self.library_revision.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// 「该游戏有独占操作在进行」的共用 key。
@@ -933,6 +944,42 @@ mod tests {
             })
             .expect("with_store_mut should succeed");
         assert!(state.store.try_lock().is_ok(), "闭包结束后必须释放锁");
+    }
+
+    #[test]
+    fn with_store_mut_emits_library_changed_only_after_commit() {
+        let state = test_state();
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let sink = events.clone();
+        state.attach_event_emitter(Box::new(move |event, payload| {
+            sink.lock().unwrap().push((event.to_string(), payload));
+        }));
+
+        let _ = state.with_store_mut::<()>(|_| Err("failed".into()));
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "提交失败时不得广播 library-changed"
+        );
+
+        state
+            .with_store_mut(|store| {
+                store.games.push(sample_game("C"));
+                Ok(())
+            })
+            .unwrap();
+        state
+            .with_store_mut(|store| {
+                store.games.push(sample_game("D"));
+                Ok(())
+            })
+            .unwrap();
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, crate::events::LIBRARY_CHANGED);
+        assert_eq!(recorded[0].1["revision"], serde_json::json!(1));
+        assert_eq!(recorded[1].0, crate::events::LIBRARY_CHANGED);
+        assert_eq!(recorded[1].1["revision"], serde_json::json!(2));
     }
 
     #[test]

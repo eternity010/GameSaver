@@ -6,7 +6,7 @@ import { clearCloudGameCoverCache, confirmAction, confirmAppExit, deleteRemoteBo
 import type { AppTask, ElevationStatus } from "./api";
 import type { CloudGamePage, CloudGameSummary, CloudGameVersion } from "./api";
 import { gameStatusLabel, needsStoreUpload, type Game } from "./domain/game";
-import { taskPolicyOf, useTaskFeed } from "./taskFeed";
+import { subscribeTaskChanged, taskPolicyOf, useTaskFeed } from "./taskFeed";
 import { invalidateCloudCaches, invalidateLocalStorageCaches } from "./cacheControl";
 import { useToasts } from "./toast";
 import AddGameWizard from "./components/AddGameWizard.vue";
@@ -181,10 +181,14 @@ const unsyncedGameUids = computed(
 );
 const syncAttentionCount = computed(() => unsyncedSyncTasks.value.length);
 let cloudInstallTimer: ReturnType<typeof setTimeout> | undefined;
+let cloudEventWakeTimer: ReturnType<typeof setTimeout> | undefined;
+let cloudOperationWake: (() => void) | undefined;
+let stopCloudTaskSubscription: (() => void) | undefined;
 let cloudFeedbackTimer: ReturnType<typeof setTimeout> | undefined;
 let stopCoverCaptureRoute: UnlistenFn | undefined;
 let stopExitGuard: UnlistenFn | undefined;
 let stopStoreInvalidation: UnlistenFn | undefined;
+let stopLibraryChanged: UnlistenFn | undefined;
 let appDisposed = false;
 let exitPromptOpen = false;
 let gamesLoadGeneration = 0;
@@ -420,6 +424,13 @@ function scheduleLibraryRefresh() {
     libraryRefreshTimer = undefined;
     void loadGames(true);
   }, 120);
+}
+
+function handleLibraryChanged() {
+  if (appDisposed) return;
+  invalidateLocalStorageCaches();
+  gamesLoadedAt = 0;
+  scheduleLibraryRefresh();
 }
 
 function scheduleLibraryRefreshCheck() {
@@ -730,6 +741,23 @@ onMounted(() => {
   }).catch((reason) => {
     console.error("监听商店缓存变更失败", reason);
   });
+  void listen<{ revision?: number }>("library-changed", () => {
+    handleLibraryChanged();
+  }).then((unlisten) => {
+    if (appDisposed) unlisten();
+    else stopLibraryChanged = unlisten;
+  }).catch((reason) => {
+    console.error("监听游戏库变更事件失败", reason);
+  });
+  stopCloudTaskSubscription = subscribeTaskChanged((payload) => {
+    if (appDisposed || !cloudOperationTaskId.value || !cloudOperationWake) return;
+    if (payload.taskId && payload.taskId !== cloudOperationTaskId.value) return;
+    if (cloudEventWakeTimer) clearTimeout(cloudEventWakeTimer);
+    cloudEventWakeTimer = setTimeout(() => {
+      cloudEventWakeTimer = undefined;
+      cloudOperationWake?.();
+    }, 60);
+  });
   void loadGames().finally(scheduleLibraryRefreshCheck);
   void loadElevationStatus();
   void listen<{ captureId: string; gameUid: string }>("cover-capture-ready", async (event) => {
@@ -773,6 +801,9 @@ onUnmounted(() => {
   stopCoverCaptureRoute?.();
   stopExitGuard?.();
   stopStoreInvalidation?.();
+  stopLibraryChanged?.();
+  stopCloudTaskSubscription?.();
+  stopCloudTaskSubscription = undefined;
   taskFeed.release();
   endCloudOperation();
   if (storeSearchTimer) clearTimeout(storeSearchTimer);
@@ -1126,6 +1157,9 @@ function endCloudOperation(generation = cloudOperationGeneration) {
   cloudOperationGeneration++;
   if (cloudInstallTimer) clearTimeout(cloudInstallTimer);
   cloudInstallTimer = undefined;
+  if (cloudEventWakeTimer) clearTimeout(cloudEventWakeTimer);
+  cloudEventWakeTimer = undefined;
+  cloudOperationWake = undefined;
   cloudOperationTaskId.value = "";
   cloudInstallUid.value = "";
   cloudInstallProgress.value = 0;
@@ -1226,6 +1260,11 @@ async function deleteCloudVersion(cloudGame: CloudGameSummary, version: CloudGam
 
 async function watchCloudDeletion(taskId: string, cloudGame: CloudGameSummary, generation = cloudOperationGeneration) {
   if (!cloudOperationIsCurrent(generation, taskId)) return;
+  if (cloudInstallTimer) {
+    clearTimeout(cloudInstallTimer);
+    cloudInstallTimer = undefined;
+  }
+  cloudOperationWake = () => void watchCloudDeletion(taskId, cloudGame, generation);
   let task: AppTask;
   try {
     task = await getTask(taskId);
@@ -1266,6 +1305,11 @@ function formatBytes(bytes: number): string {
 
 async function watchCloudInstall(taskId: string, cloudGame: CloudGameSummary, generation = cloudOperationGeneration) {
   if (!cloudOperationIsCurrent(generation, taskId)) return;
+  if (cloudInstallTimer) {
+    clearTimeout(cloudInstallTimer);
+    cloudInstallTimer = undefined;
+  }
+  cloudOperationWake = () => void watchCloudInstall(taskId, cloudGame, generation);
   let task: AppTask;
   try {
     task = await getTask(taskId);

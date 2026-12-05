@@ -5,11 +5,11 @@ import {
   confirmAction,
   deleteGameBodyPackage,
   getLibraryStorageOverview,
-  getTask,
   listGameBodyVersions,
   openPathInExplorer,
   type LibraryStorageOverview,
 } from "../api";
+import { waitForTaskCompletion } from "../taskFeed";
 import {
   getCachedStorageOverview,
   getStorageCacheEpoch,
@@ -144,18 +144,13 @@ async function openFolder(rawPath: string) {
 }
 
 async function waitForDeleteTask(taskId: string): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (!disposed && Date.now() < deadline) {
-    const task = await getTask(taskId);
-    if (task.status === "success") return;
-    if (task.status === "failed" || task.status === "cancelled" || task.status === "interrupted") {
-      throw new Error(task.error || task.message || "删除本地 ZIP 失败");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 180));
-  }
-  if (!disposed) {
-    throw new Error("等待删除本地 ZIP 超时，请在下载与传输中心查看进度");
-  }
+  const task = await waitForTaskCompletion(taskId, {
+    timeoutMs: 30_000,
+    fallbackMs: 2000,
+    isDisposed: () => disposed,
+  });
+  if (task.status === "success") return;
+  throw new Error(task.error || task.message || "删除本地 ZIP 失败");
 }
 
 async function cleanupLocalPackages(row: { gameUid: string; displayName: string; packageBytes: number }) {

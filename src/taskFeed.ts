@@ -1,6 +1,6 @@
 import { ref, type Ref } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { listTasks, type AppTask, type TaskCategory } from "./api";
+import { getTask, listTasks, type AppTask, type TaskCategory } from "./api";
 
 /**
  * 任务分类的呈现策略——**全应用唯一**的一张表。
@@ -126,6 +126,14 @@ const EVENT_DEBOUNCE_MS = 80;
 const ACTIVE_FALLBACK_MS = 2000;
 const IDLE_FALLBACK_MS = 10000;
 
+export interface TaskChangedEventPayload {
+  taskId?: string;
+  kind?: string;
+  gameUid?: string | null;
+}
+
+const taskChangedListeners = new Set<(payload: TaskChangedEventPayload) => void>();
+
 let subscribers = 0;
 let loadGeneration = 0;
 let inflight: Promise<void> | undefined;
@@ -193,12 +201,29 @@ function scheduleEventRefresh() {
   debounceTimer = setTimeout(() => void refresh(), EVENT_DEBOUNCE_MS);
 }
 
+function cleanupListenerIfUnused() {
+  if (subscribers > 0 || taskChangedListeners.size > 0) return;
+  stopListening?.();
+  stopListening = undefined;
+}
+
 async function startListening() {
   if (listening || stopListening) return;
+  if (subscribers === 0 && taskChangedListeners.size === 0) return;
   listening = true;
   try {
-    const unlisten = await listen(TASK_CHANGED_EVENT, () => scheduleEventRefresh());
-    if (subscribers === 0) unlisten();
+    const unlisten = await listen<TaskChangedEventPayload>(TASK_CHANGED_EVENT, (event) => {
+      if (subscribers > 0) scheduleEventRefresh();
+      const payload = event?.payload ?? {};
+      for (const listener of [...taskChangedListeners]) {
+        try {
+          listener(payload);
+        } catch (reason) {
+          console.error("处理 task-changed 监听回调失败", reason);
+        }
+      }
+    });
+    if (subscribers === 0 && taskChangedListeners.size === 0) unlisten();
     else stopListening = unlisten;
   } catch (reason) {
     console.error("监听任务变更事件失败，将只依赖兜底轮询", reason);
@@ -207,14 +232,138 @@ async function startListening() {
   }
 }
 
+/**
+ * 复用全应用唯一的 `task-changed` Tauri 事件监听器，按需通知关心单任务的组件。
+ */
+export function subscribeTaskChanged(
+  handler: (payload: TaskChangedEventPayload) => void,
+): () => void {
+  taskChangedListeners.add(handler);
+  void startListening();
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    taskChangedListeners.delete(handler);
+    cleanupListenerIfUnused();
+  };
+}
+
+/**
+ * 事件驱动等待单个后台任务进入终态（`task-changed` 即时唤醒 + 低频兜底轮询）。
+ */
+export function waitForTaskCompletion(
+  taskId: string,
+  options?: {
+    timeoutMs?: number;
+    fallbackMs?: number;
+    isDisposed?: () => boolean;
+  },
+): Promise<AppTask> {
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const fallbackMs = options?.fallbackMs ?? 2000;
+  const isDisposed = options?.isDisposed ?? (() => false);
+
+  return new Promise<AppTask>((resolve, reject) => {
+    let settled = false;
+    let checking = false;
+    let pendingRecheck = false;
+    let debounceTimerId: ReturnType<typeof setTimeout> | undefined;
+    let fallbackTimerId: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimerId: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+
+    const cleanup = () => {
+      settled = true;
+      if (debounceTimerId) clearTimeout(debounceTimerId);
+      if (fallbackTimerId) clearTimeout(fallbackTimerId);
+      if (timeoutTimerId) clearTimeout(timeoutTimerId);
+      debounceTimerId = undefined;
+      fallbackTimerId = undefined;
+      timeoutTimerId = undefined;
+      unsubscribe?.();
+      unsubscribe = undefined;
+    };
+
+    const scheduleFallbackCheck = () => {
+      if (settled || isDisposed()) return;
+      if (fallbackTimerId) clearTimeout(fallbackTimerId);
+      fallbackTimerId = setTimeout(() => {
+        fallbackTimerId = undefined;
+        void checkNow();
+      }, fallbackMs);
+    };
+
+    const checkNow = async () => {
+      if (settled) return;
+      if (isDisposed()) {
+        cleanup();
+        reject(new Error("等待任务已取消"));
+        return;
+      }
+      if (checking) {
+        pendingRecheck = true;
+        return;
+      }
+      checking = true;
+      try {
+        do {
+          pendingRecheck = false;
+          const task = await getTask(taskId);
+          if (settled) return;
+          if (isDisposed()) {
+            cleanup();
+            reject(new Error("等待任务已取消"));
+            return;
+          }
+          if (task.status !== "pending" && task.status !== "running") {
+            cleanup();
+            resolve(task);
+            return;
+          }
+        } while (pendingRecheck && !settled);
+        scheduleFallbackCheck();
+      } catch (reason) {
+        if (settled) return;
+        if (String(reason).includes("task not found")) {
+          cleanup();
+          reject(reason);
+          return;
+        }
+        scheduleFallbackCheck();
+      } finally {
+        checking = false;
+      }
+    };
+
+    unsubscribe = subscribeTaskChanged((payload) => {
+      if (settled || (payload.taskId && payload.taskId !== taskId)) return;
+      if (debounceTimerId) clearTimeout(debounceTimerId);
+      debounceTimerId = setTimeout(() => {
+        debounceTimerId = undefined;
+        void checkNow();
+      }, 40);
+    });
+
+    if (timeoutMs > 0) {
+      timeoutTimerId = setTimeout(() => {
+        if (settled) return;
+        cleanup();
+        reject(new Error("等待任务完成超时，请在下载与传输中心查看进度"));
+      }, timeoutMs);
+    }
+
+    void checkNow();
+  });
+}
+
 function release() {
   subscribers = Math.max(0, subscribers - 1);
   if (subscribers > 0) return;
   loadGeneration++;
   refreshRequested = false;
   inflight = undefined;
-  stopListening?.();
-  stopListening = undefined;
+  cleanupListenerIfUnused();
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = undefined;
   if (fallbackTimer) clearTimeout(fallbackTimer);

@@ -154,6 +154,7 @@ pub fn start_add_game_task(
                     GameRepository::persist(&app_handle, &candidate)?;
                     *store = candidate;
                     drop(store);
+                    crate::events::library_changed(&state);
                     if let Err(error) = AddGameService::complete_copy(&games_root, &game_uid) {
                         crate::logging::error(format!(
                             "游戏已登记，添加事务将在启动时收尾：{error}"

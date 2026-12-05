@@ -21,6 +21,15 @@ pub const TASK_CHANGED: &str = "task-changed";
 /// 某个游戏的运行时状态发生变化（开始运行 / 状态推进 / 结束）。
 pub const RUNTIME_CHANGED: &str = "runtime-changed";
 
+/// 游戏库持久化数据（游戏列表、封面、本体版本、存档配置或保存版本）已提交变更。
+pub const LIBRARY_CHANGED: &str = "library-changed";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryChangedPayload {
+    pub revision: u64,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskChangedPayload {
@@ -74,4 +83,10 @@ pub fn runtime_changed(state: &AppState, game_uid: &str) {
         },
     };
     state.broadcast(RUNTIME_CHANGED, payload);
+}
+
+/// 广播游戏库数据变更。必须在释放 `state.store` 锁之后调用，避免回调竞态。
+pub fn library_changed(state: &AppState) {
+    let revision = state.bump_library_revision();
+    state.broadcast(LIBRARY_CHANGED, LibraryChangedPayload { revision });
 }

@@ -246,6 +246,7 @@ pub(crate) fn run_update(
     });
     *guard = candidate;
     drop(guard);
+    crate::events::library_changed(&app.state::<AppState>());
     if let Some(version) = pending_protected.as_ref() {
         crate::repositories::release_pending_objects(version);
     }

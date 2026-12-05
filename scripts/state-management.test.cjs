@@ -58,6 +58,7 @@ function load(relative, exposed, replacements = {}) {
       dismissToast() {},
       invalidateLocalStorageCaches() {},
       invalidateCloudCaches() {},
+      subscribeTaskChanged: () => () => {},
     } : {}),
     openPathInExplorer: async () => {},
     renameGame: async (_, displayName) => ({ ...gameA, displayName }),
@@ -138,6 +139,31 @@ async function taskFeedChecks() {
     await flush();
     assert.equal(calls, 2);
     stop(); subscription.release(); feed.dispose();
+  });
+  await check("waitForTaskCompletion wakes immediately on matching task-changed without waiting for fallback", async () => {
+    let emitTaskEvent;
+    let status = "running";
+    let reads = 0;
+    const feed = load("src/taskFeed.ts", ["waitForTaskCompletion"], {
+      listen: async (_, callback) => { emitTaskEvent = callback; return () => {}; },
+      getTask: async (id) => { reads++; return { taskId: id, status, progress: status === "success" ? 100 : 20, message: "ok" }; },
+    });
+    const waiting = feed.waitForTaskCompletion("task-zip-1", { fallbackMs: 2000, timeoutMs: 10000 });
+    await flush();
+    assert.equal(reads, 1);
+    assert.ok(feed.clock.delays().includes(2000));
+    status = "success";
+    emitTaskEvent({ payload: { taskId: "other-task" } });
+    feed.clock.fire(40);
+    await flush();
+    assert.equal(reads, 1);
+    emitTaskEvent({ payload: { taskId: "task-zip-1" } });
+    feed.clock.fire(40);
+    const finished = await waiting;
+    assert.equal(finished.status, "success");
+    assert.equal(reads, 2);
+    assert.equal(feed.clock.delays().length, 0);
+    feed.dispose();
   });
 }
 
@@ -457,6 +483,30 @@ async function navigationChecks() {
 
     app.handleStoreInvalidated({ reset: true });
     assert.equal(cloudInvalidations, 2);
+    app.dispose();
+  });
+  await check("library-changed event invalidates local caches and forces a debounced library refresh", async () => {
+    let loads = 0;
+    let localInvalidations = 0;
+    let latest = [gameA];
+    const app = load("src/App.vue", ["loadGames", "games", "handleLibraryChanged"], {
+      listGames: async () => { loads++; return latest; },
+      invalidateLocalStorageCaches: () => { localInvalidations++; },
+    });
+    await app.loadGames(true);
+    assert.equal(loads, 1);
+    // 30s TTL 内普通 loadGames 不重拉
+    await app.loadGames(false);
+    assert.equal(loads, 1);
+    // 后端广播 library-changed 后，防抖合并为一次强制刷新并联动失效本地存储缓存
+    latest = [gameA, gameB];
+    app.handleLibraryChanged();
+    app.handleLibraryChanged();
+    assert.equal(localInvalidations, 2);
+    app.clock.fire(120);
+    await flush();
+    assert.equal(loads, 2);
+    assert.equal(app.games.value.length, 2);
     app.dispose();
   });
 }

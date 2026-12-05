@@ -21,6 +21,7 @@ import {
   type AppTask,
 } from "../api";
 import { createDefaultSaveScope, type Game, type SaveCandidateEvidenceLevel, type SaveLearningResult, type SaveLearningSession, type SaveRootType, type SaveScope } from "../domain/game";
+import { subscribeTaskChanged } from "../taskFeed";
 
 type WizardPhase = "form" | "copying" | "ready" | "capturing" | "analyzing" | "review" | "done" | "discarding";
 
@@ -72,6 +73,10 @@ const newPatternByScope = ref<Record<number, string>>({});
 // 它们不会被自动纳入保护范围——毕竟只是启发式判断，误收别人的存档比漏收更难收拾。
 const proposedByScope = ref<Record<string, string[]>>({});
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let taskEventDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+let stopTaskEventSubscription: (() => void) | undefined;
+let activeTaskWake: (() => void) | undefined;
+let taskCheckInFlight = false;
 let disposed = false;
 
 const isBusy = computed(() => resuming.value || confirming.value || !!taskId.value || phase.value === "copying" || phase.value === "analyzing" || phase.value === "discarding");
@@ -236,6 +241,9 @@ async function chooseExecutable() {
 function stopPolling() {
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = undefined;
+  if (taskEventDebounceTimer) clearTimeout(taskEventDebounceTimer);
+  taskEventDebounceTimer = undefined;
+  activeTaskWake = undefined;
 }
 
 function handleTaskFailure(task: AppTask, cancelledMessage: string, failedMessage: string) {
@@ -250,7 +258,14 @@ function handleTaskFailure(task: AppTask, cancelledMessage: string, failedMessag
 
 async function watchTask(onSuccess: (task: AppTask) => Promise<void>, cancelledMessage: string, failedMessage: string, onFailure?: (task: AppTask) => Promise<void>) {
   const watchedTaskId = taskId.value;
-  if (!watchedTaskId || disposed) return;
+  if (!watchedTaskId || disposed || taskCheckInFlight) return;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = undefined;
+  }
+  const rerun = () => void watchTask(onSuccess, cancelledMessage, failedMessage, onFailure);
+  activeTaskWake = rerun;
+  taskCheckInFlight = true;
   try {
     const task = await getTask(watchedTaskId);
     if (disposed || taskId.value !== watchedTaskId) return;
@@ -270,12 +285,15 @@ async function watchTask(onSuccess: (task: AppTask) => Promise<void>, cancelledM
       if (onFailure) await onFailure(task);
       return;
     }
-    pollTimer = setTimeout(() => void watchTask(onSuccess, cancelledMessage, failedMessage, onFailure), 350);
+    // 正常由 `task-changed` 即时唤醒，2500ms 定时器仅作兜底
+    pollTimer = setTimeout(rerun, 2500);
   } catch (reason) {
     if (disposed || taskId.value !== watchedTaskId) return;
-    stopPolling();
+    if (pollTimer) clearTimeout(pollTimer);
     error.value = `读取任务状态暂时失败，正在重新连接：${String(reason)}`;
-    pollTimer = setTimeout(() => void watchTask(onSuccess, cancelledMessage, failedMessage, onFailure), 1200);
+    pollTimer = setTimeout(rerun, 1200);
+  } finally {
+    taskCheckInFlight = false;
   }
 }
 
@@ -752,8 +770,24 @@ async function abandonPendingGame() {
   }
 }
 
-onMounted(resumeSetup);
-onUnmounted(() => { disposed = true; stopPolling(); });
+onMounted(() => {
+  stopTaskEventSubscription = subscribeTaskChanged((payload) => {
+    if (disposed || !taskId.value || !activeTaskWake) return;
+    if (payload.taskId && payload.taskId !== taskId.value) return;
+    if (taskEventDebounceTimer) clearTimeout(taskEventDebounceTimer);
+    taskEventDebounceTimer = setTimeout(() => {
+      taskEventDebounceTimer = undefined;
+      activeTaskWake?.();
+    }, 60);
+  });
+  void resumeSetup();
+});
+onUnmounted(() => {
+  disposed = true;
+  stopPolling();
+  stopTaskEventSubscription?.();
+  stopTaskEventSubscription = undefined;
+});
 </script>
 
 <template>
