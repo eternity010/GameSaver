@@ -79,7 +79,10 @@ impl SaveRepository {
                     HashMap::new();
                 for entry in version.files.iter() {
                     index
-                        .entry((entry.root_type, normalize_relative(&entry.relative_path)))
+                        .entry((
+                            effective_entry_root_type(entry),
+                            normalize_relative(&entry.relative_path),
+                        ))
                         .or_default()
                         .push(entry);
                 }
@@ -1077,7 +1080,7 @@ fn deleted_entry_scope<'a>(
     let Some(recorded) = entry.root_path.as_deref() else {
         return unique_deleted_scope(&candidates, relative);
     };
-    let Some(identity) = portable_save_root(entry.root_type, recorded, None) else {
+    let Some(identity) = portable_save_root(effective_entry_root_type(entry), recorded, None) else {
         return Ok(None);
     };
     let portable = candidates.iter().copied()
@@ -1537,8 +1540,15 @@ fn scope_matches_recorded_root(profile: &SaveProfile, scope: &SaveScope, entry: 
     })
 }
 
+fn effective_entry_root_type(entry: &SaveFileEntry) -> SaveRootType {
+    match entry.root_path.as_deref() {
+        Some(path) => crate::domain::repair_legacy_root_type(entry.root_type, path, None),
+        None => entry.root_type,
+    }
+}
+
 fn scope_matches_entry_location(scope: &SaveScope, entry: &SaveFileEntry, relative: &str) -> bool {
-    scope.root_type == entry.root_type && scope_includes_relative(relative, scope)
+    scope.root_type == effective_entry_root_type(entry) && scope_includes_relative(relative, scope)
 }
 
 fn scope_matches_entry_loose(scope: &SaveScope, entry: &SaveFileEntry, relative: &str) -> bool {
@@ -1549,11 +1559,12 @@ fn recorded_restore_scopes<'a>(
     profile: &'a SaveProfile,
     entry: &SaveFileEntry,
 ) -> Vec<&'a SaveScope> {
+    let entry_type = effective_entry_root_type(entry);
     profile
         .scopes
         .iter()
         .filter(|scope| {
-            scope.root_type == entry.root_type && scope_matches_recorded_root(profile, scope, entry)
+            scope.root_type == entry_type && scope_matches_recorded_root(profile, scope, entry)
         })
         .collect()
 }
@@ -1691,13 +1702,14 @@ pub(crate) fn find_scope_for_read<'a>(
     profile: &'a SaveProfile,
     entry: &SaveFileEntry,
 ) -> Result<&'a SaveScope, String> {
+    let entry_type = effective_entry_root_type(entry);
     let candidates: Vec<&SaveScope> = profile
         .scopes
         .iter()
-        .filter(|scope| scope.root_type == entry.root_type)
+        .filter(|scope| scope.root_type == entry_type)
         .collect();
     if candidates.is_empty() {
-        return Err(format!("未找到匹配的作用域：{:?}", entry.root_type));
+        return Err(format!("未找到匹配的作用域：{entry_type:?}"));
     }
     pick_scope_by_root_path(profile, &candidates, entry).ok_or_else(|| {
         format!(
@@ -1827,7 +1839,7 @@ fn known_save_paths<'a>(versions: impl Iterator<Item = &'a SaveVersion>) -> Know
     for entry in versions.flat_map(|version| &version.files) {
         if let Some(root) = &entry.root_path {
             paths
-                .entry((entry.root_type, normalize_path(root)))
+                .entry((effective_entry_root_type(entry), normalize_path(root)))
                 .or_default()
                 .insert(normalize_relative(&entry.relative_path));
         }
@@ -2444,7 +2456,7 @@ fn same_entry_location(left: &SaveFileEntry, right: &SaveFileEntry) -> bool {
 }
 
 fn collected_matches_entry(file: &CollectedFile, entry: &SaveFileEntry) -> bool {
-    file.root_type == entry.root_type
+    file.root_type == effective_entry_root_type(entry)
         && normalize_relative(&file.relative_path) == normalize_relative(&entry.relative_path)
         && (entry.root_path.is_none()
             || entry.root_path.as_deref().is_some_and(|path| {
@@ -5302,5 +5314,60 @@ mod tests {
             b"NEW SAVE",
             "目标版本里的文件应当正常就位"
         );
+    }
+
+    #[test]
+    fn restore_matches_legacy_misclassified_custom_and_local_app_data_locallow_entries() {
+        let workspace = crate::test_support::TempWorkspace::new("restore-legacy-locallow-compat");
+        let objects_root = workspace.join("objects");
+        let target_root = workspace.join("target_locallow");
+        std::fs::create_dir_all(&target_root).unwrap();
+
+        let hash_custom = write_test_object(&objects_root, b"FROM CUSTOM");
+        let hash_local = write_test_object(&objects_root, b"FROM LOCALAPPDATA");
+        let game = restore_game("g-legacy");
+        let mut scope = SaveScope::new_manual(target_root.to_string_lossy().to_string());
+        scope.root_type = SaveRootType::LocalLow;
+        let profile = SaveProfile::new(
+            "g-legacy".to_string(),
+            "hash".to_string(),
+            vec![scope],
+            100,
+            "0".to_string(),
+        );
+        // 模拟旧云端存档快照：entry.root_type 仍是历史错标的 Custom / LocalAppData，
+        // 但 root_path 来自另一台机器的 AppData\LocalLow。
+        let version = SaveVersion {
+            version_id: "v-cloud-legacy".to_string(),
+            game_uid: "g-legacy".to_string(),
+            created_at: "100".to_string(),
+            files: vec![
+                SaveFileEntry {
+                    root_type: SaveRootType::Custom,
+                    root_path: Some(r"C:\Users\OldMachine\AppData\LocalLow\Studio\Title".to_string()),
+                    relative_path: "slot1.sav".to_string(),
+                    object_hash: Some(hash_custom),
+                    size: 11,
+                    deleted: false,
+                    mtime_ms: None,
+                },
+                SaveFileEntry {
+                    root_type: SaveRootType::LocalAppData,
+                    root_path: Some(r"C:\Users\OldMachine\AppData\LocalLow\Studio\Title".to_string()),
+                    relative_path: "slot2.sav".to_string(),
+                    object_hash: Some(hash_local),
+                    size: 17,
+                    deleted: false,
+                    mtime_ms: None,
+                },
+            ],
+            total_bytes: 28,
+        };
+
+        let receipt = restore_expecting_success(&objects_root, &game, &profile, &version);
+        SaveRepository::finalize_restore(receipt, &mut AppStore::default());
+
+        assert_eq!(std::fs::read(target_root.join("slot1.sav")).unwrap(), b"FROM CUSTOM");
+        assert_eq!(std::fs::read(target_root.join("slot2.sav")).unwrap(), b"FROM LOCALAPPDATA");
     }
 }

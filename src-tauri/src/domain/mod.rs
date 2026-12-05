@@ -21,8 +21,9 @@ pub use learning::{
 };
 pub use path_safety::is_safe_path_segment;
 pub use save_profile::{
-    detection_evidence_for, SaveProfile, SaveRootType, SaveScope, UnknownFilePolicy,
-    DEFAULT_EXCLUDE_DIRECTORIES, DEFAULT_EXCLUDE_PATTERNS, DEFAULT_MAX_FILE_BYTES,
+    detection_evidence_for, repair_legacy_root_type, SaveProfile, SaveRootType, SaveScope,
+    UnknownFilePolicy, DEFAULT_EXCLUDE_DIRECTORIES, DEFAULT_EXCLUDE_PATTERNS,
+    DEFAULT_MAX_FILE_BYTES,
 };
 pub use save_version::{SaveFileEntry, SaveVersion};
 pub use store::AppStore;

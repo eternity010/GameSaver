@@ -188,6 +188,83 @@ pub fn detection_evidence_for(capture_mode: Option<&str>) -> Vec<String> {
     evidence
 }
 
+/// 修复历史数据中明显错标的 `SaveRootType`（纯路径结构判定，不依赖本机磁盘或环境变量，
+/// 从而同时适用于本地 `store.json` 迁移与跨设备旧云端存档快照恢复）。
+///
+/// 仅在以下明确错标场景生效，绝不改动已正确归类或非标准目录的 `Custom` 范围：
+/// 1. `LocalAppData` 但路径实际位于 `\Users\<user>\AppData\LocalLow\...` → `LocalLow`；
+/// 2. `Custom` 但路径位于受管游戏目录内 → `ManagedGame`；
+/// 3. `Custom` 但路径明确属于 Windows 标准存档根（`AppData\LocalLow` / `AppData\Roaming` /
+///    `AppData\Local`（排除 `Temp`）/ `Saved Games` / `Documents`（含 OneDrive）/ `ProgramData`）。
+pub fn repair_legacy_root_type(
+    current: SaveRootType,
+    raw_path: &str,
+    managed_path: Option<&str>,
+) -> SaveRootType {
+    if !matches!(current, SaveRootType::Custom | SaveRootType::LocalAppData) {
+        return current;
+    }
+    let normalized = super::path_utils::normalize_path(std::path::Path::new(raw_path));
+    if normalized.is_empty() {
+        return current;
+    }
+    if current == SaveRootType::Custom {
+        if let Some(managed) = managed_path {
+            let norm_managed = super::path_utils::normalize_path(std::path::Path::new(managed));
+            if !norm_managed.is_empty()
+                && (normalized == norm_managed
+                    || normalized.starts_with(&(norm_managed + "\\")))
+            {
+                return SaveRootType::ManagedGame;
+            }
+        }
+    }
+    let parts: Vec<&str> = normalized.split('\\').collect();
+    if !parts
+        .first()
+        .is_some_and(|drive| drive.len() == 2 && drive.ends_with(':'))
+    {
+        return current;
+    }
+    let home_tail = match parts.as_slice() {
+        [_, "users", user, tail @ ..] if !user.is_empty() => Some(tail),
+        _ => None,
+    };
+    if let Some(tail) = home_tail {
+        if tail.starts_with(&["appdata", "locallow"]) && tail.len() >= 3 {
+            return SaveRootType::LocalLow;
+        }
+        if current == SaveRootType::Custom {
+            if tail.starts_with(&["appdata", "roaming"]) && tail.len() >= 3 {
+                return SaveRootType::AppData;
+            }
+            if tail.starts_with(&["appdata", "local"])
+                && tail.len() >= 3
+                && tail.get(2) != Some(&"temp")
+            {
+                return SaveRootType::LocalAppData;
+            }
+            if tail.starts_with(&["saved games"]) && tail.len() >= 2 {
+                return SaveRootType::SavedGames;
+            }
+            if (tail.starts_with(&["documents"]) && tail.len() >= 2)
+                || (tail.len() >= 3
+                    && (tail[0] == "onedrive" || tail[0].starts_with("onedrive - "))
+                    && tail[1] == "documents")
+            {
+                return SaveRootType::Documents;
+            }
+        }
+    }
+    if current == SaveRootType::Custom
+        && parts.get(1) == Some(&"programdata")
+        && parts.len() >= 3
+    {
+        return SaveRootType::ProgramData;
+    }
+    current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +326,82 @@ mod tests {
         assert!(profile.detection_evidence.is_empty());
         let profile = profile.with_detection_evidence(vec!["etw_write".to_string()]);
         assert_eq!(profile.detection_evidence, vec!["etw_write".to_string()]);
+    }
+
+    #[test]
+    fn repair_legacy_root_type_fixes_misclassified_standard_roots_and_preserves_custom_and_temp() {
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"C:\Users\Alice\AppData\LocalLow\NEKOUJI\PUBPETS",
+                None
+            ),
+            SaveRootType::LocalLow
+        );
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::LocalAppData,
+                r"c:\users\eternity\appdata\locallow\applepie\monsterblackmarket\savedata",
+                None
+            ),
+            SaveRootType::LocalLow
+        );
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"E:\GameSaverGames\games\uid-1\SaveData",
+                Some(r"E:\GameSaverGames\games\uid-1")
+            ),
+            SaveRootType::ManagedGame
+        );
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"C:\Users\Alice\OneDrive\Documents\My Games\Title",
+                None
+            ),
+            SaveRootType::Documents
+        );
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"C:\Users\Alice\Saved Games\Studio\Title",
+                None
+            ),
+            SaveRootType::SavedGames
+        );
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"C:\ProgramData\Vendor\Game",
+                None
+            ),
+            SaveRootType::ProgramData
+        );
+        // 排除 AppData\Local\Temp 与外部自定义目录
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"C:\Users\Alice\AppData\Local\Temp\test-workspace\saves",
+                None
+            ),
+            SaveRootType::Custom
+        );
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"C:\Program Files (x86)\Steam\userdata\123456\2456740",
+                None
+            ),
+            SaveRootType::Custom
+        );
+        assert_eq!(
+            repair_legacy_root_type(
+                SaveRootType::Custom,
+                r"D:\MyCustomSaves\Game",
+                None
+            ),
+            SaveRootType::Custom
+        );
     }
 }

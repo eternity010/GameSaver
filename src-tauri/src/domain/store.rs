@@ -1,6 +1,10 @@
-use super::{compare_created_at, Game, GameBodyVersion, SaveProfile, SaveVersion};
+use super::{
+    compare_created_at, path_utils::normalize_path, repair_legacy_root_type, Game, GameBodyVersion,
+    SaveProfile, SaveVersion,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
@@ -144,6 +148,53 @@ impl AppStore {
         if let Some(game) = self.games.iter_mut().find(|game| game.game_uid == game_uid) {
             game.latest_save_version_id = newest;
         }
+    }
+
+    /// 自动修复历史错标的存档根目录类型，并同步更新对应的本地版本条目与 `root_bindings`，
+    /// 避免历史版本与最新配置因 `root_type` 不一致而无法恢复。返回是否有记录发生变化。
+    pub fn repair_legacy_save_root_types(&mut self) -> bool {
+        let managed_by_uid: HashMap<String, String> = self
+            .games
+            .iter()
+            .map(|game| (game.game_uid.clone(), game.managed_path.clone()))
+            .collect();
+        let mut changed = false;
+
+        for profile in &mut self.save_profiles {
+            let managed = managed_by_uid.get(&profile.game_uid).map(String::as_str);
+            for scope in &mut profile.scopes {
+                let repaired = repair_legacy_root_type(scope.root_type, &scope.root_path, managed);
+                if repaired != scope.root_type {
+                    let old_type = scope.root_type;
+                    let scope_key = normalize_path(Path::new(&scope.root_path));
+                    scope.root_type = repaired;
+                    for binding in &mut profile.root_bindings {
+                        if binding.root_type == old_type
+                            && normalize_path(Path::new(&binding.current_path)) == scope_key
+                        {
+                            binding.root_type = repaired;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        for version in &mut self.save_versions {
+            let managed = managed_by_uid.get(&version.game_uid).map(String::as_str);
+            for entry in &mut version.files {
+                let Some(root_path) = entry.root_path.as_deref() else {
+                    continue;
+                };
+                let repaired = repair_legacy_root_type(entry.root_type, root_path, managed);
+                if repaired != entry.root_type {
+                    entry.root_type = repaired;
+                    changed = true;
+                }
+            }
+        }
+
+        changed
     }
 }
 
@@ -337,5 +388,71 @@ mod tests {
         assert_eq!(store.schema_version, 2);
         assert_eq!(store.games.len(), 1);
         assert_eq!(store.games[0].game_key, "monster black market");
+    }
+
+    #[test]
+    fn repair_legacy_save_root_types_updates_profiles_versions_and_bindings_together() {
+        use crate::domain::{SaveProfile, SaveScope};
+
+        let mut g = game("uid-1", Some("v1"));
+        g.managed_path = r"E:\GameSaverGames\games\uid-1".into();
+        let mut custom_scope =
+            SaveScope::new_manual(r"C:\Users\Alice\AppData\LocalLow\NEKOUJI\PUBPETS".into());
+        custom_scope.root_type = SaveRootType::Custom;
+        let mut legacy_locallow_scope = SaveScope::new_manual(
+            r"c:\users\alice\appdata\locallow\applepie\monsterblackmarket\savedata".into(),
+        );
+        legacy_locallow_scope.root_type = SaveRootType::LocalAppData;
+
+        let profile = SaveProfile::new(
+            "uid-1".into(),
+            "hash".into(),
+            vec![custom_scope, legacy_locallow_scope],
+            80,
+            "0".into(),
+        );
+        let ver = SaveVersion {
+            version_id: "v1".into(),
+            game_uid: "uid-1".into(),
+            created_at: "100".into(),
+            files: vec![
+                SaveFileEntry {
+                    root_type: SaveRootType::Custom,
+                    root_path: Some(r"C:\Users\Alice\AppData\LocalLow\NEKOUJI\PUBPETS".into()),
+                    relative_path: "slot1.sav".into(),
+                    object_hash: Some("a".repeat(64)),
+                    size: 10,
+                    deleted: false,
+                    mtime_ms: None,
+                },
+                SaveFileEntry {
+                    root_type: SaveRootType::LocalAppData,
+                    root_path: Some(
+                        r"c:\users\alice\appdata\locallow\applepie\monsterblackmarket\savedata"
+                            .into(),
+                    ),
+                    relative_path: "slot2.sav".into(),
+                    object_hash: Some("b".repeat(64)),
+                    size: 10,
+                    deleted: false,
+                    mtime_ms: None,
+                },
+            ],
+            total_bytes: 20,
+        };
+        let mut store = AppStore {
+            games: vec![g],
+            save_profiles: vec![profile],
+            save_versions: vec![ver],
+            ..AppStore::default()
+        };
+
+        assert!(store.repair_legacy_save_root_types());
+        assert_eq!(store.save_profiles[0].scopes[0].root_type, SaveRootType::LocalLow);
+        assert_eq!(store.save_profiles[0].scopes[1].root_type, SaveRootType::LocalLow);
+        assert_eq!(store.save_versions[0].files[0].root_type, SaveRootType::LocalLow);
+        assert_eq!(store.save_versions[0].files[1].root_type, SaveRootType::LocalLow);
+        // 幂等：再次执行不再报告变更
+        assert!(!store.repair_legacy_save_root_types());
     }
 }

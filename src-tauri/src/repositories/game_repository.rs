@@ -41,8 +41,12 @@ impl GameRepository {
             ));
         }
         let needs_migration = store.schema_version < CURRENT_SCHEMA_VERSION;
+        let repaired_legacy_roots = store.repair_legacy_save_root_types();
         store.normalize();
-        if needs_migration {
+        if needs_migration || repaired_legacy_roots {
+            if repaired_legacy_roots {
+                crate::logging::info("已自动修复历史存档配置的根目录类型（如 Custom/LocalAppData -> LocalLow）");
+            }
             Self::persist(app, &store)?;
         } else {
             let mut hasher = Sha256::new();
