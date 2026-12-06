@@ -3,14 +3,15 @@ use reqwest::blocking::{multipart, Client};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashSet, VecDeque},
     fs,
-    io::{BufWriter, Read, Seek, Write},
+    io::{BufWriter, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::baidu_auth_service::configuration_id;
@@ -26,6 +27,12 @@ const UPLOAD_API_BASE: &str = "https://d.pcs.baidu.com";
 const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 const UPLOAD_CONCURRENCY: usize = 3;
 const MAX_REQUEST_ATTEMPTS: usize = 3;
+const SLOW_CHUNK_MIN_BYTES: usize = 1024 * 1024;
+const SLOW_CHUNK_SPEED_THRESHOLD_BPS: f64 = 256.0 * 1024.0;
+const SLOW_CHUNKS_BEFORE_SWITCH: usize = 2;
+const HOST_SWITCH_COOLDOWN: Duration = Duration::from_secs(10);
+const UPLOAD_PROGRESS_TICK: Duration = Duration::from_millis(800);
+const UPLOAD_SPEED_WINDOW: Duration = Duration::from_secs(4);
 const TOKEN_REFRESH_LEEWAY_MS: u64 = 5 * 60 * 1000;
 const OAUTH_TOKEN_URL: &str = "https://openapi.baidu.com/oauth/2.0/token";
 
@@ -745,19 +752,7 @@ impl BaiduNetdiskClient {
             },
             "定位百度上传服务器",
         )?;
-        let host = located
-            .servers
-            .unwrap_or_default()
-            .into_iter()
-            .chain(located.bak_servers.unwrap_or_default())
-            .find_map(|item| item.server)
-            .or(located.host)
-            .ok_or_else(|| "百度未返回可用上传服务器".to_string())?;
-        let host = if host.starts_with("http") {
-            host
-        } else {
-            format!("https://{host}")
-        };
+        let host_pool = UploadHostPool::from_locate(located)?;
         let chunk_count = block_md5.len();
         if !on_progress(8, "已完成本体包校验，正在准备上传") {
             return Err("任务已取消".to_string());
@@ -765,21 +760,53 @@ impl BaiduNetdiskClient {
         let concurrency = UPLOAD_CONCURRENCY.min(chunk_count);
         let next_chunk = AtomicUsize::new(0);
         let completed_count = AtomicUsize::new(0);
-        let aborted = AtomicBool::new(false);
+        let remaining_workers = AtomicUsize::new(concurrency);
+        let uploaded_bytes = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(AtomicBool::new(false));
         let first_error = Mutex::new(None::<String>);
-        let progress_callback = Mutex::new(on_progress);
+        let reporter_signal = (Mutex::new((false, false)), Condvar::new());
+
+        let record_error = |message: String| {
+            aborted.store(true, Ordering::Relaxed);
+            if let Ok(mut guard) = first_error.lock() {
+                if guard.is_none() {
+                    *guard = Some(message);
+                }
+            }
+        };
+        let notify_progress = || {
+            if let Ok(mut guard) = reporter_signal.0.lock() {
+                guard.0 = true;
+                reporter_signal.1.notify_one();
+            }
+        };
 
         std::thread::scope(|s| {
             for _ in 0..concurrency {
                 s.spawn(|| {
+                    struct WorkerExitGuard<'a> {
+                        remaining: &'a AtomicUsize,
+                        signal: &'a (Mutex<(bool, bool)>, Condvar),
+                    }
+                    impl Drop for WorkerExitGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                if let Ok(mut guard) = self.signal.0.lock() {
+                                    guard.1 = true;
+                                    self.signal.1.notify_all();
+                                }
+                            }
+                        }
+                    }
+                    let _exit_guard = WorkerExitGuard {
+                        remaining: &remaining_workers,
+                        signal: &reporter_signal,
+                    };
+
                     let mut file = match fs::File::open(local_path) {
                         Ok(f) => f,
                         Err(err) => {
-                            aborted.store(true, Ordering::Relaxed);
-                            let mut err_guard = first_error.lock().unwrap();
-                            if err_guard.is_none() {
-                                *err_guard = Some(format!("打开待上传本体包失败：{err}"));
-                            }
+                            record_error(format!("打开待上传本体包失败：{err}"));
                             return;
                         }
                     };
@@ -791,85 +818,133 @@ impl BaiduNetdiskClient {
                         let offset = index as u64 * CHUNK_SIZE;
                         let length = (total_size.saturating_sub(offset)).min(CHUNK_SIZE) as usize;
                         if let Err(err) = file.seek(std::io::SeekFrom::Start(offset)) {
-                            aborted.store(true, Ordering::Relaxed);
-                            let mut err_guard = first_error.lock().unwrap();
-                            if err_guard.is_none() {
-                                *err_guard = Some(format!("定位本体包分片偏移失败：{err}"));
-                            }
+                            record_error(format!("定位本体包分片偏移失败：{err}"));
                             break;
                         }
                         let mut bytes = vec![0u8; length];
                         if let Err(err) = file.read_exact(&mut bytes) {
-                            aborted.store(true, Ordering::Relaxed);
-                            let mut err_guard = first_error.lock().unwrap();
-                            if err_guard.is_none() {
-                                *err_guard = Some(format!("读取本体包分片失败：{err}"));
-                            }
+                            record_error(format!("读取本体包分片失败：{err}"));
                             break;
                         }
                         if md5_hex(&bytes) != block_md5[index] {
-                            aborted.store(true, Ordering::Relaxed);
-                            let mut err_guard = first_error.lock().unwrap();
-                            if err_guard.is_none() {
-                                *err_guard = Some(
-                                    "本体 ZIP 在上传过程中发生变化，请重新创建本体包".to_string(),
-                                );
-                            }
+                            record_error(
+                                "本体 ZIP 在上传过程中发生变化，请重新创建本体包".to_string(),
+                            );
                             break;
                         }
 
-                        let upload_url = format!("{host}/rest/2.0/pcs/superfile2");
                         let operation = format!("上传百度本体包分片 {}/{}", index + 1, chunk_count);
-                        let upload_result: Result<serde_json::Value, String> = self.request_json(
-                            |client, token| {
-                                let form = multipart::Form::new().part(
-                                    "file",
-                                    multipart::Part::bytes(bytes.clone()).file_name("package.zip"),
-                                );
-                                client
-                                    .post(&upload_url)
-                                    .query(&[
-                                        ("method", "upload"),
-                                        ("access_token", token),
-                                        ("type", "tmpfile"),
-                                        ("path", remote_path),
-                                        ("uploadid", upload_id.as_str()),
-                                        ("upload_version", "2.0"),
-                                        ("partseq", &index.to_string()),
-                                    ])
-                                    .multipart(form)
-                                    .send()
+                        let partseq = index.to_string();
+                        let upload_result = run_with_host_failover(
+                            &host_pool,
+                            bytes.len(),
+                            || aborted.load(Ordering::Relaxed),
+                            std::thread::sleep,
+                            |host_index, host| {
+                                let upload_url = format!("{host}/rest/2.0/pcs/superfile2");
+                                self.request_json_with_attempts::<serde_json::Value, _>(
+                                    |client, token| {
+                                        let reader = ProgressReader::new(
+                                            Cursor::new(bytes.clone()),
+                                            uploaded_bytes.clone(),
+                                            aborted.clone(),
+                                        );
+                                        let part = multipart::Part::reader_with_length(
+                                            reader,
+                                            bytes.len() as u64,
+                                        )
+                                        .file_name("package.zip");
+                                        let form = multipart::Form::new().part("file", part);
+                                        client
+                                            .post(&upload_url)
+                                            .query(&[
+                                                ("method", "upload"),
+                                                ("access_token", token),
+                                                ("type", "tmpfile"),
+                                                ("path", remote_path),
+                                                ("uploadid", upload_id.as_str()),
+                                                ("upload_version", "2.0"),
+                                                ("partseq", partseq.as_str()),
+                                            ])
+                                            .multipart(form)
+                                            .send()
+                                    },
+                                    &operation,
+                                    1,
+                                )
+                                .inspect_err(|err| {
+                                    if host_pool.len() > 1 && !is_non_retryable_upload_error(err) {
+                                        crate::logging::warn(format!(
+                                            "{operation} 在节点 {}/{}（{host}）失败，准备切换备用节点：{err}",
+                                            host_index + 1,
+                                            host_pool.len()
+                                        ));
+                                    }
+                                })
                             },
-                            &operation,
                         );
 
                         if let Err(err) = upload_result {
-                            aborted.store(true, Ordering::Relaxed);
-                            let mut err_guard = first_error.lock().unwrap();
-                            if err_guard.is_none() {
-                                *err_guard = Some(err);
-                            }
+                            record_error(err);
                             break;
                         }
 
-                        let finished = completed_count.fetch_add(1, Ordering::SeqCst) + 1;
-                        let progress_pct = 10 + ((finished * 80) / chunk_count.max(1)) as u8;
-                        let progress_msg =
-                            format!("正在上传本体包分片 {}/{}", finished, chunk_count);
-                        let keep_going = match progress_callback.lock() {
-                            Ok(cb) => cb(progress_pct, &progress_msg),
-                            Err(_) => false,
-                        };
-                        if !keep_going {
-                            aborted.store(true, Ordering::Relaxed);
-                            let mut err_guard = first_error.lock().unwrap();
-                            if err_guard.is_none() {
-                                *err_guard = Some("任务已取消".to_string());
-                            }
-                            break;
-                        }
+                        completed_count.fetch_add(1, Ordering::SeqCst);
+                        notify_progress();
                     }
                 });
+            }
+
+            let mut speed_tracker = UploadSpeedTracker::new(Instant::now());
+            let mut last_emit = Instant::now() - UPLOAD_PROGRESS_TICK;
+            let mut last_reported_chunks = usize::MAX;
+            loop {
+                let (dirty, all_done) = {
+                    let mut guard = reporter_signal
+                        .0
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    if !guard.0 && !guard.1 {
+                        let (next_guard, _) = reporter_signal
+                            .1
+                            .wait_timeout(guard, UPLOAD_PROGRESS_TICK)
+                            .unwrap_or_else(|err| err.into_inner());
+                        guard = next_guard;
+                    }
+                    let state = *guard;
+                    guard.0 = false;
+                    state
+                };
+
+                let now = Instant::now();
+                let sent_total = uploaded_bytes.load(Ordering::Relaxed);
+                let finished = completed_count.load(Ordering::SeqCst);
+                let speed_bps = speed_tracker.sample(sent_total, now);
+
+                let should_emit = all_done
+                    || now.saturating_duration_since(last_emit) >= UPLOAD_PROGRESS_TICK
+                    || (dirty
+                        && finished != last_reported_chunks
+                        && now.saturating_duration_since(last_emit) >= Duration::from_millis(250));
+                if should_emit && !aborted.load(Ordering::Relaxed) {
+                    let progress_pct = 10 + ((finished * 80) / chunk_count.max(1)) as u8;
+                    let (active_host_index, _) = host_pool.current();
+                    let progress_msg = format_upload_progress_message(
+                        finished,
+                        chunk_count,
+                        speed_bps,
+                        active_host_index,
+                        host_pool.len(),
+                    );
+                    last_emit = now;
+                    last_reported_chunks = finished;
+                    if !on_progress(progress_pct, &progress_msg) {
+                        record_error("任务已取消".to_string());
+                    }
+                }
+                if all_done {
+                    break;
+                }
             }
         });
 
@@ -895,9 +970,7 @@ impl BaiduNetdiskClient {
             },
             "提交百度本体包",
         )?;
-        if let Ok(cb) = progress_callback.lock() {
-            cb(100, "本体包上传完成");
-        }
+        on_progress(100, "本体包上传完成");
         Ok(RemoteFile {
             path: remote_path.to_string(),
             fs_id: created.fs_id,
@@ -1024,15 +1097,29 @@ impl BaiduNetdiskClient {
 
     fn send_with_retry<F>(
         &self,
-        mut request: F,
+        request: F,
         token: &str,
         operation: &str,
     ) -> Result<Response, String>
     where
         F: FnMut(&Client, &str) -> Result<Response, reqwest::Error>,
     {
+        self.send_with_retry_attempts(request, token, operation, MAX_REQUEST_ATTEMPTS)
+    }
+
+    fn send_with_retry_attempts<F>(
+        &self,
+        mut request: F,
+        token: &str,
+        operation: &str,
+        max_attempts: usize,
+    ) -> Result<Response, String>
+    where
+        F: FnMut(&Client, &str) -> Result<Response, reqwest::Error>,
+    {
+        let attempts = max_attempts.max(1);
         let mut last_error = None;
-        for attempt in 0..MAX_REQUEST_ATTEMPTS {
+        for attempt in 0..attempts {
             self.synchronize_authorization()?;
             let response = request(&self.client, token);
             self.synchronize_authorization()?;
@@ -1044,14 +1131,14 @@ impl BaiduNetdiskClient {
                     return Ok(response)
                 }
                 Ok(response) => {
-                    if attempt + 1 == MAX_REQUEST_ATTEMPTS {
+                    if attempt + 1 == attempts {
                         return Ok(response);
                     }
                     last_error = Some(format!("HTTP {}", response.status()));
                 }
                 Err(error) => {
                     let message = safe_network_error(error);
-                    if attempt + 1 == MAX_REQUEST_ATTEMPTS {
+                    if attempt + 1 == attempts {
                         return Err(format!("{operation}失败：{message}"));
                     }
                     last_error = Some(message);
@@ -1071,8 +1158,20 @@ impl BaiduNetdiskClient {
     /// 让长任务不会因为 access token 中途到期而整体失败。
     fn request_json_value<F>(
         &self,
+        build: F,
+        operation: &str,
+    ) -> Result<serde_json::Value, String>
+    where
+        F: FnMut(&Client, &str) -> Result<Response, reqwest::Error>,
+    {
+        self.request_json_value_with_attempts(build, operation, MAX_REQUEST_ATTEMPTS)
+    }
+
+    fn request_json_value_with_attempts<F>(
+        &self,
         mut build: F,
         operation: &str,
+        max_attempts: usize,
     ) -> Result<serde_json::Value, String>
     where
         F: FnMut(&Client, &str) -> Result<Response, reqwest::Error>,
@@ -1080,7 +1179,8 @@ impl BaiduNetdiskClient {
         let mut refreshed = false;
         loop {
             let token = self.access_token()?;
-            let response = self.send_with_retry(&mut build, &token, operation)?;
+            let response =
+                self.send_with_retry_attempts(&mut build, &token, operation, max_attempts)?;
             let status = response.status();
             let body = response.text().map_err(|error| {
                 format!("{operation}读取响应失败：{}", safe_network_error(error))
@@ -1112,7 +1212,20 @@ impl BaiduNetdiskClient {
         T: for<'de> Deserialize<'de>,
         F: FnMut(&Client, &str) -> Result<Response, reqwest::Error>,
     {
-        let value = self.request_json_value(build, operation)?;
+        self.request_json_with_attempts(build, operation, MAX_REQUEST_ATTEMPTS)
+    }
+
+    fn request_json_with_attempts<T, F>(
+        &self,
+        build: F,
+        operation: &str,
+        max_attempts: usize,
+    ) -> Result<T, String>
+    where
+        T: for<'de> Deserialize<'de>,
+        F: FnMut(&Client, &str) -> Result<Response, reqwest::Error>,
+    {
+        let value = self.request_json_value_with_attempts(build, operation, max_attempts)?;
         parse_value(value, operation)
     }
 
@@ -1146,6 +1259,325 @@ impl BaiduNetdiskClient {
             Err(error) => Err(format!("{operation}鉴权失败；自动刷新未完成：{error}")),
         }
     }
+}
+
+struct UploadHostState {
+    active_index: usize,
+    slow_streak: usize,
+    last_switch: Option<Instant>,
+}
+
+/// 百度 `locateupload` 返回的上传节点池，支持故障自动切换与持续低速自动轮换。
+struct UploadHostPool {
+    hosts: Vec<String>,
+    state: Mutex<UploadHostState>,
+}
+
+impl UploadHostPool {
+    fn from_locate(located: LocateResponse) -> Result<Self, String> {
+        let mut hosts = Vec::new();
+        let mut seen = HashSet::new();
+        let candidates = located
+            .servers
+            .unwrap_or_default()
+            .into_iter()
+            .chain(located.bak_servers.unwrap_or_default())
+            .filter_map(|item| item.server)
+            .chain(located.host);
+        for raw in candidates {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
+            } else {
+                format!("https://{trimmed}")
+            };
+            let key = normalized.to_ascii_lowercase();
+            if seen.insert(key) {
+                hosts.push(normalized);
+            }
+        }
+        if hosts.is_empty() {
+            return Err("百度未返回可用上传服务器".to_string());
+        }
+        Ok(Self {
+            hosts,
+            state: Mutex::new(UploadHostState {
+                active_index: 0,
+                slow_streak: 0,
+                last_switch: None,
+            }),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.hosts.len()
+    }
+
+    fn current(&self) -> (usize, String) {
+        let index = self
+            .state
+            .lock()
+            .map(|guard| guard.active_index)
+            .unwrap_or(0);
+        (index, self.hosts[index].clone())
+    }
+
+    fn host_at(&self, index: usize) -> &str {
+        &self.hosts[index % self.hosts.len()]
+    }
+
+    fn promote(&self, index: usize, now: Instant) {
+        if let Ok(mut guard) = self.state.lock() {
+            let normalized = index % self.hosts.len();
+            if guard.active_index != normalized {
+                guard.active_index = normalized;
+                guard.slow_streak = 0;
+                guard.last_switch = Some(now);
+            }
+        }
+    }
+
+    fn rotate_on_failure(&self, failed_index: usize, now: Instant) -> Option<(usize, String)> {
+        if self.hosts.len() <= 1 {
+            return None;
+        }
+        let mut guard = self.state.lock().ok()?;
+        let normalized_failed = failed_index % self.hosts.len();
+        if guard.active_index == normalized_failed {
+            let next = (normalized_failed + 1) % self.hosts.len();
+            guard.active_index = next;
+            guard.slow_streak = 0;
+            guard.last_switch = Some(now);
+            Some((next, self.hosts[next].clone()))
+        } else {
+            Some((guard.active_index, self.hosts[guard.active_index].clone()))
+        }
+    }
+
+    fn record_chunk_result(
+        &self,
+        host_index: usize,
+        bytes: usize,
+        elapsed: Duration,
+        now: Instant,
+    ) -> Option<(usize, String)> {
+        if self.hosts.len() <= 1 || bytes < SLOW_CHUNK_MIN_BYTES {
+            return None;
+        }
+        let speed_bps = bytes as f64 / elapsed.as_secs_f64().max(0.001);
+        let mut guard = self.state.lock().ok()?;
+        if host_index % self.hosts.len() != guard.active_index {
+            return None;
+        }
+        if speed_bps < SLOW_CHUNK_SPEED_THRESHOLD_BPS {
+            guard.slow_streak += 1;
+            let cooldown_ready = guard
+                .last_switch
+                .is_none_or(|last| now.saturating_duration_since(last) >= HOST_SWITCH_COOLDOWN);
+            if guard.slow_streak >= SLOW_CHUNKS_BEFORE_SWITCH && cooldown_ready {
+                let next = (guard.active_index + 1) % self.hosts.len();
+                guard.active_index = next;
+                guard.slow_streak = 0;
+                guard.last_switch = Some(now);
+                return Some((next, self.hosts[next].clone()));
+            }
+        } else {
+            guard.slow_streak = 0;
+        }
+        None
+    }
+}
+
+fn is_non_retryable_upload_error(error: &str) -> bool {
+    error == "任务已取消" || error == AUTHORIZATION_CHANGED || authorization_required(error)
+}
+
+fn run_with_host_failover<T>(
+    host_pool: &UploadHostPool,
+    chunk_bytes: usize,
+    is_aborted: impl Fn() -> bool,
+    mut sleep: impl FnMut(Duration),
+    mut attempt_upload: impl FnMut(usize, &str) -> Result<T, String>,
+) -> Result<T, String> {
+    let total_attempts = host_pool.len().max(MAX_REQUEST_ATTEMPTS);
+    let (start_index, _) = host_pool.current();
+    let mut last_error = None;
+
+    for attempt in 0..total_attempts {
+        if is_aborted() {
+            return Err("任务已取消".to_string());
+        }
+        let host_index = (start_index + attempt) % host_pool.len();
+        let host = host_pool.host_at(host_index);
+        let started = Instant::now();
+        match attempt_upload(host_index, host) {
+            Ok(value) => {
+                let now = Instant::now();
+                if host_index != start_index {
+                    host_pool.promote(host_index, now);
+                    crate::logging::info(format!(
+                        "已切换至备用上传节点 {}/{}（{host}）并上传成功",
+                        host_index + 1,
+                        host_pool.len()
+                    ));
+                }
+                if let Some((next_index, next_host)) = host_pool.record_chunk_result(
+                    host_index,
+                    chunk_bytes,
+                    now.saturating_duration_since(started),
+                    now,
+                ) {
+                    crate::logging::warn(format!(
+                        "上传节点 {}/{}（{host}）连续低速，自动切换至备用节点 {}/{}（{next_host}）",
+                        host_index + 1,
+                        host_pool.len(),
+                        next_index + 1,
+                        host_pool.len()
+                    ));
+                }
+                return Ok(value);
+            }
+            Err(error) => {
+                if is_aborted() {
+                    return Err("任务已取消".to_string());
+                }
+                if is_non_retryable_upload_error(&error) {
+                    return Err(error);
+                }
+                last_error = Some(error);
+                if attempt + 1 < total_attempts {
+                    host_pool.rotate_on_failure(host_index, Instant::now());
+                    sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| "上传分片失败：未知网络错误".to_string()))
+}
+
+struct ProgressReader {
+    inner: Cursor<Vec<u8>>,
+    uploaded_bytes: Arc<AtomicU64>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl ProgressReader {
+    fn new(inner: Cursor<Vec<u8>>, uploaded_bytes: Arc<AtomicU64>, aborted: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            uploaded_bytes,
+            aborted,
+        }
+    }
+}
+
+impl Read for ProgressReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.aborted.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "upload cancelled",
+            ));
+        }
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.uploaded_bytes
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        Ok(count)
+    }
+}
+
+struct UploadSpeedTracker {
+    started_at: Instant,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl UploadSpeedTracker {
+    fn new(started_at: Instant) -> Self {
+        let mut samples = VecDeque::new();
+        samples.push_back((started_at, 0));
+        Self {
+            started_at,
+            samples,
+        }
+    }
+
+    fn sample(&mut self, total_bytes: u64, now: Instant) -> Option<f64> {
+        let should_coalesce = self.samples.len() > 1
+            && self
+                .samples
+                .back()
+                .is_some_and(|(last_time, _)| {
+                    now.saturating_duration_since(*last_time) < Duration::from_millis(200)
+                });
+        if should_coalesce {
+            if let Some(last) = self.samples.back_mut() {
+                last.1 = total_bytes;
+            }
+        } else {
+            self.samples.push_back((now, total_bytes));
+        }
+
+        while self.samples.len() > 2 {
+            let next_age = self
+                .samples
+                .get(1)
+                .map(|(t, _)| now.saturating_duration_since(*t))
+                .unwrap_or_default();
+            if next_age >= UPLOAD_SPEED_WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let (anchor_time, anchor_bytes) = self.samples.front().copied().unwrap_or((self.started_at, 0));
+        let elapsed = now.saturating_duration_since(anchor_time);
+        if elapsed < Duration::from_millis(150) {
+            return None;
+        }
+        let delta_bytes = total_bytes.saturating_sub(anchor_bytes);
+        Some(delta_bytes as f64 / elapsed.as_secs_f64())
+    }
+}
+
+fn format_transfer_speed(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0 B/s".to_string();
+    }
+    if bytes_per_sec < 1024.0 {
+        format!("{bytes_per_sec:.0} B/s")
+    } else if bytes_per_sec < 1024.0 * 1024.0 {
+        format!("{:.1} KB/s", bytes_per_sec / 1024.0)
+    } else {
+        format!("{:.2} MB/s", bytes_per_sec / (1024.0 * 1024.0))
+    }
+}
+
+fn format_upload_progress_message(
+    finished_chunks: usize,
+    chunk_count: usize,
+    speed_bps: Option<f64>,
+    active_host_index: usize,
+    host_count: usize,
+) -> String {
+    let mut message = format!("正在上传本体包分片 {finished_chunks}/{chunk_count}");
+    if let Some(bps) = speed_bps {
+        message.push_str(" · ");
+        message.push_str(&format_transfer_speed(bps));
+    }
+    if host_count > 1 && active_host_index > 0 {
+        message.push_str(&format!(
+            " · 备用节点 {}/{host_count}",
+            active_host_index + 1
+        ));
+    }
+    message
 }
 
 /// 一次下载所用的临时文件路径：与目标同目录，名字里带随机后缀。
@@ -2283,6 +2715,243 @@ mod tests {
         assert_eq!(
             prefer_server_mtime.server_mtime.or(prefer_server_mtime.mtime),
             Some(1700000456)
+        );
+    }
+
+    #[test]
+    fn upload_host_pool_normalizes_deduplicates_and_rotates_on_low_speed_with_cooldown() {
+        let located = super::LocateResponse {
+            servers: Some(vec![
+                super::UploadServer {
+                    server: Some(" https://c3.pcs.baidu.com/ ".into()),
+                },
+                super::UploadServer {
+                    server: Some("c3.pcs.baidu.com".into()),
+                },
+                super::UploadServer {
+                    server: Some("".into()),
+                },
+            ]),
+            bak_servers: Some(vec![super::UploadServer {
+                server: Some("d.pcs.baidu.com".into()),
+            }]),
+            host: Some("https://e.pcs.baidu.com".into()),
+        };
+        let pool = super::UploadHostPool::from_locate(located).expect("valid host pool");
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.current(), (0, "https://c3.pcs.baidu.com".to_string()));
+        assert_eq!(pool.host_at(1), "https://d.pcs.baidu.com");
+        assert_eq!(pool.host_at(2), "https://e.pcs.baidu.com");
+
+        let t0 = std::time::Instant::now();
+        // 小尾片（< 1 MiB）耗时再长也不误判为低速
+        assert!(pool
+            .record_chunk_result(0, 64 * 1024, std::time::Duration::from_secs(30), t0)
+            .is_none());
+        // 1 次慢分片（4 MiB / 40s ≈ 102 KiB/s）尚不切换，需要连续 2 次
+        assert!(pool
+            .record_chunk_result(
+                0,
+                4 * 1024 * 1024,
+                std::time::Duration::from_secs(40),
+                t0 + std::time::Duration::from_secs(1)
+            )
+            .is_none());
+        // 中间插入 1 次正常分片（4 MiB / 1s = 4 MiB/s）会重置连续低速计数
+        assert!(pool
+            .record_chunk_result(
+                0,
+                4 * 1024 * 1024,
+                std::time::Duration::from_secs(1),
+                t0 + std::time::Duration::from_secs(2)
+            )
+            .is_none());
+        // 连续 2 次慢分片触发切换到备用节点 2
+        assert!(pool
+            .record_chunk_result(
+                0,
+                4 * 1024 * 1024,
+                std::time::Duration::from_secs(40),
+                t0 + std::time::Duration::from_secs(3)
+            )
+            .is_none());
+        let switched = pool.record_chunk_result(
+            0,
+            4 * 1024 * 1024,
+            std::time::Duration::from_secs(40),
+            t0 + std::time::Duration::from_secs(4),
+        );
+        assert_eq!(switched, Some((1, "https://d.pcs.baidu.com".to_string())));
+        assert_eq!(pool.current().0, 1);
+
+        // 冷却期（10s）内即使连续慢分片也不会立刻再次乱切
+        assert!(pool
+            .record_chunk_result(
+                1,
+                4 * 1024 * 1024,
+                std::time::Duration::from_secs(40),
+                t0 + std::time::Duration::from_secs(6)
+            )
+            .is_none());
+        assert!(pool
+            .record_chunk_result(
+                1,
+                4 * 1024 * 1024,
+                std::time::Duration::from_secs(40),
+                t0 + std::time::Duration::from_secs(8)
+            )
+            .is_none());
+        // 冷却期过后再次慢分片，成功切到节点 3
+        let switched_again = pool.record_chunk_result(
+            1,
+            4 * 1024 * 1024,
+            std::time::Duration::from_secs(40),
+            t0 + std::time::Duration::from_secs(15),
+        );
+        assert_eq!(
+            switched_again,
+            Some((2, "https://e.pcs.baidu.com".to_string()))
+        );
+    }
+
+    #[test]
+    fn run_with_host_failover_switches_immediately_promotes_healthy_host_and_stops_on_auth_error() {
+        let located = super::LocateResponse {
+            servers: Some(vec![
+                super::UploadServer {
+                    server: Some("https://primary.pcs.baidu.com".into()),
+                },
+                super::UploadServer {
+                    server: Some("https://backup.pcs.baidu.com".into()),
+                },
+            ]),
+            bak_servers: None,
+            host: None,
+        };
+        let pool = super::UploadHostPool::from_locate(located).unwrap();
+        let mut tried = Vec::new();
+        let ok = super::run_with_host_failover(
+            &pool,
+            1024,
+            || false,
+            |_| {},
+            |idx, host| {
+                tried.push((idx, host.to_string()));
+                if idx == 0 {
+                    Err("timeout".into())
+                } else {
+                    Ok("uploaded")
+                }
+            },
+        )
+        .expect("should succeed on backup host");
+        assert_eq!(ok, "uploaded");
+        assert_eq!(
+            tried,
+            vec![
+                (0, "https://primary.pcs.baidu.com".to_string()),
+                (1, "https://backup.pcs.baidu.com".to_string()),
+            ]
+        );
+        // 备用节点成功后被提升为当前活跃节点，后续分片直接走健康节点
+        assert_eq!(pool.current().0, 1);
+
+        // 鉴权失效错误不得在多个节点间无意义重试
+        let mut auth_attempts = 0;
+        let auth_err = super::run_with_host_failover::<()>(
+            &pool,
+            1024,
+            || false,
+            |_| {},
+            |_, _| {
+                auth_attempts += 1;
+                Err("授权已失效，请重新授权".into())
+            },
+        )
+        .unwrap_err();
+        assert!(auth_err.contains("重新授权"));
+        assert_eq!(auth_attempts, 1);
+
+        // 单节点池仍保持 MAX_REQUEST_ATTEMPTS 次重试
+        let single_pool = super::UploadHostPool::from_locate(super::LocateResponse {
+            servers: Some(vec![super::UploadServer {
+                server: Some("https://only.pcs.baidu.com".into()),
+            }]),
+            bak_servers: None,
+            host: None,
+        })
+        .unwrap();
+        let mut single_attempts = 0;
+        assert!(super::run_with_host_failover::<()>(
+            &single_pool,
+            1024,
+            || false,
+            |_| {},
+            |_, _| {
+                single_attempts += 1;
+                Err("transient".into())
+            },
+        )
+        .is_err());
+        assert_eq!(single_attempts, super::MAX_REQUEST_ATTEMPTS);
+    }
+
+    #[test]
+    fn upload_speed_tracker_computes_sliding_window_and_drops_on_stall() {
+        let t0 = std::time::Instant::now();
+        let mut tracker = super::UploadSpeedTracker::new(t0);
+        assert!(tracker
+            .sample(512 * 1024, t0 + std::time::Duration::from_millis(50))
+            .is_none());
+
+        // 1 秒发了 4 MiB -> 约 4 MiB/s
+        let fast = tracker
+            .sample(4 * 1024 * 1024, t0 + std::time::Duration::from_secs(1))
+            .expect("speed available after 1s");
+        assert!((fast - 4.0 * 1024.0 * 1024.0).abs() < 1024.0);
+
+        // 接着 5 秒卡住完全没发新字节 -> 滑动窗口滑过后速率自然降为 0 B/s
+        let _ = tracker.sample(4 * 1024 * 1024, t0 + std::time::Duration::from_secs(2));
+        let _ = tracker.sample(4 * 1024 * 1024, t0 + std::time::Duration::from_secs(4));
+        let stalled = tracker
+            .sample(4 * 1024 * 1024, t0 + std::time::Duration::from_secs(7))
+            .expect("stalled speed");
+        assert!(stalled < 1.0, "expected near-zero speed on stall, got {stalled}");
+    }
+
+    #[test]
+    fn progress_reader_tracks_bytes_and_interrupts_when_aborted() {
+        let uploaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader = super::ProgressReader::new(
+            std::io::Cursor::new(vec![1u8; 32]),
+            uploaded.clone(),
+            aborted.clone(),
+        );
+        let mut buf = [0u8; 10];
+        let n = reader.read(&mut buf).expect("first read");
+        assert_eq!(n, 10);
+        assert_eq!(uploaded.load(std::sync::atomic::Ordering::Relaxed), 10);
+
+        aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = reader.read(&mut buf).expect_err("should abort immediately");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(uploaded.load(std::sync::atomic::Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn format_upload_progress_message_shows_speed_and_backup_node() {
+        assert_eq!(
+            super::format_upload_progress_message(10, 100, Some(7.25 * 1024.0 * 1024.0), 0, 3),
+            "正在上传本体包分片 10/100 · 7.25 MB/s"
+        );
+        assert_eq!(
+            super::format_upload_progress_message(1266, 1280, Some(16.4 * 1024.0), 1, 3),
+            "正在上传本体包分片 1266/1280 · 16.4 KB/s · 备用节点 2/3"
+        );
+        assert_eq!(
+            super::format_upload_progress_message(1, 1, None, 0, 1),
+            "正在上传本体包分片 1/1"
         );
     }
 }
