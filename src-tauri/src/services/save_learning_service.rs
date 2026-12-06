@@ -2880,7 +2880,10 @@ mod tests {
             r"C:\Users\Player\AppData\Local\Shinjinmao_02\saved\config\crashreportclient\ue4cc.ini"
         ));
         assert!(!is_etw_candidate(
-            r"C:\Users\Player\AppData\LocalLow\Tencent\WetType\mm_tip_20260905.xlog"
+            r"C:\Users\Player\AppData\LocalLow\Tencent\WeType\mm_tip_20260905.xlog"
+        ));
+        assert!(!is_etw_candidate(
+            r"C:\Users\Player\AppData\LocalLow\Tencent\WeType\DictDir2\user_hot_word_db_full_check.state"
         ));
     }
 
@@ -4242,7 +4245,19 @@ mod tests {
             r"C:\Users\User\AppData\Local\Game\crashreportclient\settings.ini"
         )));
         assert!(is_noise_path(Path::new(
-            r"C:\Users\User\AppData\LocalLow\Tencent\WetType\mm_tip.xlog"
+            r"C:\Users\User\AppData\LocalLow\Tencent\WeType\mm_tip.xlog"
+        )));
+        assert!(is_noise_path(Path::new(
+            r"C:\Users\User\AppData\LocalLow\Tencent\WeType"
+        )));
+        assert!(is_noise_path(Path::new(
+            r"C:\Users\User\AppData\LocalLow\Tencent\WeType\DictDir2\v5\db_full_check.state"
+        )));
+        assert!(is_noise_path(Path::new(
+            r"C:\Users\User\AppData\LocalLow\SogouPY\sgim_core.bin"
+        )));
+        assert!(is_noise_path(Path::new(
+            r"C:\Users\User\AppData\LocalLow\SomeApp\debug_20261206.xlog"
         )));
     }
 

@@ -56,11 +56,28 @@ pub(crate) const SAVE_DIRECTORY_HINTS: [&str; 9] = [
 pub(crate) fn should_ignore_event_path(path: &Path) -> bool {
     let text = path.to_string_lossy().to_ascii_lowercase();
     if text.ends_with(".log")
+        || text.ends_with(".xlog")
         || text.ends_with(".dmp")
         || text.ends_with(".etl")
         || text.ends_with(".pma")
         || text.ends_with(".ico.md5")
         || text.ends_with("chrome_shutdown_ms.txt")
+    {
+        return true;
+    }
+    // Windows 输入法（TSF/IME）会以 DLL 形式注入游戏进程运行，ETW 看到的写盘 PID 就是游戏本身。
+    // 按路径段匹配（而非带尾斜杠的子串），确保连目录节点本身也能在遍历时第一时间剪枝。
+    if [
+        "wetype",
+        "sogoupy",
+        "sogouinput",
+        "qqpinyin",
+        "baiduinput",
+        "iflyime",
+        "inputmethod",
+    ]
+    .iter()
+    .any(|segment| path_has_segment(&text, segment))
     {
         return true;
     }
@@ -115,9 +132,6 @@ pub(crate) fn should_ignore_event_path(path: &Path) -> bool {
         "\\nvidia\\compute_cache\\",
         "\\programdata\\nvidia corporation\\drs\\",
         "/programdata/nvidia corporation/drs/",
-        "\\wettype\\",
-        "\\inputmethod\\",
-        "\\microsoft\\inputmethod\\",
         "\\wer\\",
         "\\webcache\\",
         "\\player.log",
