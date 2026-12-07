@@ -387,3 +387,24 @@ export function useTaskFeed(): TaskFeed {
     },
   };
 }
+
+/** 仅用于测试重置模块内共享任务流状态。 */
+export function resetTaskFeedForTest(): void {
+  subscribers = 0;
+  loadGeneration++;
+  inflight = undefined;
+  refreshRequested = false;
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = undefined;
+  if (fallbackTimer) clearTimeout(fallbackTimer);
+  fallbackTimer = undefined;
+  taskChangedListeners.clear();
+  if (stopListening) {
+    stopListening();
+    stopListening = undefined;
+  }
+  listening = false;
+  tasks.value = [];
+  loading.value = true;
+  error.value = "";
+}

@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, vi } from "vitest";
+import { clearCloudGameCoverCache } from "../api";
+import { resetViewCachesForTest } from "../cacheControl";
+import { resetTaskFeedForTest } from "../taskFeed";
+import { resetToastsForTest } from "../toast";
 import { tauriMock } from "./tauriMock";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -30,10 +34,21 @@ vi.mock("@tauri-apps/api/window", () => ({
   }),
 }));
 
-beforeEach(() => {
+function resetFrontendState(): void {
+  resetTaskFeedForTest();
+  resetViewCachesForTest();
+  resetToastsForTest();
+  clearCloudGameCoverCache();
+  if (typeof localStorage !== "undefined") {
+    localStorage.clear();
+  }
   tauriMock.reset();
+}
+
+beforeEach(() => {
+  resetFrontendState();
 });
 
 afterEach(() => {
-  tauriMock.reset();
+  resetFrontendState();
 });

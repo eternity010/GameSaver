@@ -416,6 +416,55 @@ fn cancelling_running_game_session_terminates_process_tree_without_committing_sa
 }
 
 #[test]
+fn fast_cancel_terminates_freshly_spawned_external_child_process_and_releases_dir_handle() {
+    // `cmd.exe /C "... & ping -n 30 ..."` immediately spawns an external System32 child (`ping.exe`)
+    // whose working directory is `managed_path`. Cancelling within <200ms (before the 1s periodic
+    // process-tree scan) must still refresh the process tree and kill BOTH root and `ping.exe`.
+    let fixture = LocalGameFixture::new(
+        "lifecycle-fast-cancel-child",
+        cmd_args_script("echo child-spawned> saves\\slot1.sav & ping -n 30 127.0.0.1 >NUL"),
+        5,
+    );
+
+    let task_id = LaunchService::launch_in(
+        fixture.app_data_dir.clone(),
+        Arc::clone(&fixture.state),
+        fixture.game_uid.clone(),
+    )
+    .expect("launch_in");
+
+    let pid = wait_for_runtime_running(&fixture.state, &fixture.game_uid, Duration::from_secs(10));
+
+    // Wait just until the script has started executing and spawned ping.exe (well under 1s).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if fs::read_to_string(fixture.save_dir.join("slot1.sav"))
+            .is_ok_and(|text| text.contains("child-spawned"))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Brief moment so cmd.exe finishes spawning ping.exe right after the echo completes.
+    thread::sleep(Duration::from_millis(80));
+
+    TaskService::cancel(&fixture.state, &task_id).expect("cancel fast-running session");
+    let task = wait_for_task_terminal(&fixture.state, &task_id, Duration::from_secs(15));
+    assert_eq!(task.status, TaskStatus::Cancelled);
+
+    assert!(
+        !process_service::is_process_running(pid),
+        "root fake-game.exe process must be terminated"
+    );
+    wait_until_directory_idle(&fixture.managed_path, Duration::from_secs(5));
+
+    // If orphan `ping.exe` survived, Windows would reject removing its current working directory.
+    fs::remove_dir_all(&fixture.managed_path).expect(
+        "managed_path should be immediately removable with zero orphan child holding CWD handle",
+    );
+}
+
+#[test]
 fn restore_previous_version_rolls_back_disk_and_storage_overview_accounts_bytes() {
     let fixture = LocalGameFixture::new("lifecycle-restore-storage", Vec::new(), 5);
     let v1 = fixture.commit_manual_save(b"chapter-1-state", Some("1000"));

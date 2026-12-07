@@ -66,3 +66,13 @@ export function useToasts() {
     dismissToast,
   };
 }
+
+/** 仅用于测试清空全局提示队列与定时器。 */
+export function resetToastsForTest(): void {
+  for (const timer of timers.values()) {
+    clearTimeout(timer);
+  }
+  timers.clear();
+  toasts.value = [];
+  nextToastId = 1;
+}

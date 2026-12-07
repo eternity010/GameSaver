@@ -720,7 +720,19 @@ fn wait_for_game_session(
             // 注意这里不能因为「根进程已退出」就提前返回：根往往只是个启动器
             // （UAC 提权 / 分离式启动），游戏本体还跑在被跟踪的子进程里。取消
             // 的语义是整场会话作废，必须把整棵进程树都收掉。
-            terminate_session(root, root_exited, &mut tracked_handles);
+            //
+            // 取消可能发生在两次周期扫描（1s）之间，根进程此时可能刚刚派生出
+            // 尚未登记的新子进程。因此在杀根前先补扫一次、杀根后再复扫一次
+            // （Windows 上孤儿进程的 PPID 仍指向刚退出的根 PID），封死快速取消
+            // 窗口里的子进程逃逸。
+            let _ = refresh_processes(&mut tracked_pids, &mut tracked_handles);
+            terminate_session_with_refresh(
+                root,
+                root_exited,
+                &mut tracked_pids,
+                &mut tracked_handles,
+                &refresh_processes,
+            );
             return Ok(GameSessionEnd::Cancelled);
         }
 
@@ -805,6 +817,27 @@ fn terminate_session(
     if !root_exited {
         root.terminate();
     }
+    terminate_tracked_handles(tracked_handles);
+}
+
+fn terminate_session_with_refresh<F>(
+    root: &mut SessionRoot,
+    root_exited: bool,
+    tracked_pids: &mut HashSet<u32>,
+    tracked_handles: &mut HashMap<u32, TrackedProcessHandle>,
+    refresh: &F,
+) where
+    F: Fn(&mut HashSet<u32>, &mut HashMap<u32, TrackedProcessHandle>) -> Result<(), String>,
+{
+    if !root_exited {
+        root.terminate();
+    }
+    // 根进程刚刚终止，立刻补扫一次进程树，把「杀根瞬间刚派生出来」的子进程一并收网。
+    let _ = refresh(tracked_pids, tracked_handles);
+    terminate_tracked_handles(tracked_handles);
+}
+
+fn terminate_tracked_handles(tracked_handles: &mut HashMap<u32, TrackedProcessHandle>) {
     for (&pid, handle) in tracked_handles.iter() {
         if handle.is_alive() {
             crate::services::process_service::terminate_process(pid);
