@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -78,84 +79,61 @@ impl LaunchService {
     }
 
     pub fn launch(app: &AppHandle, state: &AppState, game_uid: String) -> Result<String, String> {
-        let game_uid = game_uid.trim().to_string();
-        let operation_lock = state
-            .save_operations
-            .lock()
-            .map_err(|_| "lock save operation state failed".to_string())?;
-        // 同时看整游戏独占与云端同步两种 key：云端上传/还原会读写本地存档目录，
-        // 与「启动游戏时提交存档」是同一份数据。原先只查无前缀的 key，于是云端
-        // 操作进行中仍能启动游戏 —— 那正是两边互相踩的窗口。
-        // 直接把持着的 guard 传进去（`&MutexGuard` 解引用成 `&HashSet`）：此刻已持有
-        // `save_operations` 锁，方法内部不会再取一次锁。
-        if state.has_exclusive_operation(&operation_lock, &game_uid) {
-            return Err("游戏正在进行存档版本操作".to_string());
-        }
-        ensure_game_transactions_idle(app, state, &game_uid)?;
-        if let Ok(sessions) = state.learning_sessions.lock() {
-            if sessions.values().any(|s| s.view.game_uid == game_uid) {
-                return Err("游戏正在进行存档识别学习，无法直接启动".to_string());
-            }
-        }
-        // 检查与写入在同一次加锁内完成（`begin_runtime` 内部保证），并且先于
-        // 释放 operation_lock，避免同一游戏被并发拉起两个实例。
-        state.begin_runtime(GameRuntime {
-            game_uid: game_uid.clone(),
-            status: GameRuntimeStatus::Launching,
-            pid: None,
-            started_at: Some(now_iso()),
-            task_id: None,
-        })?;
-        drop(operation_lock);
-        let loaded = (|| -> Result<(Game, Option<SaveProfile>, Option<SaveVersion>), String> {
-            let store = state
-                .store
-                .lock()
-                .map_err(|_| "lock GameSaver store failed".to_string())?;
-            let check = Self::precheck(&store, &game_uid)?;
-            if !check.can_launch {
-                return Err(format!("无法启动游戏：{}", check.issues.join("、")));
-            }
-            let game = GameLibraryService::find(&store, &game_uid)
-                .ok_or_else(|| "游戏不存在".to_string())?;
-            // 与跨重启接手共用同一套挑选规则，避免两条路径认的配置不是同一个。
-            let (profile, latest) = session_inputs_from_store(&store, &game);
-            Ok((game, profile, latest))
-        })();
-        let (game, profile, latest) = match loaded {
-            Ok(value) => value,
-            Err(error) => {
-                state.remove_runtime(&game_uid);
-                return Err(error);
-            }
-        };
-        let task_id = match TaskService::create(
-            state,
-            "launch_game",
-            TaskCategory::Session,
-            Some(game_uid.clone()),
-            "准备启动游戏",
-        ) {
-            Ok(task_id) => task_id,
-            Err(error) => {
-                state.remove_runtime(&game_uid);
-                return Err(error);
-            }
-        };
-        state.update_runtime(&game_uid, |runtime| {
-            runtime.task_id = Some(task_id.clone());
-        });
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+        let (game, profile, latest, task_id) = prepare_launch(&app_data_dir, state, game_uid)?;
         let app_handle = app.clone();
         let task_id_for_thread = task_id.clone();
         thread::spawn(move || {
-            let result = run_game_session(
-                &app_handle,
+            let state = app_handle.state::<AppState>();
+            let result = run_game_session_in(
+                &app_data_dir,
+                state.inner(),
                 &game,
                 profile.as_ref(),
                 latest.as_ref(),
                 &task_id_for_thread,
             );
             conclude_session(&app_handle, &game.game_uid, &task_id_for_thread, result);
+        });
+        Ok(task_id)
+    }
+
+    pub fn launch_in(
+        app_data_dir: PathBuf,
+        state: Arc<AppState>,
+        game_uid: String,
+    ) -> Result<String, String> {
+        Self::launch_in_with_auto_sync(app_data_dir, state, game_uid, |_, _| {})
+    }
+
+    pub fn launch_in_with_auto_sync(
+        app_data_dir: PathBuf,
+        state: Arc<AppState>,
+        game_uid: String,
+        on_auto_sync: impl FnOnce(String, String) + Send + 'static,
+    ) -> Result<String, String> {
+        let (game, profile, latest, task_id) = prepare_launch(&app_data_dir, &state, game_uid)?;
+        let task_id_for_thread = task_id.clone();
+        thread::spawn(move || {
+            let result = run_game_session_in(
+                &app_data_dir,
+                &state,
+                &game,
+                profile.as_ref(),
+                latest.as_ref(),
+                &task_id_for_thread,
+            );
+            conclude_session_in(
+                Some(&app_data_dir),
+                &state,
+                &game.game_uid,
+                &task_id_for_thread,
+                result,
+                on_auto_sync,
+            );
         });
         Ok(task_id)
     }
@@ -188,13 +166,100 @@ impl LaunchService {
     }
 }
 
+fn prepare_launch(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: String,
+) -> Result<(Game, Option<SaveProfile>, Option<SaveVersion>, String), String> {
+    let game_uid = game_uid.trim().to_string();
+    let operation_lock = state
+        .save_operations
+        .lock()
+        .map_err(|_| "lock save operation state failed".to_string())?;
+    // 同时看整游戏独占与云端同步两种 key：云端上传/还原会读写本地存档目录，
+    // 与「启动游戏时提交存档」是同一份数据。原先只查无前缀的 key，于是云端
+    // 操作进行中仍能启动游戏 —— 那正是两边互相踩的窗口。
+    // 直接把持着的 guard 传进去（`&MutexGuard` 解引用成 `&HashSet`）：此刻已持有
+    // `save_operations` 锁，方法内部不会再取一次锁。
+    if state.has_exclusive_operation(&operation_lock, &game_uid) {
+        return Err("游戏正在进行存档版本操作".to_string());
+    }
+    ensure_game_transactions_idle_in(app_data_dir, state, &game_uid)?;
+    if let Ok(sessions) = state.learning_sessions.lock() {
+        if sessions.values().any(|s| s.view.game_uid == game_uid) {
+            return Err("游戏正在进行存档识别学习，无法直接启动".to_string());
+        }
+    }
+    // 检查与写入在同一次加锁内完成（`begin_runtime` 内部保证），并且先于
+    // 释放 operation_lock，避免同一游戏被并发拉起两个实例。
+    state.begin_runtime(GameRuntime {
+        game_uid: game_uid.clone(),
+        status: GameRuntimeStatus::Launching,
+        pid: None,
+        started_at: Some(now_iso()),
+        task_id: None,
+    })?;
+    drop(operation_lock);
+    let loaded = (|| -> Result<(Game, Option<SaveProfile>, Option<SaveVersion>), String> {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "lock GameSaver store failed".to_string())?;
+        let check = LaunchService::precheck(&store, &game_uid)?;
+        if !check.can_launch {
+            return Err(format!("无法启动游戏：{}", check.issues.join("、")));
+        }
+        let game = GameLibraryService::find(&store, &game_uid)
+            .ok_or_else(|| "游戏不存在".to_string())?;
+        // 与跨重启接手共用同一套挑选规则，避免两条路径认的配置不是同一个。
+        let (profile, latest) = session_inputs_from_store(&store, &game);
+        Ok((game, profile, latest))
+    })();
+    let (game, profile, latest) = match loaded {
+        Ok(value) => value,
+        Err(error) => {
+            state.remove_runtime(&game_uid);
+            return Err(error);
+        }
+    };
+    let task_id = match TaskService::create(
+        state,
+        "launch_game",
+        TaskCategory::Session,
+        Some(game_uid.clone()),
+        "准备启动游戏",
+    ) {
+        Ok(task_id) => task_id,
+        Err(error) => {
+            state.remove_runtime(&game_uid);
+            return Err(error);
+        }
+    };
+    state.update_runtime(&game_uid, |runtime| {
+        runtime.task_id = Some(task_id.clone());
+    });
+    Ok((game, profile, latest, task_id))
+}
+
 fn ensure_game_transactions_idle(
     app: &AppHandle,
     state: &AppState,
     game_uid: &str,
 ) -> Result<(), String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    ensure_game_transactions_idle_in(&app_data_dir, state, game_uid)
+}
+
+fn ensure_game_transactions_idle_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+) -> Result<(), String> {
     GameBodyUpdateService::ensure_no_pending_update(&state.games_root()?, game_uid)?;
-    SaveRepository::ensure_no_pending_restore(app, game_uid)
+    SaveRepository::ensure_no_pending_restore_in(app_data_dir, game_uid)
 }
 
 /// 会话的「根进程」：决定如何等待它退出、以及取消时如何终止它。
@@ -329,17 +394,17 @@ fn session_failure_message(error: &str) -> &'static str {
     }
 }
 
-fn run_game_session(
-    app: &AppHandle,
+fn run_game_session_in(
+    app_data_dir: &Path,
+    state: &AppState,
     game: &Game,
     profile: Option<&SaveProfile>,
     latest: Option<&SaveVersion>,
     task_id: &str,
 ) -> Result<GameSessionOutcome, String> {
-    let state = app.state::<AppState>();
     // spawn 之前先看一眼：任务若在「创建」与「spawn」之间被取消（或已被删除），
     // 就不要再拉起一个没人跟踪的游戏进程。
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         return Ok(GameSessionOutcome::Cancelled);
     }
     if has_running_process_in_directory(Path::new(&game.managed_path)) {
@@ -374,7 +439,7 @@ fn run_game_session(
         task_id: Some(task_id.to_string()),
     });
     let mut root = SessionRoot::Spawned(child);
-    finish_game_session(app, game, profile, latest, task_id, &mut root)
+    finish_game_session_in(app_data_dir, state, game, profile, latest, task_id, &mut root)
 }
 
 /// 等会话结束，然后提交存档快照。
@@ -390,16 +455,32 @@ fn finish_game_session(
     task_id: &str,
     root: &mut SessionRoot,
 ) -> Result<GameSessionOutcome, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
     let state = app.state::<AppState>();
+    finish_game_session_in(&app_data_dir, state.inner(), game, profile, latest, task_id, root)
+}
+
+fn finish_game_session_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game: &Game,
+    profile: Option<&SaveProfile>,
+    latest: Option<&SaveVersion>,
+    task_id: &str,
+    root: &mut SessionRoot,
+) -> Result<GameSessionOutcome, String> {
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         10,
         running_session_message(profile.is_some()),
         None,
     );
-    match wait_for_game_session(root, Path::new(&game.managed_path), &state, task_id)? {
+    match wait_for_game_session(root, Path::new(&game.managed_path), state, task_id)? {
         // 退出码不参与业务判断，但非正常退出时它是最直接的线索。
         GameSessionEnd::Exited(Some(status)) => {
             if !status.success() {
@@ -422,10 +503,10 @@ fn finish_game_session(
     // 游戏退出提交前重读最新 store 中的配置与基线，避免长时间游玩期间调整过保留数或范围后
     // 仍沿用启动那一刻的旧快照。
     let (latest_game, latest_profile, latest_version) =
-        load_latest_session_context(&state, &game.game_uid)
+        load_latest_session_context(state, &game.game_uid)
             .unwrap_or_else(|| (game.clone(), profile.cloned(), latest.cloned()));
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         70,
@@ -439,14 +520,14 @@ fn finish_game_session(
     let version = latest_profile
         .as_ref()
         .map(|active_profile| {
-            SaveRepository::commit(
-                app,
+            SaveRepository::commit_in(
+                state,
                 &latest_game,
                 active_profile,
                 latest_version.as_ref(),
                 |progress, message| {
                     TaskService::update(
-                        &state,
+                        state,
                         task_id,
                         TaskStatus::Running,
                         70 + progress / 3,
@@ -493,7 +574,7 @@ fn finish_game_session(
                 .unwrap_or(5);
             let pruned =
                 SaveRepository::prune_game_save_versions(candidate, &game.game_uid, keep_versions);
-            GameRepository::persist(app, candidate)?;
+            GameRepository::persist_in(app_data_dir, candidate)?;
             Ok((
                 serde_json::json!({ "created": true, "versionId": version_id, "fileCount": file_count }),
                 pruned,
@@ -506,7 +587,7 @@ fn finish_game_session(
             {
                 game_record.last_played_at = Some(now);
             }
-            GameRepository::persist(app, candidate)?;
+            GameRepository::persist_in(app_data_dir, candidate)?;
             Ok((serde_json::json!({ "created": false, "fileCount": 0 }), None))
         }
     }) {
@@ -522,7 +603,7 @@ fn finish_game_session(
     // 自洽（最多多留几个已无引用的对象文件）。若把回收放进上面的闭包、跑在持久化之前，
     // 一旦 `persist` 失败，磁盘清单就会列着对象已被删除的版本，那些版本将永远无法恢复。
     if let Some(versions) = pruned_versions.as_ref() {
-        if let Err(error) = SaveRepository::collect_garbage(app, versions) {
+        if let Err(error) = SaveRepository::collect_garbage_in(state, versions) {
             crate::logging::warn(format!(
                 "游戏退出后回收旧存档对象失败（不影响新版本落盘）：game_uid={} error={error}",
                 game.game_uid
@@ -757,13 +838,39 @@ fn conclude_session(
     result: Result<GameSessionOutcome, String>,
 ) {
     let state = app.state::<AppState>();
+    let app_data_dir = app.path().app_data_dir().ok();
+    let app_for_sync = app.clone();
+    conclude_session_in(
+        app_data_dir.as_deref(),
+        state.inner(),
+        game_uid,
+        task_id,
+        result,
+        move |uid, version_id| {
+            crate::commands::cloud_save_commands::start_auto_upload_save_version_task(
+                app_for_sync,
+                uid,
+                version_id,
+            );
+        },
+    );
+}
+
+fn conclude_session_in(
+    app_data_dir: Option<&Path>,
+    state: &AppState,
+    game_uid: &str,
+    task_id: &str,
+    result: Result<GameSessionOutcome, String>,
+    on_auto_sync: impl FnOnce(String, String),
+) {
     // 会话结束（无论成功或失败）先摘掉运行时标记，前端据此把「运行中」变回
     // 「启动游戏」；这一步会推送 runtime-changed。
     state.remove_runtime(game_uid);
     match result {
         Ok(GameSessionOutcome::Saved { message, summary }) => {
             TaskService::finish(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Success,
                 100,
@@ -777,13 +884,8 @@ fn conclude_session(
                 .unwrap_or(false)
             {
                 if let Some(version_id) = summary.get("versionId").and_then(|v| v.as_str()) {
-                    let app_data_dir = app.path().app_data_dir().ok();
-                    if should_auto_sync_save(app_data_dir.as_deref()) {
-                        crate::commands::cloud_save_commands::start_auto_upload_save_version_task(
-                            app.clone(),
-                            game_uid.to_string(),
-                            version_id.to_string(),
-                        );
+                    if should_auto_sync_save(app_data_dir) {
+                        on_auto_sync(game_uid.to_string(), version_id.to_string());
                     }
                 }
             }
@@ -791,7 +893,7 @@ fn conclude_session(
         // 取消既不是成功也不是失败：用户在传输中心按下的就是「别继续了」，
         // 如实标记即可，也绝不能顺带触发一次云同步。
         Ok(GameSessionOutcome::Cancelled) => TaskService::finish(
-            &state,
+            state,
             task_id,
             TaskStatus::Cancelled,
             100,
@@ -800,7 +902,7 @@ fn conclude_session(
             None,
         ),
         Err(error) => TaskService::finish(
-            &state,
+            state,
             task_id,
             TaskStatus::Failed,
             100,

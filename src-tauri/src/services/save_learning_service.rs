@@ -138,19 +138,43 @@ fn is_managed_game_asset_dir(entry_path: &Path) -> bool {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ActiveLearningSession {
+pub struct ActiveLearningSession {
     pub view: LearningSessionView,
-    pub roots: Vec<crate::domain::ScanRoot>,
-    pub baseline: Option<HashMap<String, FileFingerprint>>,
-    pub tracked_processes: Arc<Mutex<LearningProcessTracker>>,
-    pub process_tracker_stop: Arc<AtomicBool>,
-    pub process_tracker_done: Arc<AtomicBool>,
-    pub etw_capture: Option<EtwCaptureHandle>,
-    pub etw_start_error: Option<String>,
-    pub validation_only: bool,
+    pub(crate) roots: Vec<crate::domain::ScanRoot>,
+    pub(crate) baseline: Option<HashMap<String, FileFingerprint>>,
+    pub(crate) tracked_processes: Arc<Mutex<LearningProcessTracker>>,
+    pub(crate) process_tracker_stop: Arc<AtomicBool>,
+    pub(crate) process_tracker_done: Arc<AtomicBool>,
+    pub(crate) etw_capture: Option<EtwCaptureHandle>,
+    pub(crate) etw_start_error: Option<String>,
+    pub(crate) validation_only: bool,
 }
 
 pub struct SaveLearningService;
+
+fn candidate_verification_roots(scopes: &[SaveScope]) -> Result<Vec<crate::domain::ScanRoot>, String> {
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+    for scope in scopes {
+        let path = PathBuf::from(&scope.root_path);
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| format!("无法验证存档目录 {}：{error}", scope.root_path))?;
+        if !canonical.is_dir() {
+            return Err(format!("无法验证存档目录：{} 不是目录", scope.root_path));
+        }
+        if seen.insert(normalize_path(&canonical)) {
+            roots.push(crate::domain::ScanRoot {
+                root_type: scope.root_type,
+                physical_path: canonical,
+            });
+        }
+    }
+    if roots.is_empty() {
+        return Err("至少选择一个待确认的存档范围".to_string());
+    }
+    Ok(roots)
+}
 
 impl SaveLearningService {
     /// 只读推断一份存档范围初稿：不启动游戏、不采集 ETW、没有任何写入证据。
@@ -184,27 +208,58 @@ impl SaveLearningService {
         on_progress: impl Fn(u8, &str),
         is_cancelled: impl Fn() -> bool,
     ) -> Result<ActiveLearningSession, String> {
-        let mut seen = HashSet::new();
-        let mut roots = Vec::new();
-        for scope in scopes {
-            let path = PathBuf::from(&scope.root_path);
-            let canonical = path
-                .canonicalize()
-                .map_err(|error| format!("无法验证存档目录 {}：{error}", scope.root_path))?;
-            if !canonical.is_dir() {
-                return Err(format!("无法验证存档目录：{} 不是目录", scope.root_path));
-            }
-            if seen.insert(normalize_path(&canonical)) {
-                roots.push(crate::domain::ScanRoot {
-                    root_type: scope.root_type,
-                    physical_path: canonical,
-                });
-            }
-        }
-        if roots.is_empty() {
-            return Err("至少选择一个待确认的存档范围".to_string());
-        }
+        let roots = candidate_verification_roots(scopes)?;
         Self::start_with_roots(app, game, roots, true, on_progress, is_cancelled)
+    }
+
+    /// 无 `AppHandle` / 无系统级 ETW 的存档学习入口：用于集成测试在限定扫描根上
+    /// 真实启动目标进程并走快照差异路径，避免受管理员权限或全局 ETW 会话影响。
+    pub fn start_with_roots_without_etw(
+        game: &Game,
+        roots: Vec<crate::domain::ScanRoot>,
+        validation_only: bool,
+        on_progress: impl Fn(u8, &str),
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<ActiveLearningSession, String> {
+        Self::start_with_roots_inner(
+            game,
+            roots,
+            validation_only,
+            |_| Err("测试模式已跳过系统级 ETW，直接使用快照差异".to_string()),
+            on_progress,
+            is_cancelled,
+        )
+    }
+
+    pub fn start_candidate_verification_without_etw(
+        game: &Game,
+        scopes: &[SaveScope],
+        on_progress: impl Fn(u8, &str),
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<ActiveLearningSession, String> {
+        let roots = candidate_verification_roots(scopes)?;
+        Self::start_with_roots_without_etw(game, roots, true, on_progress, is_cancelled)
+    }
+
+    pub fn ensure_session_game_exited(
+        active: &ActiveLearningSession,
+        managed_path: &Path,
+    ) -> Result<(), String> {
+        Self::ensure_game_exited(managed_path, Some(&active.tracked_processes))
+    }
+
+    pub fn finish_session(
+        active: &ActiveLearningSession,
+        game: &Game,
+        on_progress: impl Fn(u8, &str),
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<SaveLearningResult, String> {
+        Self::finish(active, game, on_progress, is_cancelled)
+    }
+
+    pub fn stop_session_tracker(active: &ActiveLearningSession) {
+        active.process_tracker_stop.store(true, Ordering::Release);
+        wait_for_process_tracker(&active.process_tracker_done);
     }
 
     fn start_with_roots(
@@ -212,6 +267,24 @@ impl SaveLearningService {
         game: &Game,
         roots: Vec<crate::domain::ScanRoot>,
         validation_only: bool,
+        on_progress: impl Fn(u8, &str),
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<ActiveLearningSession, String> {
+        Self::start_with_roots_inner(
+            game,
+            roots,
+            validation_only,
+            |session_id| try_start_etw_capture(app, session_id),
+            on_progress,
+            is_cancelled,
+        )
+    }
+
+    fn start_with_roots_inner(
+        game: &Game,
+        roots: Vec<crate::domain::ScanRoot>,
+        validation_only: bool,
+        start_etw: impl FnOnce(&str) -> Result<EtwCaptureHandle, String>,
         on_progress: impl Fn(u8, &str),
         is_cancelled: impl Fn() -> bool,
     ) -> Result<ActiveLearningSession, String> {
@@ -250,7 +323,7 @@ impl SaveLearningService {
         let session_id = Uuid::new_v4().to_string();
         let mut etw_start_error = None;
         on_progress(8, "正在启动 ETW 存档事件采集");
-        let etw_capture = match try_start_etw_capture(app, &session_id) {
+        let etw_capture = match start_etw(&session_id) {
             Ok(handle) => {
                 on_progress(56, "ETW 已启动，准备记录游戏文件操作");
                 Some(handle)

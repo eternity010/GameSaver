@@ -398,7 +398,16 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        for attempt in 0..15 {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt + 1 < 15 => {
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => return,
+            }
+        }
     }
 }
 
