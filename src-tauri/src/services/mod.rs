@@ -24,10 +24,8 @@ pub mod task_service;
 pub(crate) mod window_placement;
 
 pub use add_game_service::AddGameService;
-#[cfg(test)]
-pub use baidu_netdisk_service::BaiduToken;
 pub use baidu_netdisk_service::{
-    BaiduConnectionStatus, BaiduNetdiskClient, BaiduQuota, RemoteFile,
+    BaiduConnectionStatus, BaiduEndpoints, BaiduNetdiskClient, BaiduQuota, BaiduToken, RemoteFile,
 };
 pub use cloud_account_service::{CloudAccountProfile, CloudAccountService};
 pub use cloud_manifest_service::{
@@ -35,7 +33,8 @@ pub use cloud_manifest_service::{
     RemoteBodyPackageList,
 };
 pub use cloud_save_service::{
-    CloudSaveManifestVersion, CloudSaveOverview, CloudSaveService, CloudSaveSyncStatusView,
+    CloudSaveManifest, CloudSaveManifestVersion, CloudSaveOverview, CloudSaveService,
+    CloudSaveSyncStatusView,
 };
 pub use cover_capture_service::{CaptureArmView, CoverCaptureService};
 pub use game_body_install_service::GameBodyInstallService;

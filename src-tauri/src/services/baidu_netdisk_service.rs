@@ -15,7 +15,6 @@ use std::{
 };
 
 use super::baidu_auth_service::configuration_id;
-#[cfg(test)]
 use crate::repositories::baidu_token_repository::BaiduAuthorization;
 pub use crate::repositories::baidu_token_repository::BaiduToken;
 use crate::repositories::baidu_token_repository::{BaiduTokenRepository, AUTHORIZATION_CHANGED};
@@ -169,6 +168,34 @@ struct RefreshContext {
     secret_key: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct BaiduEndpoints {
+    pub api_base: String,
+    pub upload_api_base: String,
+    pub oauth_token_url: String,
+}
+
+impl Default for BaiduEndpoints {
+    fn default() -> Self {
+        Self {
+            api_base: API_BASE.to_string(),
+            upload_api_base: UPLOAD_API_BASE.to_string(),
+            oauth_token_url: OAUTH_TOKEN_URL.to_string(),
+        }
+    }
+}
+
+impl BaiduEndpoints {
+    pub fn from_single_base(base_url: impl AsRef<str>) -> Self {
+        let base = base_url.as_ref().trim_end_matches('/');
+        Self {
+            api_base: base.to_string(),
+            upload_api_base: base.to_string(),
+            oauth_token_url: format!("{base}/oauth/2.0/token"),
+        }
+    }
+}
+
 pub struct BaiduNetdiskClient {
     client: Client,
     /// access token 可在运行期刷新，因此用 `Mutex` 包裹以支持 `&self` 访问。
@@ -177,18 +204,37 @@ pub struct BaiduNetdiskClient {
     refresh_context: Option<RefreshContext>,
     authorization_revision: Option<String>,
     configuration_id: Option<String>,
+    endpoints: BaiduEndpoints,
 }
 
 impl BaiduNetdiskClient {
     pub(crate) fn load_configured(app_data_dir: &Path) -> Result<Self, String> {
+        Self::load_configured_with_endpoints(app_data_dir, BaiduEndpoints::default())
+    }
+
+    pub fn load_configured_with_endpoints(
+        app_data_dir: &Path,
+        endpoints: BaiduEndpoints,
+    ) -> Result<Self, String> {
         match crate::repositories::BaiduConfigRepository::load(app_data_dir)? {
-            Some(config) => Self::load_from_app_data_with_credentials(
+            Some(config) => Self::load_from_app_data_with_credentials_and_endpoints(
                 app_data_dir,
                 Some(&config.app_key),
                 Some(&config.secret_key),
+                endpoints,
             ),
             None => Err("请先在平台设置中配置百度 AppKey 和 SecretKey".into()),
         }
+    }
+
+    pub fn store_configured_token(app_data_dir: &Path, token: BaiduToken) -> Result<(), String> {
+        let config = crate::repositories::BaiduConfigRepository::load(app_data_dir)?
+            .ok_or_else(|| "请先在平台设置中配置百度 AppKey 和 SecretKey".to_string())?;
+        let config_id = Some(configuration_id(&config.app_key, &config.secret_key));
+        BaiduTokenRepository::update(app_data_dir, |_| {
+            Ok(BaiduAuthorization::new(Some(token), config_id))
+        })
+        .map(|_| ())
     }
 
     /// 纯本地读取当前已授权百度账号的缓存作用域标识（不发起网络请求或 Token 刷新）。
@@ -209,7 +255,7 @@ impl BaiduNetdiskClient {
         Some(authorization.revision)
     }
 
-    pub(crate) fn remote_body_dir(game_key: &str) -> Result<String, String> {
+    pub fn remote_body_dir(game_key: &str) -> Result<String, String> {
         if !crate::domain::is_safe_path_segment(game_key) {
             return Err("gameKey 包含不支持的远程路径字符".into());
         }
@@ -218,13 +264,19 @@ impl BaiduNetdiskClient {
 
     #[cfg(test)]
     fn load_from_app_data(app_data_dir: &Path) -> Result<Self, String> {
-        Self::load_from_app_data_with_credentials(app_data_dir, None, None)
+        Self::load_from_app_data_with_credentials_and_endpoints(
+            app_data_dir,
+            None,
+            None,
+            BaiduEndpoints::default(),
+        )
     }
 
-    fn load_from_app_data_with_credentials(
+    fn load_from_app_data_with_credentials_and_endpoints(
         app_data_dir: &Path,
         app_key: Option<&str>,
         secret_key: Option<&str>,
+        endpoints: BaiduEndpoints,
     ) -> Result<Self, String> {
         let refresh_context = match (app_key, secret_key) {
             (Some(app_key), Some(secret_key))
@@ -248,7 +300,8 @@ impl BaiduNetdiskClient {
         let token = authorization
             .token
             .ok_or_else(|| "百度网盘尚未授权或授权已失效，请重新授权".to_string())?;
-        let mut client = Self::from_parts(token, app_data_dir.to_path_buf(), refresh_context)?;
+        let mut client =
+            Self::from_parts(token, app_data_dir.to_path_buf(), refresh_context, endpoints)?;
         client.authorization_revision = Some(authorization.revision);
         client.configuration_id = config_id;
         if !client.token_is_stale() || client.refresh_token(None)? {
@@ -322,13 +375,23 @@ impl BaiduNetdiskClient {
     /// 仅用于单元测试：构造一个不具备刷新能力、不落盘的客户端。
     #[cfg(test)]
     pub fn new(token: BaiduToken) -> Result<Self, String> {
-        Self::from_parts(token, PathBuf::new(), None)
+        Self::from_parts(token, PathBuf::new(), None, BaiduEndpoints::default())
+    }
+
+    /// 构造指向自定义端点（如集成测试本地 Mock 服务）的客户端。
+    pub fn with_endpoints(
+        token: BaiduToken,
+        app_data_dir: PathBuf,
+        endpoints: BaiduEndpoints,
+    ) -> Result<Self, String> {
+        Self::from_parts(token, app_data_dir, None, endpoints)
     }
 
     fn from_parts(
         token: BaiduToken,
         app_data_dir: PathBuf,
         refresh_context: Option<RefreshContext>,
+        endpoints: BaiduEndpoints,
     ) -> Result<Self, String> {
         if token.access_token.trim().is_empty() {
             return Err("百度网盘授权信息缺少 access token".to_string());
@@ -347,6 +410,7 @@ impl BaiduNetdiskClient {
             refresh_context,
             authorization_revision: None,
             configuration_id: None,
+            endpoints,
         })
     }
 
@@ -394,7 +458,7 @@ impl BaiduNetdiskClient {
             .ok_or_else(|| AUTHORIZATION_CHANGED.to_string())
     }
 
-    pub(crate) fn app_data_dir(&self) -> &Path {
+    pub fn app_data_dir(&self) -> &Path {
         &self.app_data_dir
     }
 
@@ -498,7 +562,7 @@ impl BaiduNetdiskClient {
         };
         let response = self
             .client
-            .get(OAUTH_TOKEN_URL)
+            .get(&self.endpoints.oauth_token_url)
             .timeout(Duration::from_secs(30))
             .query(&[
                 ("grant_type", "refresh_token"),
@@ -582,7 +646,7 @@ impl BaiduNetdiskClient {
         start: usize,
         limit: usize,
     ) -> Result<Option<RemoteFilePage>, String> {
-        let url = format!("{API_BASE}/rest/2.0/xpan/file");
+        let url = format!("{}/rest/2.0/xpan/file", self.endpoints.api_base);
         let limit = limit.clamp(1, 1000);
         let value = self.request_json_value(
             |client, token| {
@@ -606,10 +670,11 @@ impl BaiduNetdiskClient {
     }
 
     pub fn quota(&self) -> Result<BaiduQuota, String> {
+        let url = format!("{}/api/quota", self.endpoints.api_base);
         let body: QuotaResponse = self.request_json(
             |client, token| {
                 client
-                    .get(format!("{API_BASE}/api/quota"))
+                    .get(&url)
                     .query(&[
                         ("access_token", token),
                         ("checkfree", "1"),
@@ -630,10 +695,11 @@ impl BaiduNetdiskClient {
     pub fn delete_file(&self, remote_path: &str) -> Result<(), String> {
         let filelist = serde_json::to_string(&[remote_path])
             .map_err(|error| format!("生成百度删除请求失败：{error}"))?;
+        let url = format!("{}/rest/2.0/xpan/file", self.endpoints.api_base);
         let _: serde_json::Value = self.request_json(
             |client, token| {
                 client
-                    .post(format!("{API_BASE}/rest/2.0/xpan/file"))
+                    .post(&url)
                     .query(&[
                         ("method", "filemanager"),
                         ("opera", "delete"),
@@ -662,7 +728,7 @@ impl BaiduNetdiskClient {
                 }
                 Err(_) => {}
             }
-            let url = format!("{API_BASE}/rest/2.0/xpan/file");
+            let url = format!("{}/rest/2.0/xpan/file", self.endpoints.api_base);
             let value = self.request_json_value(
                 |client, token| {
                     client
@@ -714,7 +780,7 @@ impl BaiduNetdiskClient {
         }
         let block_list = serde_json::to_string(&block_md5)
             .map_err(|err| format!("生成百度分片清单失败：{err}"))?;
-        let url = format!("{API_BASE}/rest/2.0/xpan/file");
+        let url = format!("{}/rest/2.0/xpan/file", self.endpoints.api_base);
         let precreate: PrecreateResponse = self.request_json(
             |client, token| {
                 client
@@ -735,7 +801,7 @@ impl BaiduNetdiskClient {
         let upload_id = precreate
             .uploadid
             .ok_or_else(|| "百度预创建未返回 uploadid".to_string())?;
-        let url = format!("{UPLOAD_API_BASE}/rest/2.0/pcs/file");
+        let url = format!("{}/rest/2.0/pcs/file", self.endpoints.upload_api_base);
         let located: LocateResponse = self.request_json(
             |client, token| {
                 client
@@ -951,7 +1017,7 @@ impl BaiduNetdiskClient {
         if let Some(err) = first_error.into_inner().unwrap() {
             return Err(err);
         }
-        let url = format!("{API_BASE}/rest/2.0/xpan/file");
+        let url = format!("{}/rest/2.0/xpan/file", self.endpoints.api_base);
         let created: CreatedFileResponse = self.request_json(
             |client, token| {
                 client
@@ -989,7 +1055,7 @@ impl BaiduNetdiskClient {
     ) -> Result<String, String> {
         let fsids = serde_json::to_string(&[remote.fs_id])
             .map_err(|err| format!("生成百度下载请求失败：{err}"))?;
-        let url = format!("{API_BASE}/rest/2.0/xpan/multimedia");
+        let url = format!("{}/rest/2.0/xpan/multimedia", self.endpoints.api_base);
         let metadata: MetaResponse = self.request_json(
             |client, token| {
                 client
@@ -2225,6 +2291,7 @@ mod tests {
             token("stale", Some(super::now_millis().saturating_sub(1))),
             workspace.app_data(),
             None,
+            super::BaiduEndpoints::default(),
         )
         .expect("client");
         assert!(

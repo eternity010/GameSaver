@@ -1,11 +1,11 @@
-mod app_state;
+pub mod app_state;
 mod commands;
 mod cover_protocol;
-mod domain;
+pub mod domain;
 mod events;
 mod logging;
-mod repositories;
-mod services;
+pub mod repositories;
+pub mod services;
 #[cfg(test)]
 mod test_support;
 

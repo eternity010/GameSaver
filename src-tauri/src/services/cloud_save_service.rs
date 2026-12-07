@@ -1,4 +1,5 @@
 use crate::{
+    app_state::AppState,
     commands::baidu_commands::validate_remote_package_path,
     domain::{
         compare_created_at, is_safe_path_segment, Game, SaveFileEntry, SaveProfile, SaveVersion,
@@ -187,6 +188,22 @@ impl CloudSaveService {
         version: &SaveVersion,
         on_progress: &(impl Fn(u8, &str) -> bool + Sync),
     ) -> Result<(PathBuf, String, u64), String> {
+        Self::package_save_version_in(
+            app.state::<AppState>().inner(),
+            game,
+            profile,
+            version,
+            on_progress,
+        )
+    }
+
+    pub fn package_save_version_in(
+        state: &AppState,
+        game: &Game,
+        profile: &SaveProfile,
+        version: &SaveVersion,
+        on_progress: &(impl Fn(u8, &str) -> bool + Sync),
+    ) -> Result<(PathBuf, String, u64), String> {
         let temp_dir = std::env::temp_dir();
         let zip_path = temp_dir.join(format!(
             "gamesaver-save-pkg-{}.zip",
@@ -203,13 +220,35 @@ impl CloudSaveService {
         write_save_package(
             &zip_path,
             &meta,
-            |entry| read_entry_bytes(app, game, profile, entry),
+            |entry| read_entry_bytes_in(state, game, profile, entry),
             on_progress,
         )
     }
 
     pub fn upload_save_version(
         app: &AppHandle,
+        client: &BaiduNetdiskClient,
+        game: &Game,
+        profile: &SaveProfile,
+        version: &SaveVersion,
+        keep_limit: usize,
+        on_progress: impl Fn(u8, &str) -> bool + Sync,
+        begin_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<CloudSaveManifestVersion, String> {
+        Self::upload_save_version_in(
+            app.state::<AppState>().inner(),
+            client,
+            game,
+            profile,
+            version,
+            keep_limit,
+            on_progress,
+            begin_commit,
+        )
+    }
+
+    pub fn upload_save_version_in(
+        state: &AppState,
         client: &BaiduNetdiskClient,
         game: &Game,
         profile: &SaveProfile,
@@ -250,7 +289,7 @@ impl CloudSaveService {
         }
         check_progress(&on_progress, 10, "正在打包本地存档")?;
         let (zip_path, sha256, size) =
-            Self::package_save_version(app, game, profile, version, &on_progress)?;
+            Self::package_save_version_in(state, game, profile, version, &on_progress)?;
         let _temporary_zip = TemporaryFileGuard(zip_path.clone());
 
         let upload_result = (|| -> Result<RemoteFile, String> {
@@ -316,6 +355,25 @@ impl CloudSaveService {
 
     pub fn download_and_import_save_version(
         app: &AppHandle,
+        client: &BaiduNetdiskClient,
+        game: &Game,
+        remote_version: &CloudSaveManifestVersion,
+        on_progress: impl Fn(u8, &str) -> bool,
+    ) -> Result<SaveVersion, String> {
+        let data_dir = app_data_dir(app)?;
+        Self::download_and_import_save_version_in(
+            &data_dir,
+            app.state::<AppState>().inner(),
+            client,
+            game,
+            remote_version,
+            on_progress,
+        )
+    }
+
+    pub fn download_and_import_save_version_in(
+        app_data_dir: &Path,
+        state: &AppState,
         client: &BaiduNetdiskClient,
         game: &Game,
         remote_version: &CloudSaveManifestVersion,
@@ -396,14 +454,13 @@ impl CloudSaveService {
         import_archive_objects(
             &mut archive,
             &expected_entries,
-            |hash, data| SaveRepository::write_object(app, hash, data),
+            |hash, data| SaveRepository::write_object_in(state, hash, data),
             &on_progress,
         )?;
 
         drop(archive);
         let _ = fs::remove_file(&target_zip);
 
-        let state = app.state::<crate::app_state::AppState>();
         check_progress(&on_progress, 83, "正在登记本地存档版本")?;
         state.with_store_mut(|store| {
             if let Some(existing) = store.save_versions.iter().find(|v| {
@@ -414,7 +471,7 @@ impl CloudSaveService {
                 }
             } else {
                 store.save_versions.push(imported_version.clone());
-                GameRepository::persist(app, store)?;
+                GameRepository::persist_in(app_data_dir, store)?;
             }
             Ok(())
         })?;
@@ -433,29 +490,62 @@ impl CloudSaveService {
         confirm_targets: impl FnOnce(&RestorePlan) -> Result<(), String>,
         begin_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<SaveVersion, String> {
-        SaveRepository::ensure_no_pending_restore(app, &game.game_uid)?;
-        let imported = Self::download_and_import_save_version(
-            app,
+        let data_dir = app_data_dir(app)?;
+        Self::download_and_restore_cloud_save_in(
+            &data_dir,
+            app.state::<AppState>().inner(),
+            client,
+            game,
+            profile,
+            remote_version,
+            on_progress,
+            confirm_targets,
+            begin_commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_and_restore_cloud_save_in(
+        app_data_dir: &Path,
+        state: &AppState,
+        client: &BaiduNetdiskClient,
+        game: &Game,
+        profile: &SaveProfile,
+        remote_version: &CloudSaveManifestVersion,
+        on_progress: impl Fn(u8, &str) -> bool,
+        confirm_targets: impl FnOnce(&RestorePlan) -> Result<(), String>,
+        begin_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<SaveVersion, String> {
+        SaveRepository::ensure_no_pending_restore_in(app_data_dir, &game.game_uid)?;
+        let imported = Self::download_and_import_save_version_in(
+            app_data_dir,
+            state,
             client,
             game,
             remote_version,
             &on_progress,
         )?;
-        let state = app.state::<crate::app_state::AppState>();
         state.ensure_save_restore_idle(&game.game_uid)?;
-        let plan = SaveRepository::plan_restore(app, game, profile, &imported)?;
+        let plan = SaveRepository::plan_restore_in(state, game, profile, &imported)?;
         check_progress(&on_progress, 84, "等待确认存档恢复目录")?;
         confirm_targets(&plan)?;
         state.ensure_save_restore_idle(&game.game_uid)?;
         check_progress(&on_progress, 85, "正在保护当前本地存档")?;
-        let current_backup = protect_current_save_version(app, game, profile)?;
+        let current_backup = protect_current_save_version_in(app_data_dir, state, game, profile)?;
         check_progress(&on_progress, 89, "正在准备恢复物理存档")?;
         begin_commit()?;
         on_progress(90, "正在恢复物理存档文件");
-        let receipt = SaveRepository::restore_confirmed(app, game, profile, plan, current_backup.as_ref(), |pct, msg| {
-            let _ = on_progress(90 + (pct as f32 * 0.1) as u8, msg);
-        })?;
-        let state = app.state::<crate::app_state::AppState>();
+        let receipt = SaveRepository::restore_confirmed_in(
+            app_data_dir,
+            state,
+            game,
+            profile,
+            plan,
+            current_backup.as_ref(),
+            |pct, msg| {
+                let _ = on_progress(90 + (pct as f32 * 0.1) as u8, msg);
+            },
+        )?;
         state.with_store_mut(|candidate| {
             let Some(game_record) = candidate
                 .games
@@ -469,7 +559,7 @@ impl CloudSaveService {
             };
             game_record.latest_save_version_id = Some(imported.version_id.clone());
             receipt.record_commit(candidate);
-            if let Err(error) = GameRepository::persist(app, candidate) {
+            if let Err(error) = GameRepository::persist_in(app_data_dir, candidate) {
                 return Err(match SaveRepository::rollback_restore(receipt) {
                     Ok(()) => format!("保存云端存档恢复结果失败，已回滚存档：{error}"),
                     Err(rollback_error) => format!(
@@ -576,13 +666,27 @@ impl CloudSaveService {
 
     pub fn get_overview(app: &AppHandle, game: &Game) -> Result<CloudSaveOverview, String> {
         let data_dir = app_data_dir(app)?;
-        let baidu_config = BaiduConfigRepository::load(&data_dir)?;
+        let client = BaiduNetdiskClient::load_configured(&data_dir).ok();
+        Self::get_overview_with_client(
+            &data_dir,
+            app.state::<AppState>().inner(),
+            client.as_ref(),
+            game,
+        )
+    }
+
+    pub fn get_overview_with_client(
+        app_data_dir: &Path,
+        state: &AppState,
+        client: Option<&BaiduNetdiskClient>,
+        game: &Game,
+    ) -> Result<CloudSaveOverview, String> {
+        let baidu_config = BaiduConfigRepository::load(app_data_dir)?;
         let auto_sync_save = baidu_config
             .as_ref()
             .map(|c| c.auto_sync_save)
             .unwrap_or(true);
 
-        let state = app.state::<crate::app_state::AppState>();
         let store = state
             .store
             .lock()
@@ -604,8 +708,7 @@ impl CloudSaveService {
         });
         let latest_local_created_at = latest_local.map(|v| v.created_at.clone());
 
-        let client = BaiduNetdiskClient::load_configured(&data_dir);
-        let Ok(client) = client else {
+        let Some(client) = client else {
             return Ok(CloudSaveOverview {
                 status: CloudSaveSyncStatusView {
                     auto_sync_save,
@@ -621,7 +724,7 @@ impl CloudSaveService {
             });
         };
 
-        let manifest = Self::fetch_manifest(&client, &game.game_key, &game.game_uid)?;
+        let manifest = Self::fetch_manifest(client, &game.game_key, &game.game_uid)?;
         let cloud_versions = manifest
             .as_ref()
             .map(|m| m.versions.clone())
@@ -1010,12 +1113,12 @@ impl Drop for TemporaryFileGuard {
     }
 }
 
-fn protect_current_save_version(
-    app: &AppHandle,
+fn protect_current_save_version_in(
+    app_data_dir: &Path,
+    state: &AppState,
     game: &Game,
     profile: &SaveProfile,
 ) -> Result<Option<SaveVersion>, String> {
-    let state = app.state::<crate::app_state::AppState>();
     let latest = {
         let store = state
             .store
@@ -1034,7 +1137,7 @@ fn protect_current_save_version(
                 .cloned()
         })
     };
-    let protected = SaveRepository::commit(app, game, profile, latest.as_ref(), |_, _| {})?;
+    let protected = SaveRepository::commit_in(state, game, profile, latest.as_ref(), |_, _| {})?;
     let Some(protected) = protected else {
         return Ok(latest);
     };
@@ -1049,7 +1152,7 @@ fn protect_current_save_version(
             .find(|candidate_game| candidate_game.game_uid == game.game_uid)
             .ok_or_else(|| "游戏记录不存在".to_string())?;
         game_record.latest_save_version_id = Some(protected_id);
-        GameRepository::persist(app, candidate)?;
+        GameRepository::persist_in(app_data_dir, candidate)?;
         Ok(())
     });
     crate::repositories::release_pending_objects(&pending);
@@ -1062,14 +1165,14 @@ fn protect_current_save_version(
 /// 活文件 —— 但**必须复算哈希**：包内清单写的是条目原哈希（`version.clone()`），下载侧
 /// 正是拿它逐项校验，这里若放行一份内容不符的数据，就会产出一份「看着存在、永远还原不了」
 /// 的云端备份。宁可让上传失败，也不要留下假备份。
-fn read_entry_bytes(
-    app: &AppHandle,
+fn read_entry_bytes_in(
+    state: &AppState,
     game: &Game,
     profile: &SaveProfile,
     entry: &SaveFileEntry,
 ) -> Result<Vec<u8>, String> {
     let hash = entry.object_hash.as_deref();
-    let object = hash.map(|hash| SaveRepository::read_object(app, hash));
+    let object = hash.map(|hash| SaveRepository::read_object_in(state, hash));
     resolve_entry_bytes(hash, &entry.relative_path, object, || {
         read_file_from_scope(game, profile, entry)
     })

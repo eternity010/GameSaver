@@ -1,24 +1,32 @@
 use crate::domain::{store::CURRENT_SCHEMA_VERSION, AppStore};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tauri::{AppHandle, Manager};
 
 use super::store_file::{atomic_replace, load_with_recovery};
 
 const STORE_LABEL: &str = "游戏库数据";
 
-/// 上一次落盘内容的哈希，用于在内容未变化时跳过整块重写。
-static LAST_PERSISTED_HASH: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+/// 上一次落盘的路径与内容哈希，用于在内容未变化时跳过整块重写。
+/// 按路径区分，避免多目录/测试场景下不同 `store.json` 互相命中缓存。
+static LAST_PERSISTED_HASH: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
 
 pub struct GameRepository;
 
 impl GameRepository {
     pub fn store_path(app: &AppHandle) -> Result<PathBuf, String> {
-        Ok(app
+        let data_dir = app
             .path()
             .app_data_dir()
-            .map_err(|err| format!("解析 GameSaver 数据目录失败：{err}"))?
-            .join("store.json"))
+            .map_err(|err| format!("解析 GameSaver 数据目录失败：{err}"))?;
+        Ok(Self::store_path_in(&data_dir))
+    }
+
+    pub fn store_path_in(app_data_dir: &Path) -> PathBuf {
+        app_data_dir.join("store.json")
     }
 
     /// 读取游戏库。
@@ -28,7 +36,15 @@ impl GameRepository {
     /// 这里先交给 [`load_with_recovery`] 尝试从崩溃残留中恢复，只有确认确实没有
     /// 任何残留时才返回空库。
     pub fn load(app: &AppHandle) -> Result<AppStore, String> {
-        let path = Self::store_path(app)?;
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析 GameSaver 数据目录失败：{err}"))?;
+        Self::load_in(&data_dir)
+    }
+
+    pub fn load_in(app_data_dir: &Path) -> Result<AppStore, String> {
+        let path = Self::store_path_in(app_data_dir);
         let Some(bytes) = load_with_recovery(&path, STORE_LABEL, is_parseable_store)? else {
             return Ok(AppStore::default());
         };
@@ -47,19 +63,27 @@ impl GameRepository {
             if repaired_legacy_roots {
                 crate::logging::info("已自动修复历史存档配置的根目录类型（如 Custom/LocalAppData -> LocalLow）");
             }
-            Self::persist(app, &store)?;
+            Self::persist_in(app_data_dir, &store)?;
         } else {
             let mut hasher = Sha256::new();
             hasher.update(&bytes);
             if let Ok(mut guard) = LAST_PERSISTED_HASH.lock() {
-                *guard = Some(hasher.finalize().into());
+                *guard = Some((path, hasher.finalize().into()));
             }
         }
         Ok(store)
     }
 
     pub fn persist(app: &AppHandle, store: &AppStore) -> Result<(), String> {
-        let path = Self::store_path(app)?;
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析 GameSaver 数据目录失败：{err}"))?;
+        Self::persist_in(&data_dir, store)
+    }
+
+    pub fn persist_in(app_data_dir: &Path, store: &AppStore) -> Result<(), String> {
+        let path = Self::store_path_in(app_data_dir);
         let mut candidate = store.clone();
         candidate.normalize();
         let bytes = serde_json::to_vec_pretty(&candidate)
@@ -70,11 +94,14 @@ impl GameRepository {
         let hash: [u8; 32] = hasher.finalize().into();
 
         if let Ok(mut guard) = LAST_PERSISTED_HASH.lock() {
-            if guard.as_ref() == Some(&hash) && path.exists() {
+            if guard.as_ref().is_some_and(|(cached_path, cached_hash)| {
+                cached_path == &path && cached_hash == &hash
+            }) && path.exists()
+            {
                 return Ok(());
             }
             atomic_replace(&path, &bytes, STORE_LABEL)?;
-            *guard = Some(hash);
+            *guard = Some((path, hash));
             return Ok(());
         }
 

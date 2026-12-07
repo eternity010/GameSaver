@@ -61,9 +61,19 @@ impl SaveRepository {
         game: &Game,
         profile: &SaveProfile,
         latest: Option<&SaveVersion>,
+        on_progress: impl FnMut(u8, &str),
+    ) -> Result<Option<SaveVersion>, String> {
+        Self::commit_in(app.state::<AppState>().inner(), game, profile, latest, on_progress)
+    }
+
+    pub fn commit_in(
+        state: &AppState,
+        game: &Game,
+        profile: &SaveProfile,
+        latest: Option<&SaveVersion>,
         mut on_progress: impl FnMut(u8, &str),
     ) -> Result<Option<SaveVersion>, String> {
-        let known_paths = game_known_save_paths(app, &game.game_uid)?;
+        let known_paths = game_known_save_paths_in(state, &game.game_uid)?;
         let lock = REPOSITORY_LOCK.get_or_init(|| Mutex::new(()));
         let _guard = lock.lock().map_err(|_| "存档仓库锁定失败".to_string())?;
         let scan = scan_profile_files(profile, latest, &known_paths)?;
@@ -101,7 +111,7 @@ impl SaveRepository {
                         &file.relative_path,
                     )
                     .iter()
-                    .any(|old_entry| collected_is_unmodified(file, old_entry, app))
+                    .any(|old_entry| collected_is_unmodified_in(file, old_entry, state))
                 });
                 if all_unmodified {
                     scan.verify_roots()?;
@@ -118,7 +128,7 @@ impl SaveRepository {
                 &file.relative_path,
             )
             .iter()
-            .find(|entry| collected_is_unmodified(file, entry, app))
+            .find(|entry| collected_is_unmodified_in(file, entry, state))
             .and_then(|entry| entry.object_hash.clone());
 
             let (hash, size) = if let Some(hash) = cached_hash {
@@ -127,7 +137,7 @@ impl SaveRepository {
                 let (bytes, size) = read_stable_file(&file.path)
                     .map_err(|error| unavailable_save_root(&file.path, error))?;
                 let hash = sha256_bytes(&bytes);
-                Self::write_object_locked(app, &hash, &bytes)?;
+                Self::write_object_locked_in(state, &hash, &bytes)?;
                 (hash, size)
             };
 
@@ -189,7 +199,11 @@ impl SaveRepository {
     }
 
     pub fn list_objects_root(app: &AppHandle) -> Result<PathBuf, String> {
-        Ok(repository_root(app)?.join("objects").join("sha256"))
+        Self::list_objects_root_in(app.state::<AppState>().inner())
+    }
+
+    pub fn list_objects_root_in(state: &AppState) -> Result<PathBuf, String> {
+        Ok(repository_root_in(state)?.join("objects").join("sha256"))
     }
 
     pub(crate) fn restore_after_body_swap(
@@ -206,7 +220,18 @@ impl SaveRepository {
     }
 
     pub(crate) fn ensure_no_pending_restore(app: &AppHandle, game_uid: &str) -> Result<(), String> {
-        if Self::has_pending_restore(app, game_uid)? {
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+        Self::ensure_no_pending_restore_in(&data_dir, game_uid)
+    }
+
+    pub fn ensure_no_pending_restore_in(
+        app_data_dir: &Path,
+        game_uid: &str,
+    ) -> Result<(), String> {
+        if Self::has_pending_restore_in(app_data_dir, game_uid)? {
             return Err(
                 "存在未收尾的存档恢复，请在传输中心重试恢复，或重启 GameSaver 后再试".into(),
             );
@@ -215,8 +240,15 @@ impl SaveRepository {
     }
 
     pub(crate) fn has_pending_restore(app: &AppHandle, game_uid: &str) -> Result<bool, String> {
-        let data_dir = app.path().app_data_dir().map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-        restore_journal::has_pending(&data_dir, game_uid)
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+        Self::has_pending_restore_in(&data_dir, game_uid)
+    }
+
+    pub fn has_pending_restore_in(app_data_dir: &Path, game_uid: &str) -> Result<bool, String> {
+        restore_journal::has_pending(app_data_dir, game_uid)
     }
 
     pub fn recover_restore_journals(data_dir: &Path, store: &mut AppStore) -> Result<(), String> {
@@ -254,8 +286,32 @@ impl SaveRepository {
         current_backup: Option<&SaveVersion>,
         on_progress: impl Fn(u8, &str),
     ) -> Result<RestoreReceipt, String> {
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+        Self::restore_confirmed_in(
+            &data_dir,
+            app.state::<AppState>().inner(),
+            game,
+            profile,
+            plan,
+            current_backup,
+            on_progress,
+        )
+    }
+
+    pub fn restore_confirmed_in(
+        app_data_dir: &Path,
+        state: &AppState,
+        game: &Game,
+        profile: &SaveProfile,
+        plan: RestorePlan,
+        current_backup: Option<&SaveVersion>,
+        on_progress: impl Fn(u8, &str),
+    ) -> Result<RestoreReceipt, String> {
         let protection = RestoreProtection::from_version(game, profile, current_backup);
-        Self::apply_restore(app, plan, &protection, on_progress)
+        Self::apply_restore_in(app_data_dir, state, plan, &protection, on_progress)
     }
 
     #[cfg(test)]
@@ -278,10 +334,35 @@ impl SaveRepository {
         protection: &RestoreProtection,
         on_progress: impl Fn(u8, &str),
     ) -> Result<RestoreReceipt, String> {
-        Self::ensure_no_pending_restore(app, &plan.game_uid)?;
-        let objects_root = Self::list_objects_root(app)?;
-        let data_dir = app.path().app_data_dir().map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-        Self::restore_plan(&objects_root, &restore_journal::directory(&data_dir), plan, protection, on_progress)
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+        Self::apply_restore_in(
+            &data_dir,
+            app.state::<AppState>().inner(),
+            plan,
+            protection,
+            on_progress,
+        )
+    }
+
+    fn apply_restore_in(
+        app_data_dir: &Path,
+        state: &AppState,
+        plan: RestorePlan,
+        protection: &RestoreProtection,
+        on_progress: impl Fn(u8, &str),
+    ) -> Result<RestoreReceipt, String> {
+        Self::ensure_no_pending_restore_in(app_data_dir, &plan.game_uid)?;
+        let objects_root = Self::list_objects_root_in(state)?;
+        Self::restore_plan(
+            &objects_root,
+            &restore_journal::directory(app_data_dir),
+            plan,
+            protection,
+            on_progress,
+        )
     }
 
     fn restore_plan(
@@ -329,7 +410,16 @@ impl SaveRepository {
         profile: &SaveProfile,
         version: &SaveVersion,
     ) -> Result<RestorePlan, String> {
-        let known_paths = game_known_save_paths(app, &game.game_uid)?;
+        Self::plan_restore_in(app.state::<AppState>().inner(), game, profile, version)
+    }
+
+    pub fn plan_restore_in(
+        state: &AppState,
+        game: &Game,
+        profile: &SaveProfile,
+        version: &SaveVersion,
+    ) -> Result<RestorePlan, String> {
+        let known_paths = game_known_save_paths_in(state, &game.game_uid)?;
         Self::plan_restore_with_history(game, profile, version, &known_paths)
     }
 
@@ -415,7 +505,14 @@ impl SaveRepository {
     }
 
     pub fn collect_garbage(app: &AppHandle, versions: &[SaveVersion]) -> Result<usize, String> {
-        Self::collect_garbage_in_library(&app.state::<AppState>().library_root_path()?, versions)
+        Self::collect_garbage_in(app.state::<AppState>().inner(), versions)
+    }
+
+    pub fn collect_garbage_in(
+        state: &AppState,
+        versions: &[SaveVersion],
+    ) -> Result<usize, String> {
+        Self::collect_garbage_in_library(&state.library_root_path()?, versions)
     }
 
     pub(crate) fn collect_garbage_in_library(
@@ -589,9 +686,13 @@ impl SaveRepository {
     }
 
     pub fn write_object(app: &AppHandle, hash: &str, bytes: &[u8]) -> Result<(), String> {
+        Self::write_object_in(app.state::<AppState>().inner(), hash, bytes)
+    }
+
+    pub fn write_object_in(state: &AppState, hash: &str, bytes: &[u8]) -> Result<(), String> {
         let lock = REPOSITORY_LOCK.get_or_init(|| Mutex::new(()));
         let _guard = lock.lock().map_err(|_| "存档仓库锁定失败".to_string())?;
-        Self::write_object_locked(app, hash, bytes)
+        Self::write_object_locked_in(state, hash, bytes)
     }
 
     /// 暂时保护一份尚未写入版本清单的对象集合，避免并发 GC 把导入/提交中的对象删掉。
@@ -605,7 +706,11 @@ impl SaveRepository {
     }
 
     pub fn read_object(app: &AppHandle, hash: &str) -> Result<Vec<u8>, String> {
-        let objects_root = Self::list_objects_root(app)?;
+        Self::read_object_in(app.state::<AppState>().inner(), hash)
+    }
+
+    pub fn read_object_in(state: &AppState, hash: &str) -> Result<Vec<u8>, String> {
+        let objects_root = Self::list_objects_root_in(state)?;
         let path = object_path(&objects_root, hash)?;
         let metadata =
             fs::symlink_metadata(&path).map_err(|_| format!("存档对象不存在：{hash}"))?;
@@ -620,12 +725,20 @@ impl SaveRepository {
     }
 
     pub fn object_path(app: &AppHandle, hash: &str) -> Result<PathBuf, String> {
-        let objects_root = Self::list_objects_root(app)?;
+        Self::object_path_in(app.state::<AppState>().inner(), hash)
+    }
+
+    pub fn object_path_in(state: &AppState, hash: &str) -> Result<PathBuf, String> {
+        let objects_root = Self::list_objects_root_in(state)?;
         object_path(&objects_root, hash)
     }
 
     pub fn object_exists(app: &AppHandle, hash: &str) -> bool {
-        match Self::object_path(app, hash) {
+        Self::object_exists_in(app.state::<AppState>().inner(), hash)
+    }
+
+    pub fn object_exists_in(state: &AppState, hash: &str) -> bool {
+        match Self::object_path_in(state, hash) {
             Ok(path) => fs::symlink_metadata(&path)
                 .ok()
                 .filter(|metadata| is_regular_object_file(metadata))
@@ -635,13 +748,13 @@ impl SaveRepository {
         }
     }
 
-    fn write_object_locked(app: &AppHandle, hash: &str, bytes: &[u8]) -> Result<(), String> {
+    fn write_object_locked_in(state: &AppState, hash: &str, bytes: &[u8]) -> Result<(), String> {
         let hash = hash.trim().to_ascii_lowercase();
-        let target_hash = object_path(&Self::list_objects_root(app)?, &hash)?;
+        let root = Self::list_objects_root_in(state)?;
+        let target_hash = object_path(&root, &hash)?;
         if sha256_bytes(bytes) != hash {
             return Err(format!("存档对象内容与哈希不一致：{hash}"));
         }
-        let root = Self::list_objects_root(app)?;
         let directory = root.join(&hash[..2]);
         let target = target_hash;
         if let Ok(metadata) = fs::symlink_metadata(&target) {
@@ -731,7 +844,7 @@ fn protect_pending_objects(version: &SaveVersion) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) struct RestorePlan {
+pub struct RestorePlan {
     game_uid: String,
     groups: Vec<RestoreGroup>,
     pub unmatched_deletions: usize,
@@ -1847,8 +1960,7 @@ fn known_save_paths<'a>(versions: impl Iterator<Item = &'a SaveVersion>) -> Know
     paths
 }
 
-fn game_known_save_paths(app: &AppHandle, game_uid: &str) -> Result<KnownSavePaths, String> {
-    let state = app.state::<AppState>();
+fn game_known_save_paths_in(state: &AppState, game_uid: &str) -> Result<KnownSavePaths, String> {
     let store = state.store.lock().map_err(|_| "读取存档历史失败".to_string())?;
     Ok(known_save_paths(store.save_versions.iter().filter(|version| version.game_uid == game_uid)))
 }
@@ -2483,11 +2595,8 @@ fn read_stable_file_with_retry(
     Err(format!("读取存档文件失败：{}", path.display()))
 }
 
-fn repository_root(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app
-        .state::<AppState>()
-        .saves_root()?
-        .join(".gamesaver-repository"))
+fn repository_root_in(state: &AppState) -> Result<PathBuf, String> {
+    Ok(state.saves_root()?.join(".gamesaver-repository"))
 }
 
 fn effective_entry_key(file: &SaveFileEntry) -> String {
@@ -2554,10 +2663,10 @@ fn entries_at_location<'a>(
         .unwrap_or(&[])
 }
 
-fn collected_is_unmodified(
+fn collected_is_unmodified_in(
     file: &CollectedFile,
     old_entry: &SaveFileEntry,
-    app: &AppHandle,
+    state: &AppState,
 ) -> bool {
     if !collected_matches_entry(file, old_entry) {
         return false;
@@ -2571,7 +2680,7 @@ fn collected_is_unmodified(
     match (old_entry.mtime_ms, file.mtime_ms) {
         (Some(old_mtime), Some(cur_mtime)) if old_mtime == cur_mtime => {
             let hash = old_entry.object_hash.as_ref().unwrap();
-            SaveRepository::object_exists(app, hash)
+            SaveRepository::object_exists_in(state, hash)
         }
         _ => false,
     }
