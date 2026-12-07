@@ -800,4 +800,222 @@ mod tests {
     fn character_at(characters: &[char], index: usize) -> char {
         characters.get(index).copied().unwrap_or('\0')
     }
+
+    /// 核心跨端 DTO 的 JSON 线格式契约：守住 `#[serde(rename_all = "camelCase")]`
+    /// 与前端 `src/api.ts` / `src/domain/game.ts` 依赖的关键字段名，防止无意改名导致运行期 `undefined`。
+    #[test]
+    fn core_dtos_serialize_expected_camel_case_wire_fields() {
+        use crate::{
+            commands::add_game_commands::{AddGameSourceInspection, ExecutableCandidate},
+            domain::{
+                AppTask, Game, SaveProfile, SaveScope, TaskCategory, TaskRetry, TaskStatus,
+                TaskSummary,
+            },
+            services::{
+                CloudSaveManifestVersion, CloudSaveOverview, CloudSaveSyncStatusView,
+                LaunchPrecheck,
+            },
+        };
+
+        let game = Game::new_pending("Demo", r"E:\Games\g1", "Game.exe");
+        let game_json = serde_json::to_value(&game).unwrap();
+        for key in [
+            "gameUid",
+            "gameKey",
+            "displayName",
+            "managedPath",
+            "lifecycle",
+            "health",
+            "cloudStatus",
+            "launch",
+            "saveProfileId",
+            "saveProtectionSkipped",
+            "lastPlayedAt",
+            "latestSaveVersionId",
+        ] {
+            assert!(game_json.get(key).is_some(), "Game 缺少字段 {key}: {game_json}");
+        }
+        assert!(game_json["launch"].get("executableRelativePath").is_some());
+
+        let scope = SaveScope::new_manual(r"C:\Saves\Demo".into());
+        let profile = SaveProfile::new(
+            game.game_uid.clone(),
+            "hash".into(),
+            vec![scope],
+            90,
+            "1000".into(),
+        );
+        let profile_json = serde_json::to_value(&profile).unwrap();
+        for key in ["profileId", "gameUid", "executableHash", "scopes", "keepVersions"] {
+            assert!(profile_json.get(key).is_some(), "SaveProfile 缺少字段 {key}");
+        }
+        for key in [
+            "rootType",
+            "rootPath",
+            "confirmedFiles",
+            "includeDirectories",
+            "excludePatterns",
+            "excludeDirectories",
+            "unknownFilePolicy",
+        ] {
+            assert!(
+                profile_json["scopes"][0].get(key).is_some(),
+                "SaveScope 缺少字段 {key}"
+            );
+        }
+
+        let task = AppTask {
+            task_id: "t1".into(),
+            task_type: "sync_cloud_save".into(),
+            category: Some(TaskCategory::CloudSaveSync),
+            status: TaskStatus::Failed,
+            progress: 40,
+            message: "failed".into(),
+            game_uid: Some(game.game_uid.clone()),
+            result: Some(serde_json::json!({"heavy": true})),
+            error: Some("net".into()),
+            retry: Some(TaskRetry {
+                operation: "sync_cloud_save".into(),
+                game_uid: game.game_uid.clone(),
+                game_key: None,
+                version_id: Some("v1".into()),
+                remote_path: None,
+                remote_fs_id: None,
+            }),
+            created_at: "1000".into(),
+            cancel_requested: false,
+            cancellable: Some(true),
+        };
+        let task_json = serde_json::to_value(&task).unwrap();
+        for key in [
+            "taskId",
+            "taskType",
+            "category",
+            "status",
+            "progress",
+            "message",
+            "gameUid",
+            "result",
+            "error",
+            "retry",
+            "createdAt",
+            "cancellable",
+        ] {
+            assert!(task_json.get(key).is_some(), "AppTask 缺少字段 {key}");
+        }
+        let summary_json = serde_json::to_value(TaskSummary::from(&task)).unwrap();
+        assert!(summary_json.get("taskId").is_some());
+        assert!(summary_json.get("retry").is_some());
+        assert!(
+            summary_json.get("result").is_none(),
+            "TaskSummary 必须省略 result 负载"
+        );
+
+        let precheck = LaunchPrecheck {
+            game_uid: game.game_uid.clone(),
+            can_launch: true,
+            body_directory_exists: true,
+            executable_exists: true,
+            save_profile_ready: true,
+            valid_scope_count: 1,
+            issues: vec![],
+        };
+        let precheck_json = serde_json::to_value(&precheck).unwrap();
+        for key in [
+            "gameUid",
+            "canLaunch",
+            "bodyDirectoryExists",
+            "executableExists",
+            "saveProfileReady",
+            "validScopeCount",
+            "issues",
+        ] {
+            assert!(precheck_json.get(key).is_some(), "LaunchPrecheck 缺少字段 {key}");
+        }
+
+        let overview = CloudSaveOverview {
+            status: CloudSaveSyncStatusView {
+                auto_sync_save: true,
+                local_version_count: 1,
+                cloud_version_count: 1,
+                latest_local_created_at: Some("1000".into()),
+                latest_cloud_created_at: Some("1000".into()),
+                latest_cloud_version_id: Some("v1".into()),
+                sync_state: "synced".into(),
+                warnings: vec![],
+            },
+            versions: vec![CloudSaveManifestVersion {
+                version_id: "v1".into(),
+                created_at: "1000".into(),
+                package_path: "/apps/GameSaver/saves/demo/v1.zip".into(),
+                package_fs_id: 1,
+                package_size: 128,
+                package_sha256: Some("a".repeat(64)),
+                file_count: 1,
+                total_bytes: 64,
+                device_name: Some("PC".into()),
+            }],
+        };
+        let overview_json = serde_json::to_value(&overview).unwrap();
+        for key in [
+            "autoSyncSave",
+            "localVersionCount",
+            "cloudVersionCount",
+            "latestLocalCreatedAt",
+            "latestCloudCreatedAt",
+            "latestCloudVersionId",
+            "syncState",
+            "warnings",
+        ] {
+            assert!(
+                overview_json["status"].get(key).is_some(),
+                "CloudSaveSyncStatusView 缺少字段 {key}"
+            );
+        }
+        for key in [
+            "versionId",
+            "createdAt",
+            "packagePath",
+            "packageFsId",
+            "packageSize",
+            "packageSha256",
+            "fileCount",
+            "totalBytes",
+            "deviceName",
+        ] {
+            assert!(
+                overview_json["versions"][0].get(key).is_some(),
+                "CloudSaveManifestVersion 缺少字段 {key}"
+            );
+        }
+
+        let inspection = AddGameSourceInspection {
+            source_path: r"D:\Games\Demo".into(),
+            suggested_display_name: "Demo".into(),
+            selected_executable: Some(r"D:\Games\Demo\Demo.exe".into()),
+            candidates: vec![ExecutableCandidate {
+                path: r"D:\Games\Demo\Demo.exe".into(),
+                relative_path: "Demo.exe".into(),
+                file_name: "Demo.exe".into(),
+            }],
+        };
+        let inspection_json = serde_json::to_value(&inspection).unwrap();
+        for key in [
+            "sourcePath",
+            "suggestedDisplayName",
+            "selectedExecutable",
+            "candidates",
+        ] {
+            assert!(
+                inspection_json.get(key).is_some(),
+                "AddGameSourceInspection 缺少字段 {key}"
+            );
+        }
+        for key in ["path", "relativePath", "fileName"] {
+            assert!(
+                inspection_json["candidates"][0].get(key).is_some(),
+                "ExecutableCandidate 缺少字段 {key}"
+            );
+        }
+    }
 }

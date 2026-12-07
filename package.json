@@ -8,7 +8,16 @@
     "build": "vue-tsc --noEmit && vite build",
     "build:installer:test": "node scripts/build-test-installer.mjs",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test": "node scripts/run-tests.mjs all",
+    "test:fast": "node scripts/run-tests.mjs fast",
+    "test:integration": "node scripts/run-tests.mjs integration",
+    "test:fe": "node scripts/run-tests.mjs fe",
+    "test:fe:unit": "vitest run",
+    "test:fe:watch": "vitest",
+    "test:fe:legacy": "node scripts/state-management.test.cjs",
+    "test:rs:unit": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+    "test:rs:integration": "cargo test --manifest-path src-tauri/Cargo.toml --test \"*\""
   },
   "dependencies": {
     "@lucide/vue": "^1.24.0",
@@ -19,8 +28,11 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.10.1",
     "@vitejs/plugin-vue": "^6.0.6",
+    "@vue/test-utils": "^2.6.0",
+    "happy-dom": "^21.0.4",
     "typescript": "~6.0.2",
     "vite": "^8.0.9",
+    "vitest": "^5.1.2",
     "vue-tsc": "^2.2.12"
   }
 }
