@@ -644,7 +644,7 @@ pub fn install_cloud_game(
     Ok(task_id)
 }
 
-fn reserve_cloud_install(
+pub fn reserve_cloud_install(
     state: &AppState,
     game_uid: &str,
     game_key: &str,
@@ -672,7 +672,7 @@ fn reserve_cloud_install(
     reserved
 }
 
-fn finish_cloud_install_task(
+pub fn finish_cloud_install_task(
     state: &AppState,
     task_id: &str,
     game_uid: &str,
@@ -1068,7 +1068,7 @@ pub fn upload_game_body_package(
     Ok(task_id)
 }
 
-fn finish_upload_body_task(
+pub fn finish_upload_body_task(
     state: &AppState,
     task_id: &str,
     package_claim: &str,
@@ -1226,8 +1226,36 @@ fn upload_body_task(
     version: &GameBodyVersion,
     package_path: Option<&Path>,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
-    update_upload_record(app, &game.game_uid, &version.version_id, "syncing", None)?;
+    let base_data_dir = app_data_dir(app)?;
+    let client = load_baidu_client(app)?;
+    upload_body_task_in(
+        &base_data_dir,
+        app.state::<AppState>().inner(),
+        &client,
+        task_id,
+        game,
+        version,
+        package_path,
+    )
+}
+
+pub fn upload_body_task_in(
+    base_data_dir: &Path,
+    state: &AppState,
+    client: &BaiduNetdiskClient,
+    task_id: &str,
+    game: &Game,
+    version: &GameBodyVersion,
+    package_path: Option<&Path>,
+) -> Result<serde_json::Value, String> {
+    update_upload_record_in(
+        base_data_dir,
+        state,
+        &game.game_uid,
+        &version.version_id,
+        "syncing",
+        None,
+    )?;
     let package_path =
         package_path.ok_or_else(|| "该本体版本没有本地 ZIP，无法上传".to_string())?;
     if !package_path.is_file() {
@@ -1237,14 +1265,14 @@ fn upload_body_task(
         .map_err(|error| format!("读取本体 ZIP 大小失败：{error}"))?
         .len();
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         2,
         "正在校验本体 ZIP",
         None,
     );
-    let quota = load_baidu_client(app)?.quota()?;
+    let quota = client.quota()?;
     if quota.free < package_size {
         return Err(format!(
             "百度网盘剩余空间不足：需要 {} MB，可用 {} MB",
@@ -1257,11 +1285,10 @@ fn upload_body_task(
         version,
         &game.launch.executable_relative_path,
     )?;
-    let client = load_baidu_client(app)?;
     let directory = remote_body_dir(&game.game_key)?;
     client.ensure_directory(&directory)?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         2,
@@ -1275,18 +1302,19 @@ fn upload_body_task(
         version.sha256.as_deref(),
         |progress, message| {
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 progress.min(90),
                 message,
                 None,
             );
-            !TaskService::is_cancelled(&state, task_id)
+            !TaskService::is_cancelled(state, task_id)
         },
     )?;
-    update_upload_record(
-        app,
+    update_upload_record_in(
+        base_data_dir,
+        state,
         &game.game_uid,
         &version.version_id,
         "synced",
@@ -1294,18 +1322,20 @@ fn upload_body_task(
     )
     .map_err(|error| format!("{BODY_MANIFEST_PENDING_PREFIX}{error}"))?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         92,
         "本体包已上传，正在更新云端版本清单",
         None,
     );
-    sync_cloud_manifest(app, &state, &client, &game.game_uid)
-        .and_then(|manifest| persist_body_publication(app, &state, &game.game_uid, &manifest))
+    sync_cloud_manifest_in(base_data_dir, state, client, &game.game_uid)
+        .and_then(|manifest| {
+            persist_body_publication_in(base_data_dir, state, &game.game_uid, &manifest)
+        })
         .map_err(|error| format!("{BODY_MANIFEST_PENDING_PREFIX}{error}"))?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         98,
@@ -1328,10 +1358,32 @@ fn download_body_task(
     remote_path: &str,
     remote_fs_id: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
+    let base_data_dir = app_data_dir(app)?;
     let client = load_baidu_client(app)?;
+    download_body_task_in(
+        &base_data_dir,
+        app.state::<AppState>().inner(),
+        &client,
+        task_id,
+        game,
+        directory,
+        remote_path,
+        remote_fs_id,
+    )
+}
+
+pub fn download_body_task_in(
+    base_data_dir: &Path,
+    state: &AppState,
+    client: &BaiduNetdiskClient,
+    task_id: &str,
+    game: &Game,
+    directory: &str,
+    remote_path: &str,
+    remote_fs_id: Option<u64>,
+) -> Result<serde_json::Value, String> {
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         3,
@@ -1346,11 +1398,10 @@ fn download_body_task(
         })
         .cloned()
         .ok_or_else(|| "百度网盘中没有找到这个本体包，可能已被删除".to_string())?;
-    let base_data_dir = app_data_dir(app)?;
     let temporary_root = base_data_dir.join("cloud-manifest-temp");
     let manifest_cache_root = base_data_dir.join("cloud-manifest-cache");
     let cloud_manifest = CloudManifestService::read(
-        &client,
+        client,
         &remote_files,
         directory,
         &temporary_root,
@@ -1366,7 +1417,7 @@ fn download_body_task(
         return Err("云端本体包未登记在版本清单中，已停止下载".to_string());
     }
     let temporary_version_id = Uuid::new_v4().to_string();
-    let cache_root = body_package_cache_root(app)?;
+    let cache_root = state.body_packages_root()?;
     let temporary_path = BodyPackageService::package_path(
         &cache_root,
         &game.game_uid,
@@ -1375,14 +1426,14 @@ fn download_body_task(
     let downloaded_sha256 =
         client.download_file(&remote, &temporary_path, |progress, message| {
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 progress,
                 message,
                 None,
             );
-            !TaskService::is_cancelled(&state, task_id)
+            !TaskService::is_cancelled(state, task_id)
         })?;
     let manifest = match BodyPackageService::validate_package_with_known_hash(
         &temporary_path,
@@ -1440,7 +1491,7 @@ fn download_body_task(
             .body_versions
             .retain(|item| !(item.game_uid == game.game_uid && item.version_id == version_id));
         candidate.body_versions.push(body_version);
-        if let Err(error) = GameRepository::persist(app, candidate) {
+        if let Err(error) = GameRepository::persist_in(base_data_dir, candidate) {
             let _ = std::fs::remove_file(&package_path);
             return Err(format!("保存下载的本体版本失败：{error}"));
         }
@@ -1460,19 +1511,43 @@ fn delete_remote_body_task(
     remote_path: &str,
     remote_fs_id: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
+    let base_data_dir = app_data_dir(app)?;
+    let client = load_baidu_client(app)?;
+    delete_remote_body_task_in(
+        &base_data_dir,
+        app.state::<AppState>().inner(),
+        &client,
+        task_id,
+        local_game,
+        game_key,
+        directory,
+        remote_path,
+        remote_fs_id,
+    )
+}
+
+pub fn delete_remote_body_task_in(
+    base_data_dir: &Path,
+    state: &AppState,
+    client: &BaiduNetdiskClient,
+    task_id: &str,
+    local_game: Option<&Game>,
+    game_key: &str,
+    directory: &str,
+    remote_path: &str,
+    remote_fs_id: Option<u64>,
+) -> Result<serde_json::Value, String> {
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         10,
         "正在删除云端本体包",
         None,
     );
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         return Err("任务已取消".to_string());
     }
-    let client = load_baidu_client(app)?;
     let remote = client
         .list(directory)?
         .into_iter()
@@ -1484,24 +1559,23 @@ fn delete_remote_body_task(
         .ok_or_else(|| "百度网盘中没有找到这个本体包，可能已被删除".to_string())?;
     client.delete_file(&remote.path)?;
     if let Some(game) = local_game {
-        clear_upload_record(app, &game.game_uid, &remote.path, remote.fs_id)?;
-        sync_cloud_manifest(app, &state, &client, &game.game_uid)?;
+        clear_upload_record_in(base_data_dir, state, &game.game_uid, &remote.path, remote.fs_id)?;
+        sync_cloud_manifest_in(base_data_dir, state, client, &game.game_uid)?;
     } else {
-        rebuild_remote_manifest(app, &client, directory, game_key)?;
+        rebuild_remote_manifest_in(base_data_dir, client, directory, game_key)?;
     }
     Ok(
         serde_json::json!({ "remotePath": remote.path, "remoteFsId": remote.fs_id, "size": remote.size }),
     )
 }
 
-fn rebuild_remote_manifest(
-    app: &AppHandle,
+fn rebuild_remote_manifest_in(
+    base_data_dir: &Path,
     client: &BaiduNetdiskClient,
     directory: &str,
     game_key: &str,
 ) -> Result<(), String> {
     let remote_files = client.list(directory)?;
-    let base_data_dir = app_data_dir(app)?;
     let temporary_root = base_data_dir.join("cloud-manifest-temp");
     let cache_root = base_data_dir.join("cloud-manifest-cache");
     let existing = CloudManifestService::read(
@@ -1539,13 +1613,13 @@ fn rebuild_remote_manifest(
     Ok(())
 }
 
-fn clear_upload_record(
-    app: &AppHandle,
+fn clear_upload_record_in(
+    base_data_dir: &Path,
+    state: &AppState,
     game_uid: &str,
     remote_path: &str,
     remote_fs_id: u64,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
     state.with_store_mut(|candidate| {
         for version in candidate.body_versions.iter_mut().filter(|version| {
             version.game_uid == game_uid
@@ -1557,7 +1631,7 @@ fn clear_upload_record(
             version.remote_fs_id = None;
             version.remote_size = None;
         }
-        GameRepository::persist(app, candidate)?;
+        GameRepository::persist_in(base_data_dir, candidate)?;
         Ok(())
     })
 }
@@ -1569,7 +1643,25 @@ fn update_upload_record(
     status: &str,
     remote: Option<&RemoteFile>,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
+    let base_data_dir = app_data_dir(app)?;
+    update_upload_record_in(
+        &base_data_dir,
+        app.state::<AppState>().inner(),
+        game_uid,
+        version_id,
+        status,
+        remote,
+    )
+}
+
+pub fn update_upload_record_in(
+    base_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+    version_id: &str,
+    status: &str,
+    remote: Option<&RemoteFile>,
+) -> Result<(), String> {
     state.with_store_mut(|candidate| {
         let version = candidate
             .body_versions
@@ -1582,13 +1674,13 @@ fn update_upload_record(
             version.remote_fs_id = Some(remote.fs_id);
             version.remote_size = Some(remote.size);
         }
-        GameRepository::persist(app, candidate)?;
+        GameRepository::persist_in(base_data_dir, candidate)?;
         Ok(())
     })
 }
 
-fn sync_cloud_manifest(
-    app: &AppHandle,
+fn sync_cloud_manifest_in(
+    base_data_dir: &Path,
     state: &AppState,
     client: &BaiduNetdiskClient,
     game_uid: &str,
@@ -1608,7 +1700,7 @@ fn sync_cloud_manifest(
     client.ensure_directory(&remote_dir)?;
     let remote_files = client.list(&remote_dir)?;
     let versions = store.body_versions;
-    let temporary_root = app_data_dir(app)?.join("cloud-manifest-temp");
+    let temporary_root = base_data_dir.join("cloud-manifest-temp");
     let manifest = CloudManifestService::rebuild(
         client,
         &remote_dir,
@@ -1618,19 +1710,19 @@ fn sync_cloud_manifest(
         &versions,
         &temporary_root,
     )?;
-    sync_cloud_catalog(app, state, client, game_uid, &remote_dir)?;
+    sync_cloud_catalog_in(base_data_dir, state, client, game_uid, &remote_dir)?;
     Ok(manifest)
 }
 
-fn persist_body_publication(
-    app: &AppHandle,
+fn persist_body_publication_in(
+    base_data_dir: &Path,
     state: &AppState,
     game_uid: &str,
     manifest: &CloudBodyManifest,
 ) -> Result<(), String> {
     state.with_store_mut(|candidate| {
         if record_body_publication(candidate, game_uid, manifest) {
-            GameRepository::persist(app, candidate)?;
+            GameRepository::persist_in(base_data_dir, candidate)?;
         }
         Ok(())
     })
@@ -1669,23 +1761,41 @@ fn repair_cloud_body_manifest_task(
     game: &Game,
     directory: &str,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
+    let base_data_dir = app_data_dir(app)?;
+    let client = load_baidu_client(app)?;
+    repair_cloud_body_manifest_task_in(
+        &base_data_dir,
+        app.state::<AppState>().inner(),
+        &client,
+        task_id,
+        game,
+        directory,
+    )
+}
+
+pub fn repair_cloud_body_manifest_task_in(
+    base_data_dir: &Path,
+    state: &AppState,
+    client: &BaiduNetdiskClient,
+    task_id: &str,
+    game: &Game,
+    directory: &str,
+) -> Result<serde_json::Value, String> {
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         5,
         "正在读取云端本体包",
         None,
     );
-    let client = load_baidu_client(app)?;
     client.ensure_directory(directory)?;
     let remote_files = match client.list(directory) {
         Ok(files) => files,
         Err(error) if error.contains("(-9)") || error.contains("(-8)") => Vec::new(),
         Err(error) => return Err(error),
     };
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         return Err("任务已取消".to_string());
     }
     let local_versions = state
@@ -1702,7 +1812,7 @@ fn repair_cloud_body_manifest_task(
         .filter(|file| !file.is_dir && file.path.to_ascii_lowercase().ends_with(".zip"))
         .count();
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         35,
@@ -1710,24 +1820,24 @@ fn repair_cloud_body_manifest_task(
         None,
     );
     let manifest = CloudManifestService::rebuild(
-        &client,
+        client,
         directory,
         &game.game_key,
         &game.game_uid,
         &remote_files,
         &local_versions,
-        &app_data_dir(app)?.join("cloud-manifest-temp"),
+        &base_data_dir.join("cloud-manifest-temp"),
     )?;
-    sync_cloud_catalog(app, &state, &client, &game.game_uid, directory)?;
-    persist_body_publication(app, &state, &game.game_uid, &manifest)?;
+    sync_cloud_catalog_in(base_data_dir, state, client, &game.game_uid, directory)?;
+    persist_body_publication_in(base_data_dir, state, &game.game_uid, &manifest)?;
     Ok(serde_json::json!({
         "versionCount": manifest.versions.len(),
         "remoteFileCount": remote_files.len(),
     }))
 }
 
-fn sync_cloud_catalog(
-    app: &AppHandle,
+fn sync_cloud_catalog_in(
+    base_data_dir: &Path,
     state: &AppState,
     client: &BaiduNetdiskClient,
     game_uid: &str,
@@ -1742,7 +1852,6 @@ fn sync_cloud_catalog(
         .find(|game| game.game_uid == game_uid)
         .cloned()
         .ok_or_else(|| "游戏不存在，无法同步云端游戏信息".to_string())?;
-    let base_data_dir = app_data_dir(app)?;
     let temporary_root = base_data_dir.join("cloud-manifest-temp");
     let cache_root = base_data_dir.join("cloud-manifest-cache");
     CloudManifestService::write_catalog(
@@ -1779,14 +1888,35 @@ fn install_cloud_game_task(
     remote_path: &str,
     remote_fs_id: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
-    if TaskService::is_cancelled(&state, task_id) {
+    let base_data_dir = app_data_dir(app)?;
+    let client = load_baidu_client(app)?;
+    install_cloud_game_task_in(
+        &base_data_dir,
+        app.state::<AppState>().inner(),
+        &client,
+        task_id,
+        game_uid,
+        target,
+        remote_path,
+        remote_fs_id,
+    )
+}
+
+pub fn install_cloud_game_task_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    client: &BaiduNetdiskClient,
+    task_id: &str,
+    game_uid: &str,
+    target: &CloudInstallTarget,
+    remote_path: &str,
+    remote_fs_id: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    if TaskService::is_cancelled(state, task_id) {
         return Err("任务已取消".to_string());
     }
-    let app_data_dir = app_data_dir(app)?;
-    let client = load_baidu_client(app)?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         3,
@@ -1808,7 +1938,7 @@ fn install_cloud_game_task(
     let temporary_root = app_data_dir.join("cloud-manifest-temp");
     let cache_root = app_data_dir.join("cloud-manifest-cache");
     let catalog = CloudManifestService::read_catalog(
-        &client,
+        client,
         &remote_files,
         &directory,
         &temporary_root,
@@ -1819,7 +1949,7 @@ fn install_cloud_game_task(
         return Err("云端游戏信息已变化，请刷新商店后重试".to_string());
     }
     let manifest = CloudManifestService::read(
-        &client,
+        client,
         &remote_files,
         &directory,
         &temporary_root,
@@ -1841,7 +1971,7 @@ fn install_cloud_game_task(
         &cache_root,
         remote.size.saturating_add(package.total_bytes),
     )?;
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         return Err("任务已取消".to_string());
     }
     let transaction_id = Uuid::new_v4().to_string();
@@ -1853,7 +1983,7 @@ fn install_cloud_game_task(
         journal_path: journal_path.clone(),
     };
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         5,
@@ -1862,16 +1992,16 @@ fn install_cloud_game_task(
     );
     let downloaded_sha256 = client.download_file(&remote, &package_path, |progress, message| {
         TaskService::update(
-            &state,
+            state,
             task_id,
             TaskStatus::Running,
             5 + ((u16::from(progress) * 74) / 100) as u8,
             message,
             None,
         );
-        !TaskService::is_cancelled(&state, task_id)
+        !TaskService::is_cancelled(state, task_id)
     })?;
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         let _ = std::fs::remove_file(&package_path);
         return Err("任务已取消".to_string());
     }
@@ -1887,7 +2017,7 @@ fn install_cloud_game_task(
         );
     }
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         82,
@@ -1909,7 +2039,7 @@ fn install_cloud_game_task(
         &downloaded_sha256,
         |progress, message| {
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 82 + ((u16::from(progress) * 13) / 100) as u8,
@@ -1917,9 +2047,9 @@ fn install_cloud_game_task(
                 None,
             )
         },
-        || TaskService::is_cancelled(&state, task_id),
+        || TaskService::is_cancelled(state, task_id),
     )?;
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err("任务已取消".to_string());
     }
@@ -1938,7 +2068,7 @@ fn install_cloud_game_task(
         .cloned()
         .collect::<Vec<_>>();
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         96,
@@ -1946,7 +2076,7 @@ fn install_cloud_game_task(
         None,
     );
     GameBodyInstallService::preserve_managed_saves(target, &profiles, &staging, || {
-        TaskService::is_cancelled(&state, task_id)
+        TaskService::is_cancelled(state, task_id)
     })?;
     // 游戏对象与封面在此组装：封面要走一次网络下载，放到 store 锁外完成，
     // 避免安装期间长时间占住锁、阻塞其他读写者。
@@ -1954,7 +2084,7 @@ fn install_cloud_game_task(
     if game.cover.is_none() {
         let manifest_cache_root = app_data_dir.join("cloud-manifest-cache");
         if let Ok(Some(cover_bytes)) = CloudManifestService::read_cover(
-            &client,
+            client,
             &remote_files,
             &directory,
             &temporary_root,
@@ -1989,10 +2119,10 @@ fn install_cloud_game_task(
         remote_fs_id: Some(remote.fs_id),
         remote_size: Some(remote.size),
     };
-    TaskService::begin_commit(&state, task_id)?;
+    TaskService::begin_commit(state, task_id)?;
     let mut previous_package = None;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         99,
@@ -2009,7 +2139,7 @@ fn install_cloud_game_task(
             previous_package = state.with_store_mut(|candidate| {
                 let previous_package =
                     GameBodyInstallService::record_install(candidate, target, game, body_version)?;
-                GameRepository::persist(app, candidate)
+                GameRepository::persist_in(app_data_dir, candidate)
                     .map_err(|error| format!("保存已安装游戏记录失败：{error}"))?;
                 Ok(previous_package)
             })?;
@@ -2104,6 +2234,16 @@ fn reconcile_local_body_versions(
     game_uid: &str,
     remote: &RemoteBodyPackageList,
 ) -> Result<(), String> {
+    let base_data_dir = app_data_dir(app)?;
+    reconcile_local_body_versions_in(&base_data_dir, state, game_uid, remote)
+}
+
+pub fn reconcile_local_body_versions_in(
+    base_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+    remote: &RemoteBodyPackageList,
+) -> Result<(), String> {
     state.with_store_mut(|candidate| {
         let mut changed = false;
         for version in candidate
@@ -2154,7 +2294,7 @@ fn reconcile_local_body_versions(
         if !changed {
             return Ok(());
         }
-        GameRepository::persist(app, candidate)?;
+        GameRepository::persist_in(base_data_dir, candidate)?;
         Ok(())
     })
 }
@@ -2206,7 +2346,7 @@ fn ensure_game(state: &AppState, game_uid: &str) -> Result<(), String> {
     load_game(state, game_uid).map(|_| ())
 }
 
-fn reserve_transfer(state: &AppState, game_uid: &str) -> Result<(), String> {
+pub fn reserve_transfer(state: &AppState, game_uid: &str) -> Result<(), String> {
     state.claim_operation(game_uid, "该游戏已有本体或存档操作正在进行")?;
     let running = state
         .running_games
@@ -2224,7 +2364,7 @@ fn reserve_transfer(state: &AppState, game_uid: &str) -> Result<(), String> {
     }
 }
 
-fn release_transfer(state: &AppState, game_uid: &str) {
+pub fn release_transfer(state: &AppState, game_uid: &str) {
     state.release_operation(&AppState::game_operation_key(game_uid));
 }
 
@@ -2236,10 +2376,6 @@ pub(crate) fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map_err(|err| format!("解析 GameSaver 数据目录失败：{err}"))
-}
-
-fn body_package_cache_root(app: &AppHandle) -> Result<PathBuf, String> {
-    app.state::<AppState>().body_packages_root()
 }
 
 pub(crate) fn remote_body_dir(game_key: &str) -> Result<String, String> {

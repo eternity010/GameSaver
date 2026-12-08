@@ -6,6 +6,7 @@ use crate::{
     repositories::{save_repository::RestorePlan, GameRepository, SaveRepository},
     services::{GameLibraryService, TaskService},
 };
+use std::path::Path;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -231,31 +232,56 @@ fn restore_version_task(
     version: &SaveVersion,
     latest: Option<&SaveVersion>,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
-    ensure_maintenance_allowed(&state, &game.game_uid)?;
-    SaveRepository::ensure_no_pending_restore(app, &game.game_uid)?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    restore_version_task_in(
+        &data_dir,
+        app.state::<AppState>().inner(),
+        task_id,
+        game,
+        profile,
+        version,
+        latest,
+        |plan| confirm_restore_targets(app, game, plan),
+    )
+}
+
+pub fn restore_version_task_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    task_id: &str,
+    game: &crate::domain::Game,
+    profile: &SaveProfile,
+    version: &SaveVersion,
+    latest: Option<&SaveVersion>,
+    confirm_targets: impl FnOnce(&RestorePlan) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    ensure_maintenance_allowed(state, &game.game_uid)?;
+    SaveRepository::ensure_no_pending_restore_in(app_data_dir, &game.game_uid)?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         2,
         "正在确认存档恢复范围",
         None,
     );
-    let plan = SaveRepository::plan_restore(app, game, profile, version)?;
-    confirm_restore_targets(app, game, &plan)?;
-    ensure_maintenance_allowed(&state, &game.game_uid)?;
+    let plan = SaveRepository::plan_restore_in(state, game, profile, version)?;
+    confirm_targets(&plan)?;
+    ensure_maintenance_allowed(state, &game.game_uid)?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         5,
         "正在保护当前存档",
         None,
     );
-    let protected = SaveRepository::commit(app, game, profile, latest, |progress, message| {
+    let protected = SaveRepository::commit_in(state, game, profile, latest, |progress, message| {
         TaskService::update(
-            &state,
+            state,
             task_id,
             TaskStatus::Running,
             5 + progress / 4,
@@ -286,7 +312,7 @@ fn restore_version_task(
                 profile.keep_versions,
                 &[version.version_id.as_str()],
             );
-            GameRepository::persist(app, candidate)?;
+            GameRepository::persist_in(app_data_dir, candidate)?;
             Ok(pruned)
         });
         match result {
@@ -294,7 +320,7 @@ fn restore_version_task(
             // SaveRepository::prune_game_save_versions。
             Ok(pruned) => {
                 if let Some(versions) = pruned.as_ref() {
-                    let _ = SaveRepository::collect_garbage(app, versions);
+                    let _ = SaveRepository::collect_garbage_in(state, versions);
                 }
             }
             Err(error) => {
@@ -309,23 +335,31 @@ fn restore_version_task(
         crate::repositories::release_pending_objects(version);
     }
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         35,
         "当前存档已保护，正在校验目标版本",
         None,
     );
-    let receipt = SaveRepository::restore_confirmed(app, game, profile, plan, pending_protected.as_ref().or(latest), |progress, message| {
-        TaskService::update(
-            &state,
-            task_id,
-            TaskStatus::Running,
-            35 + (u16::from(progress) * 3 / 5) as u8,
-            message,
-            None,
-        );
-    })?;
+    let receipt = SaveRepository::restore_confirmed_in(
+        app_data_dir,
+        state,
+        game,
+        profile,
+        plan,
+        pending_protected.as_ref().or(latest),
+        |progress, message| {
+            TaskService::update(
+                state,
+                task_id,
+                TaskStatus::Running,
+                35 + (u16::from(progress) * 3 / 5) as u8,
+                message,
+                None,
+            );
+        },
+    )?;
     // 恢复会把「当前存在、但目标版本里没有」的受保护文件移除掉（见 `RestoreReceipt`）。
     // 在 receipt 被 move 进闭包之前先把数量取出来，交给任务摘要与终态文案 —— 别让它静默
     // 发生（存档管理审查 V10）。
@@ -343,7 +377,7 @@ fn restore_version_task(
         };
         game_record.latest_save_version_id = Some(version.version_id.clone());
         receipt.record_commit(candidate);
-        if let Err(error) = GameRepository::persist(app, candidate) {
+        if let Err(error) = GameRepository::persist_in(app_data_dir, candidate) {
             return Err(match SaveRepository::rollback_restore(receipt) {
                 Ok(()) => format!("保存恢复结果失败，已回滚存档：{error}"),
                 Err(rollback_error) => {
@@ -361,11 +395,10 @@ fn restore_version_task(
     }))
 }
 
-pub(crate) fn confirm_restore_targets(
-    app: &AppHandle,
+pub fn format_restore_confirmation_message(
     game: &crate::domain::Game,
     plan: &RestorePlan,
-) -> Result<(), String> {
+) -> String {
     let targets = plan.targets()
         .map(|path| format!("• {}", path.display()))
         .collect::<Vec<_>>()
@@ -384,11 +417,20 @@ pub(crate) fn confirm_restore_targets(
             plan.excluded_entries
         ));
     }
-    let dialog = app.dialog()
-        .message(format!(
-            "将恢复「{}」的存档。\n\n目标目录：\n{targets}\n\n写入 {written} 个文件，移除 {removed} 个目标版本不包含的受保护文件。{warning}\n确认后会先保护当前存档，再开始恢复。",
-            game.display_name
-        ))
+    format!(
+        "将恢复「{}」的存档。\n\n目标目录：\n{targets}\n\n写入 {written} 个文件，移除 {removed} 个目标版本不包含的受保护文件。{warning}\n确认后会先保护当前存档，再开始恢复。",
+        game.display_name
+    )
+}
+
+pub(crate) fn confirm_restore_targets(
+    app: &AppHandle,
+    game: &crate::domain::Game,
+    plan: &RestorePlan,
+) -> Result<(), String> {
+    let dialog = app
+        .dialog()
+        .message(format_restore_confirmation_message(game, plan))
         .title("确认存档恢复目标")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancel);
@@ -405,10 +447,29 @@ fn delete_versions_task(
     game_uid: &str,
     version_ids: &[String],
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
-    ensure_maintenance_allowed(&state, game_uid)?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    delete_versions_task_in(
+        &data_dir,
+        app.state::<AppState>().inner(),
+        task_id,
+        game_uid,
+        version_ids,
+    )
+}
+
+pub fn delete_versions_task_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    task_id: &str,
+    game_uid: &str,
+    version_ids: &[String],
+) -> Result<serde_json::Value, String> {
+    ensure_maintenance_allowed(state, game_uid)?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         25,
@@ -440,11 +501,11 @@ fn delete_versions_task(
         // 版本）就应当保留 —— 它代表本地当前内容，改写成最新一版会让下一次游戏退出
         // 白多出一个版本（存档管理审查 V5 / AppStore::repair_latest_save_version_id）。
         candidate.repair_latest_save_version_id(game_uid);
-        GameRepository::persist(app, candidate)?;
+        GameRepository::persist_in(app_data_dir, candidate)?;
         Ok(candidate.save_versions.clone())
     })?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         70,
@@ -453,14 +514,14 @@ fn delete_versions_task(
     );
     let mut summary =
         serde_json::json!({ "removedVersions": version_ids.len(), "removedObjects": 0 });
-    match SaveRepository::collect_garbage(app, &versions) {
+    match SaveRepository::collect_garbage_in(state, &versions) {
         Ok(removed_objects) => summary["removedObjects"] = serde_json::json!(removed_objects),
         Err(error) => summary["garbageCollectionError"] = serde_json::json!(error),
     }
     Ok(summary)
 }
 
-fn load_version_context(
+pub fn load_version_context(
     state: &AppState,
     game_uid: &str,
     version_id: &str,
@@ -511,7 +572,7 @@ fn load_version_context(
     Ok((game, profile, version, latest))
 }
 
-fn ensure_version_exists(state: &AppState, game_uid: &str, version_id: &str) -> Result<(), String> {
+pub fn ensure_version_exists(state: &AppState, game_uid: &str, version_id: &str) -> Result<(), String> {
     let store = state
         .store
         .lock()
@@ -537,7 +598,7 @@ fn ensure_version_exists(state: &AppState, game_uid: &str, version_id: &str) -> 
     Ok(())
 }
 
-fn versions_to_remove(
+pub fn versions_to_remove(
     state: &AppState,
     game_uid: &str,
     keep_versions: usize,
@@ -583,7 +644,7 @@ fn ensure_maintenance_allowed(state: &AppState, game_uid: &str) -> Result<(), St
     Ok(())
 }
 
-pub(crate) fn reserve_maintenance(state: &AppState, game_uid: &str) -> Result<(), String> {
+pub fn reserve_maintenance(state: &AppState, game_uid: &str) -> Result<(), String> {
     if state
         .running_games
         .lock()
@@ -595,6 +656,6 @@ pub(crate) fn reserve_maintenance(state: &AppState, game_uid: &str) -> Result<()
     state.claim_operation(game_uid, "该游戏已有存档版本操作正在进行")
 }
 
-pub(crate) fn release_maintenance(state: &AppState, game_uid: &str) {
+pub fn release_maintenance(state: &AppState, game_uid: &str) {
     state.release_operation(&AppState::game_operation_key(game_uid));
 }

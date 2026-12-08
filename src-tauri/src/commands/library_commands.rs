@@ -36,14 +36,20 @@ pub async fn get_library_settings(app: AppHandle) -> Result<LibrarySettingsView,
 }
 
 fn library_settings_blocking(app: AppHandle) -> Result<LibrarySettingsView, String> {
-    let state = app.state::<AppState>();
-    let root = state.library_root_path()?;
-    let usage = LibraryService::usage(&root)?;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("解析数据目录失败：{error}"))?;
-    let pending = LibraryMigration::pending(&data_dir)?;
+    library_settings_in(app.state::<AppState>().inner(), &data_dir)
+}
+
+pub fn library_settings_in(
+    state: &AppState,
+    data_dir: &Path,
+) -> Result<LibrarySettingsView, String> {
+    let root = state.library_root_path()?;
+    let usage = LibraryService::usage(&root)?;
+    let pending = LibraryMigration::pending(data_dir)?;
     Ok(LibrarySettingsView {
         library_root: root.to_string_lossy().to_string(),
         games_path: root.join("games").to_string_lossy().to_string(),
@@ -79,7 +85,10 @@ pub async fn get_library_storage_overview(app: AppHandle) -> Result<LibraryStora
 }
 
 fn library_storage_overview_blocking(app: AppHandle) -> Result<LibraryStorageOverview, String> {
-    let state = app.state::<AppState>();
+    library_storage_overview_in(app.state::<AppState>().inner())
+}
+
+pub fn library_storage_overview_in(state: &AppState) -> Result<LibraryStorageOverview, String> {
     let root = state.library_root_path()?;
     let store = state
         .store
@@ -111,6 +120,12 @@ pub fn resume_library_migration_task(
     start_migration_task(app, &state, None)
 }
 
+fn migration_blocks_operations(data_dir: &Path) -> bool {
+    LibraryMigration::pending(data_dir)
+        .map(|pending| pending.is_some_and(|record| !record.cleanup_only()))
+        .unwrap_or(true)
+}
+
 fn start_migration_task(
     app: AppHandle,
     state: &AppState,
@@ -140,69 +155,26 @@ fn start_migration_task(
     ) {
         Ok(task_id) => task_id,
         Err(error) => {
-            let blocked = LibraryMigration::pending(&data_dir)
-                .map(|pending| pending.is_some_and(|record| !record.cleanup_only()))
-                .unwrap_or(true);
-            state.finish_library_migration(blocked);
+            state.finish_library_migration(migration_blocks_operations(&data_dir));
             return Err(error);
         }
     };
     let task_id_for_thread = task_id.clone();
     let worker_app = app.clone();
     let worker_data_dir = data_dir.clone();
-    let spawn = std::thread::Builder::new().name("library-migration".to_string()).spawn(move || {
-        let data_dir = worker_data_dir;
-        let state = worker_app.state::<AppState>();
-        let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            migrate_library(&worker_app, &task_id_for_thread, &data_dir, target.as_deref())
-        })).unwrap_or_else(|_| Err("迁移线程发生异常，已保留迁移日志和原库，请继续恢复或重启应用".to_string()));
-        if result.is_err() {
-            if let Ok(Some(mut record)) = LibraryMigration::pending(&data_dir) {
-                if record.copying() {
-                    if let Err(cleanup_error) = record.abort_copy(&data_dir) {
-                        result = Err(format!("{}；暂存清理失败：{cleanup_error}", result.unwrap_err()));
-                    }
-                }
-            }
-        }
-        let blocked = result.is_err()
-            && LibraryMigration::pending(&data_dir).map(|pending| pending.is_some()).unwrap_or(true);
-        state.finish_library_migration(blocked);
-        match result {
-            Ok(outcome) => TaskService::finish(
-                &state,
+    let spawn = std::thread::Builder::new()
+        .name("library-migration".to_string())
+        .spawn(move || {
+            let state = worker_app.state::<AppState>();
+            let _ = run_migration_worker_in(
+                state.inner(),
                 &task_id_for_thread,
-                TaskStatus::Success,
-                100,
-                if outcome.pending { "游戏库已切换，旧目录清理待重试" } else { "游戏库迁移处理已完成" },
-                Some(serde_json::json!({ "libraryRoot": outcome.library_root, "warning": outcome.warning, "pendingCleanup": outcome.pending })),
-                None,
-            ),
-            Err(error) if error == "任务已取消" => TaskService::finish(
-                &state,
-                &task_id_for_thread,
-                TaskStatus::Cancelled,
-                100,
-                "已取消游戏库迁移",
-                None,
-                None,
-            ),
-            Err(error) => TaskService::finish(
-                &state,
-                &task_id_for_thread,
-                TaskStatus::Failed,
-                100,
-                if blocked { "迁移待恢复，请前往平台设置继续" } else { "游戏库迁移失败，原库保留" },
-                None,
-                Some(error),
-            ),
-        }
-    });
+                &worker_data_dir,
+                target.as_deref(),
+            );
+        });
     if let Err(error) = spawn {
-        let blocked = LibraryMigration::pending(&data_dir)
-            .map(|pending| pending.is_some_and(|record| !record.cleanup_only()))
-            .unwrap_or(true);
-        state.finish_library_migration(blocked);
+        state.finish_library_migration(migration_blocks_operations(&data_dir));
         TaskService::finish(
             state,
             &task_id,
@@ -217,15 +189,84 @@ fn start_migration_task(
     Ok(task_id)
 }
 
-fn migrate_library(
-    app: &AppHandle,
+pub fn run_migration_worker_in(
+    state: &AppState,
     task_id: &str,
     data_dir: &Path,
     target: Option<&Path>,
 ) -> Result<MigrationOutcome, String> {
-    let state = app.state::<AppState>();
+    let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        migrate_library_in(state, task_id, data_dir, target)
+    }))
+    .unwrap_or_else(|_| {
+        Err("迁移线程发生异常，已保留迁移日志和原库，请继续恢复或重启应用".to_string())
+    });
+    if result.is_err() {
+        if let Ok(Some(mut record)) = LibraryMigration::pending(data_dir) {
+            if record.copying() {
+                if let Err(cleanup_error) = record.abort_copy(data_dir) {
+                    result = Err(format!(
+                        "{}；暂存清理失败：{cleanup_error}",
+                        result.unwrap_err()
+                    ));
+                }
+            }
+        }
+    }
+    let blocked = result.is_err() && migration_blocks_operations(data_dir);
+    state.finish_library_migration(blocked);
+    match &result {
+        Ok(outcome) => TaskService::finish(
+            state,
+            task_id,
+            TaskStatus::Success,
+            100,
+            if outcome.pending {
+                "游戏库已切换，旧目录清理待重试"
+            } else {
+                "游戏库迁移处理已完成"
+            },
+            Some(serde_json::json!({
+                "libraryRoot": outcome.library_root,
+                "warning": outcome.warning,
+                "pendingCleanup": outcome.pending,
+            })),
+            None,
+        ),
+        Err(error) if error == "任务已取消" => TaskService::finish(
+            state,
+            task_id,
+            TaskStatus::Cancelled,
+            100,
+            "已取消游戏库迁移",
+            None,
+            None,
+        ),
+        Err(error) => TaskService::finish(
+            state,
+            task_id,
+            TaskStatus::Failed,
+            100,
+            if blocked {
+                "迁移待恢复，请前往平台设置继续"
+            } else {
+                "游戏库迁移失败，原库保留"
+            },
+            None,
+            Some(error.clone()),
+        ),
+    }
+    result
+}
+
+pub fn migrate_library_in(
+    state: &AppState,
+    task_id: &str,
+    data_dir: &Path,
+    target: Option<&Path>,
+) -> Result<MigrationOutcome, String> {
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         1,
@@ -246,11 +287,11 @@ fn migrate_library(
         }
         let mut record = LibraryMigration::begin(data_dir, &source, target)?;
         record.copy(|progress, message| {
-            if TaskService::is_cancelled(&state, task_id) {
+            if TaskService::is_cancelled(state, task_id) {
                 return Err("任务已取消".to_string());
             }
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 progress,
@@ -259,15 +300,15 @@ fn migrate_library(
             );
             Ok(())
         })?;
-        TaskService::begin_commit(&state, task_id)?;
+        TaskService::begin_commit(state, task_id)?;
         record.mark_ready(data_dir)?;
     } else {
-        TaskService::begin_commit(&state, task_id)?;
+        TaskService::begin_commit(state, task_id)?;
     }
     let outcome = LibraryMigration::recover(data_dir, |source, target| {
         state.with_store_mut(|current| {
             LibraryService::rewrite_paths_in_place(current, source, target)?;
-            GameRepository::persist(app, current)
+            GameRepository::persist_in(data_dir, current)
         })
     })?
     .ok_or("迁移记录已不存在")?;

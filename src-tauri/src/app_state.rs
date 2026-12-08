@@ -193,7 +193,7 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) fn claim_game_update(&self, game_uid: &str, resume: bool) -> Result<(), String> {
+    pub fn claim_game_update(&self, game_uid: &str, resume: bool) -> Result<(), String> {
         let mut operations = self
             .save_operations
             .lock()
@@ -214,7 +214,7 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) fn claim_body_package(&self, game_uid: &str) -> Result<String, String> {
+    pub fn claim_body_package(&self, game_uid: &str) -> Result<String, String> {
         let game_uid = game_uid.trim();
         let mut operations = self
             .save_operations
@@ -250,7 +250,7 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) fn finish_game_update(&self, game_uid: &str, pending: bool) {
+    pub fn finish_game_update(&self, game_uid: &str, pending: bool) {
         if let Ok(mut operations) = self.save_operations.lock() {
             if pending {
                 operations.insert(Self::update_operation_key(game_uid));
@@ -317,7 +317,7 @@ impl AppState {
         operations.contains(Self::LIBRARY_MIGRATION_KEY)
     }
 
-    pub(crate) fn claim_library_migration(&self, resume: bool) -> Result<(), String> {
+    pub fn claim_library_migration(&self, resume: bool) -> Result<(), String> {
         let mut operations = self
             .save_operations
             .lock()
@@ -369,7 +369,7 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) fn finish_library_migration(&self, retain_block: bool) {
+    pub fn finish_library_migration(&self, retain_block: bool) {
         if let Ok(mut operations) = self.save_operations.lock() {
             if let Ok(mut migrating) = self.library_migration.lock() {
                 *migrating = false;

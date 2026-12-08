@@ -19,13 +19,36 @@ pub(crate) fn run_update(
     latest: Option<&SaveVersion>,
     source: &Path,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
-    SaveRepository::ensure_no_pending_restore(app, &game.game_uid)?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    run_update_in(
+        &data_dir,
+        app.state::<AppState>().inner(),
+        task_id,
+        game,
+        profile,
+        latest,
+        source,
+    )
+}
+
+pub fn run_update_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    task_id: &str,
+    game: &crate::domain::Game,
+    profile: Option<&SaveProfile>,
+    latest: Option<&SaveVersion>,
+    source: &Path,
+) -> Result<serde_json::Value, String> {
+    SaveRepository::ensure_no_pending_restore_in(app_data_dir, &game.game_uid)?;
     let games_root = state.games_root()?;
     GameBodyUpdateService::ensure_no_pending_update(&games_root, &game.game_uid)?;
     GameBodyUpdateService::validate_managed_game(&games_root, game)?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         1,
@@ -37,7 +60,7 @@ pub(crate) fn run_update(
         game,
         |count, _| {
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 3,
@@ -45,7 +68,7 @@ pub(crate) fn run_update(
                 None,
             );
         },
-        || TaskService::is_cancelled(&state, task_id),
+        || TaskService::is_cancelled(state, task_id),
     )?;
     let staging = GameBodyUpdateService::copy_to_staging(
         &plan,
@@ -53,7 +76,7 @@ pub(crate) fn run_update(
         &game.game_uid,
         |progress, message| {
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 progress,
@@ -61,14 +84,14 @@ pub(crate) fn run_update(
                 None,
             );
         },
-        || TaskService::is_cancelled(&state, task_id),
+        || TaskService::is_cancelled(state, task_id),
     )?;
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err("任务已取消".to_string());
     }
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         92,
@@ -76,9 +99,9 @@ pub(crate) fn run_update(
         None,
     );
     let protected = if let Some(profile) = profile.filter(|_| Path::new(&game.managed_path).is_dir()) {
-        match SaveRepository::commit(app, game, profile, latest, |progress, message| {
+        match SaveRepository::commit_in(state, game, profile, latest, |progress, message| {
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 92 + progress / 20,
@@ -96,7 +119,7 @@ pub(crate) fn run_update(
         None
     };
     let pending_protected = protected.clone();
-    if TaskService::is_cancelled(&state, task_id) {
+    if TaskService::is_cancelled(state, task_id) {
         if let Some(version) = pending_protected.as_ref() {
             crate::repositories::release_pending_objects(version);
         }
@@ -111,7 +134,7 @@ pub(crate) fn run_update(
         .join(&game.game_uid)
         .join(&version_id);
     let journal_path = GameBodyUpdateService::journal_path(&games_root, &game.game_uid);
-    if let Err(error) = TaskService::begin_commit(&state, task_id) {
+    if let Err(error) = TaskService::begin_commit(state, task_id) {
         if let Some(version) = pending_protected.as_ref() {
             crate::repositories::release_pending_objects(version);
         }
@@ -150,20 +173,27 @@ pub(crate) fn run_update(
         };
     let receipt = match save_target {
         Some((profile, target)) => {
-            match SaveRepository::restore_after_body_swap(app, game, profile, target, |progress, message| {
-                TaskService::update(
-                    &state,
-                    task_id,
-                    TaskStatus::Running,
-                    95 + progress / 20,
-                    message,
-                    None,
-                );
-            }) {
+            match SaveRepository::restore_after_body_swap_in(
+                app_data_dir,
+                state,
+                game,
+                profile,
+                target,
+                |progress, message| {
+                    TaskService::update(
+                        state,
+                        task_id,
+                        TaskStatus::Running,
+                        95 + progress / 20,
+                        message,
+                        None,
+                    );
+                },
+            ) {
                 Ok(receipt) => Some(receipt),
                 Err(error) => {
-                    return rollback_update(
-                        app,
+                    return rollback_update_in(
+                        app_data_dir,
                         game,
                         &swap,
                         &journal_path,
@@ -196,8 +226,8 @@ pub(crate) fn run_update(
     let mut guard = match state.store.lock() {
         Ok(store) => store,
         Err(_) => {
-            return rollback_update(
-                app,
+            return rollback_update_in(
+                app_data_dir,
                 game,
                 &swap,
                 &journal_path,
@@ -216,8 +246,8 @@ pub(crate) fn run_update(
         profile.is_some(),
     ) {
         drop(guard);
-        return rollback_update(
-            app,
+        return rollback_update_in(
+            app_data_dir,
             game,
             &swap,
             &journal_path,
@@ -229,10 +259,10 @@ pub(crate) fn run_update(
     if let Some(receipt) = receipt.as_ref() {
         receipt.record_commit(&mut candidate);
     }
-    if let Err(error) = GameRepository::persist(app, &candidate) {
+    if let Err(error) = GameRepository::persist_in(app_data_dir, &candidate) {
         drop(guard);
-        return rollback_update(
-            app,
+        return rollback_update_in(
+            app_data_dir,
             game,
             &swap,
             &journal_path,
@@ -246,7 +276,7 @@ pub(crate) fn run_update(
     });
     *guard = candidate;
     drop(guard);
-    crate::events::library_changed(&app.state::<AppState>());
+    crate::events::library_changed(state);
     if let Some(version) = pending_protected.as_ref() {
         crate::repositories::release_pending_objects(version);
     }
@@ -256,7 +286,7 @@ pub(crate) fn run_update(
     let committed = std::collections::HashSet::from([crate::domain::path_utils::normalize_path(
         &swap.archive_path,
     )]);
-    settle_update(app, &game.game_uid, &committed)
+    settle_update_in(app_data_dir, state, &game.game_uid, &committed)
         .map_err(|error| format!("游戏本体已更新，但旧文件或事务清理未完成：{error}"))?;
     Ok(serde_json::json!({ "fileCount": plan.file_count, "totalBytes": plan.total_bytes }))
 }
@@ -290,12 +320,12 @@ fn record_update(
     Ok(())
 }
 
-fn settle_update(
-    app: &AppHandle,
+fn settle_update_in(
+    app_data_dir: &Path,
+    state: &AppState,
     game_uid: &str,
     committed: &std::collections::HashSet<String>,
 ) -> Result<bool, String> {
-    let state = app.state::<AppState>();
     let root = state.games_root()?;
     GameBodyUpdateService::recover_game_update(&root, game_uid, committed, |_| {
         state.with_store_mut(|store| {
@@ -304,7 +334,7 @@ fn settle_update(
                 game_uid,
                 &mut store.body_versions,
             )?;
-            GameRepository::persist(app, store)
+            GameRepository::persist_in(app_data_dir, store)
         })
     })
 }
@@ -314,10 +344,22 @@ pub(crate) fn retry_update(
     task_id: &str,
     game_uid: &str,
 ) -> Result<serde_json::Value, String> {
-    let state = app.state::<AppState>();
-    TaskService::begin_commit(&state, task_id)?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    retry_update_in(&data_dir, app.state::<AppState>().inner(), task_id, game_uid)
+}
+
+pub fn retry_update_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    task_id: &str,
+    game_uid: &str,
+) -> Result<serde_json::Value, String> {
+    TaskService::begin_commit(state, task_id)?;
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         90,
@@ -327,7 +369,7 @@ pub(crate) fn retry_update(
     let root = state.games_root()?;
     let has_update = GameBodyUpdateService::has_pending_update(&root, game_uid)?;
     state.with_store_mut(|store| {
-        SaveRepository::recover_game_restore_journals(app, store, game_uid)
+        SaveRepository::recover_game_restore_journals_in(app_data_dir, store, game_uid)
     })?;
     if !has_update {
         return Ok(serde_json::json!({ "committed": false }));
@@ -341,7 +383,7 @@ pub(crate) fn retry_update(
         .filter(|version| version.game_uid == game_uid && !version.archive_path.is_empty())
         .map(|version| crate::domain::path_utils::normalize_path(Path::new(&version.archive_path)))
         .collect();
-    let committed = settle_update(app, game_uid, &committed)?;
+    let committed = settle_update_in(app_data_dir, state, game_uid, &committed)?;
     Ok(serde_json::json!({ "committed": committed }))
 }
 
@@ -351,7 +393,36 @@ pub(crate) fn finish_update_task(
     game_uid: &str,
     result: Result<serde_json::Value, String>,
 ) -> bool {
-    let state = app.state::<AppState>();
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        let state = app.state::<AppState>();
+        state.finish_game_update(game_uid, true);
+        TaskService::finish(
+            &state,
+            task_id,
+            TaskStatus::Failed,
+            99,
+            "游戏更新恢复或清理未完成，现场已保留，请重试",
+            None,
+            Some("解析应用数据目录失败".into()),
+        );
+        return false;
+    };
+    finish_update_task_in(
+        &data_dir,
+        app.state::<AppState>().inner(),
+        task_id,
+        game_uid,
+        result,
+    )
+}
+
+pub fn finish_update_task_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    task_id: &str,
+    game_uid: &str,
+    result: Result<serde_json::Value, String>,
+) -> bool {
     let remaining = state
         .games_root()
         .and_then(|root| GameBodyUpdateService::has_pending_update(&root, game_uid))
@@ -359,13 +430,13 @@ pub(crate) fn finish_update_task(
             if has_update {
                 Ok(true)
             } else {
-                SaveRepository::has_pending_restore(app, game_uid)
+                SaveRepository::has_pending_restore_in(app_data_dir, game_uid)
             }
         });
     let pending = remaining.as_ref().copied().unwrap_or(true);
     if pending {
         if let Err(error) = TaskService::set_retry(
-            &state,
+            state,
             task_id,
             crate::domain::TaskRetry {
                 operation: "retry_game_body_update".into(),
@@ -383,7 +454,7 @@ pub(crate) fn finish_update_task(
     state.finish_game_update(game_uid, pending);
     match result {
         Ok(summary) if !pending => TaskService::finish(
-            &state,
+            state,
             task_id,
             TaskStatus::Success,
             100,
@@ -392,7 +463,7 @@ pub(crate) fn finish_update_task(
             None,
         ),
         Err(error) if error == "任务已取消" && !pending => TaskService::finish(
-            &state,
+            state,
             task_id,
             TaskStatus::Cancelled,
             0,
@@ -406,7 +477,7 @@ pub(crate) fn finish_update_task(
                 .or_else(|| remaining.err())
                 .unwrap_or_else(|| "更新事务记录尚未完成清理".into());
             TaskService::finish(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Failed,
                 99,
@@ -423,7 +494,7 @@ pub(crate) fn finish_update_task(
     success
 }
 
-pub(crate) fn pending_updates_at_startup(
+pub fn pending_updates_at_startup(
     games_root: &Path,
     tasks: &HashMap<String, AppTask>,
 ) -> Vec<String> {
@@ -455,7 +526,13 @@ pub(crate) fn pending_updates_at_startup(
 }
 
 pub(crate) fn record_pending_updates(app: &AppHandle, uids: Vec<String>) {
-    let state = app.state::<AppState>();
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    record_pending_updates_in(&data_dir, app.state::<AppState>().inner(), uids);
+}
+
+pub fn record_pending_updates_in(app_data_dir: &Path, state: &AppState, uids: Vec<String>) {
     for uid in uids {
         let existing = state.tasks.lock().ok().and_then(|tasks| {
             tasks
@@ -475,7 +552,7 @@ pub(crate) fn record_pending_updates(app: &AppHandle, uids: Vec<String>) {
         });
         let task_id = match existing.map(Ok).unwrap_or_else(|| {
             TaskService::create(
-                &state,
+                state,
                 "retry_game_body_update",
                 crate::domain::TaskCategory::BodyTransfer,
                 Some(uid.clone()),
@@ -488,8 +565,9 @@ pub(crate) fn record_pending_updates(app: &AppHandle, uids: Vec<String>) {
                 continue;
             }
         };
-        finish_update_task(
-            app,
+        finish_update_task_in(
+            app_data_dir,
+            state,
             &task_id,
             &uid,
             Err(
@@ -500,8 +578,8 @@ pub(crate) fn record_pending_updates(app: &AppHandle, uids: Vec<String>) {
     }
 }
 
-fn rollback_update(
-    app: &AppHandle,
+fn rollback_update_in(
+    app_data_dir: &Path,
     game: &crate::domain::Game,
     swap: &crate::services::game_body_update_service::BodySwap,
     journal_path: &Path,
@@ -514,7 +592,7 @@ fn rollback_update(
     }
     let save_rollback = receipt
         .map_or(Ok(()), SaveRepository::rollback_restore)
-        .and_then(|()| SaveRepository::ensure_no_pending_restore(app, &game.game_uid));
+        .and_then(|()| SaveRepository::ensure_no_pending_restore_in(app_data_dir, &game.game_uid));
     if let Err(save_error) = save_rollback {
         return Err(format!("{error}；存档回滚尚未收尾，本体和事务已保留：{save_error}"));
     }

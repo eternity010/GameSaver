@@ -1,5 +1,5 @@
 pub mod app_state;
-mod commands;
+pub mod commands;
 mod cover_protocol;
 pub mod domain;
 mod events;

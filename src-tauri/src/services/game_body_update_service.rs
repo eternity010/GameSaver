@@ -11,7 +11,11 @@ use walkdir::WalkDir;
 
 mod workflow;
 pub(crate) use workflow::{
-    finish_update_task, pending_updates_at_startup, record_pending_updates, retry_update, run_update,
+    finish_update_task, record_pending_updates, retry_update, run_update,
+};
+pub use workflow::{
+    finish_update_task_in, pending_updates_at_startup, record_pending_updates_in, retry_update_in,
+    run_update_in,
 };
 
 pub struct GameBodyUpdateService;
@@ -142,7 +146,7 @@ impl GameBodyUpdateService {
         Ok(pending)
     }
 
-    pub(crate) fn has_pending_update(games_root: &Path, game_uid: &str) -> Result<bool, String> {
+    pub fn has_pending_update(games_root: &Path, game_uid: &str) -> Result<bool, String> {
         validate_uid(game_uid)?;
         require_available_update_root(games_root)?;
         match fs::symlink_metadata(Self::journal_path(games_root, game_uid)) {

@@ -206,25 +206,18 @@ impl SaveRepository {
         Ok(repository_root_in(state)?.join("objects").join("sha256"))
     }
 
-    pub(crate) fn restore_after_body_swap(
-        app: &AppHandle,
+    pub fn restore_after_body_swap_in(
+        app_data_dir: &Path,
+        state: &AppState,
         game: &Game,
         profile: &SaveProfile,
         version: &SaveVersion,
         on_progress: impl Fn(u8, &str),
     ) -> Result<RestoreReceipt, String> {
-        let plan = Self::plan_restore(app, game, profile, version)?;
+        let plan = Self::plan_restore_in(state, game, profile, version)?;
         let mut protection = RestoreProtection::from_version(game, profile, Some(version));
         protection.replaced_body = Some(normalize_path(&game.managed_path));
-        Self::apply_restore(app, plan, &protection, on_progress)
-    }
-
-    pub(crate) fn ensure_no_pending_restore(app: &AppHandle, game_uid: &str) -> Result<(), String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-        Self::ensure_no_pending_restore_in(&data_dir, game_uid)
+        Self::apply_restore_in(app_data_dir, state, plan, &protection, on_progress)
     }
 
     pub fn ensure_no_pending_restore_in(
@@ -239,14 +232,6 @@ impl SaveRepository {
         Ok(())
     }
 
-    pub(crate) fn has_pending_restore(app: &AppHandle, game_uid: &str) -> Result<bool, String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-        Self::has_pending_restore_in(&data_dir, game_uid)
-    }
-
     pub fn has_pending_restore_in(app_data_dir: &Path, game_uid: &str) -> Result<bool, String> {
         restore_journal::has_pending(app_data_dir, game_uid)
     }
@@ -255,13 +240,12 @@ impl SaveRepository {
         restore_journal::recover(data_dir, store)
     }
 
-    pub(crate) fn recover_game_restore_journals(
-        app: &AppHandle,
+    pub fn recover_game_restore_journals_in(
+        app_data_dir: &Path,
         store: &mut AppStore,
         game_uid: &str,
     ) -> Result<(), String> {
-        let data_dir = app.path().app_data_dir().map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-        restore_journal::recover_game(&data_dir, store, game_uid)
+        restore_journal::recover_game(app_data_dir, store, game_uid)
     }
 
     #[cfg(test)]
@@ -276,29 +260,6 @@ impl SaveRepository {
         let plan = Self::plan_restore_with_history(game, profile, version, &KnownSavePaths::new())?;
         let protection = RestoreProtection { allow_unprotected_fixture: true, ..Default::default() };
         Self::restore_plan(objects_root, journal_directory, plan, &protection, on_progress)
-    }
-
-    pub(crate) fn restore_confirmed(
-        app: &AppHandle,
-        game: &Game,
-        profile: &SaveProfile,
-        plan: RestorePlan,
-        current_backup: Option<&SaveVersion>,
-        on_progress: impl Fn(u8, &str),
-    ) -> Result<RestoreReceipt, String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-        Self::restore_confirmed_in(
-            &data_dir,
-            app.state::<AppState>().inner(),
-            game,
-            profile,
-            plan,
-            current_backup,
-            on_progress,
-        )
     }
 
     pub fn restore_confirmed_in(
@@ -326,25 +287,6 @@ impl SaveRepository {
         let plan = Self::plan_restore_with_history(game, profile, version, &KnownSavePaths::new())?;
         let protection = RestoreProtection::from_version(game, profile, current_backup);
         Self::restore_plan(objects_root, journal_directory, plan, &protection, |_, _| {})
-    }
-
-    fn apply_restore(
-        app: &AppHandle,
-        plan: RestorePlan,
-        protection: &RestoreProtection,
-        on_progress: impl Fn(u8, &str),
-    ) -> Result<RestoreReceipt, String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
-        Self::apply_restore_in(
-            &data_dir,
-            app.state::<AppState>().inner(),
-            plan,
-            protection,
-            on_progress,
-        )
     }
 
     fn apply_restore_in(
@@ -402,15 +344,6 @@ impl SaveRepository {
             journal_directory: journal_directory.to_path_buf(),
             removed_paths,
         })
-    }
-
-    pub(crate) fn plan_restore(
-        app: &AppHandle,
-        game: &Game,
-        profile: &SaveProfile,
-        version: &SaveVersion,
-    ) -> Result<RestorePlan, String> {
-        Self::plan_restore_in(app.state::<AppState>().inner(), game, profile, version)
     }
 
     pub fn plan_restore_in(
