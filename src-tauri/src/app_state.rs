@@ -43,7 +43,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub(crate) const ACCOUNT_RESTORE_KEY: &'static str = "account:restore";
+    pub const ACCOUNT_RESTORE_KEY: &'static str = "account:restore";
     pub(crate) const LIBRARY_MIGRATION_KEY: &'static str = "library:migration";
 
     pub fn new(
@@ -261,7 +261,7 @@ impl AppState {
         }
     }
 
-    pub(crate) fn claim_game_removal(&self, game_uid: &str, resume: bool) -> Result<(), String> {
+    pub fn claim_game_removal(&self, game_uid: &str, resume: bool) -> Result<(), String> {
         let mut operations = self
             .save_operations
             .lock()
@@ -298,7 +298,7 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) fn finish_game_removal(&self, game_uid: &str, pending: bool) {
+    pub fn finish_game_removal(&self, game_uid: &str, pending: bool) {
         if let Ok(mut operations) = self.save_operations.lock() {
             if pending {
                 operations.insert(Self::removal_operation_key(game_uid));
@@ -382,7 +382,7 @@ impl AppState {
         }
     }
 
-    pub(crate) fn claim_account_restore(&self) -> Result<(), String> {
+    pub fn claim_account_restore(&self) -> Result<(), String> {
         let mut operations = self
             .save_operations
             .lock()
