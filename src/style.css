@@ -1056,7 +1056,8 @@ a:focus-visible,
 
 .store-detail-content {
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 24px;
 }
 
@@ -1172,7 +1173,7 @@ a:focus-visible,
 
 .store-version-option {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 36px;
+  grid-template-columns: 16px minmax(0, 1fr) auto 36px;
   align-items: center;
   gap: 12px;
   min-width: 0;
@@ -3859,7 +3860,7 @@ a:focus-visible,
     grid-template-columns: 88px minmax(0, 1fr);
   }
   .store-version-option {
-    grid-template-columns: minmax(0, 1fr) 36px;
+    grid-template-columns: 16px minmax(0, 1fr) 36px;
   }
   .store-version-meta {
     display: none;

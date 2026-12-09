@@ -14,7 +14,7 @@ use crate::domain::{
     DEFAULT_MAX_FILE_BYTES,
 };
 use crate::services::learning::{
-    collect_related_files_by_trace, detect_engine_fingerprint, stop_etw_capture,
+    collect_related_files_by_trace, detect_engine_fingerprints, stop_etw_capture,
     try_start_etw_capture, FileOperationKind, FileOperationTrace, KnownEnvRoots,
 };
 #[cfg(test)]
@@ -596,7 +596,7 @@ impl SaveLearningService {
             return Err("任务已取消".to_string());
         }
         if !scope_drafts.is_empty() && !active.validation_only {
-            if let Some(engine_note) = engine_fingerprint_note_for_drafts(
+            for engine_note in engine_fingerprint_notes_for_drafts(
                 game,
                 &scope_drafts,
                 &KnownEnvRoots::from_system(),
@@ -844,63 +844,70 @@ fn collect_engine_fingerprint_roots(
 ) -> Vec<crate::domain::ScanRoot> {
     let exe_path = safe_join(managed_path, &game.launch.executable_relative_path)
         .unwrap_or_else(|_| managed_path.to_path_buf());
-    let Some(fp) = detect_engine_fingerprint(managed_path, &exe_path, env) else {
-        return Vec::new();
-    };
+    let fingerprints = detect_engine_fingerprints(managed_path, &exe_path, env);
     let mut roots = Vec::new();
-    for item in fp.roots {
-        if item.physical_path.is_dir() {
-            let resolved = item
-                .physical_path
-                .canonicalize()
-                .map(|p| strip_verbatim_prefix(&p))
-                .unwrap_or(item.physical_path);
-            roots.push(crate::domain::ScanRoot {
-                root_type: item.root_type,
-                physical_path: resolved,
-            });
-        } else if !preview && item.allow_uncreated_for_learning {
-            roots.push(crate::domain::ScanRoot {
-                root_type: item.root_type,
-                physical_path: item.physical_path,
-            });
+    for fp in fingerprints {
+        let mut added = 0usize;
+        for item in fp.roots {
+            if item.physical_path.is_dir() {
+                let resolved = item
+                    .physical_path
+                    .canonicalize()
+                    .map(|p| strip_verbatim_prefix(&p))
+                    .unwrap_or(item.physical_path);
+                roots.push(crate::domain::ScanRoot {
+                    root_type: item.root_type,
+                    physical_path: resolved,
+                });
+                added += 1;
+            } else if !preview && item.allow_uncreated_for_learning {
+                roots.push(crate::domain::ScanRoot {
+                    root_type: item.root_type,
+                    physical_path: item.physical_path,
+                });
+                added += 1;
+            }
         }
-    }
-    if !roots.is_empty() {
-        crate::logging::info(format!(
-            "引擎指纹命中 {:?}（preview={}），补充 {} 个扫描根",
-            fp.engine,
-            preview,
-            roots.len()
-        ));
+        if added > 0 {
+            crate::logging::info(format!(
+                "引擎/平台指纹命中 {:?}（preview={}），补充 {} 个扫描根",
+                fp.engine, preview, added
+            ));
+        }
     }
     roots
 }
 
-fn engine_fingerprint_note_for_drafts(
+fn engine_fingerprint_notes_for_drafts(
     game: &Game,
     drafts: &[SaveScopeDraft],
     env: &KnownEnvRoots,
-) -> Option<String> {
+) -> Vec<String> {
     let managed_path = PathBuf::from(&game.managed_path)
         .canonicalize()
         .map(|p| strip_verbatim_prefix(&p))
         .unwrap_or_else(|_| PathBuf::from(&game.managed_path));
     let exe_path = safe_join(&managed_path, &game.launch.executable_relative_path)
         .unwrap_or_else(|_| managed_path.clone());
-    let fp = detect_engine_fingerprint(&managed_path, &exe_path, env)?;
-    let matched = drafts.iter().any(|draft| {
-        let draft_norm = normalize_path(Path::new(&draft.scope.root_path));
-        fp.roots.iter().any(|root| {
-            let resolved = root
-                .physical_path
-                .canonicalize()
-                .map(|p| strip_verbatim_prefix(&p))
-                .unwrap_or_else(|_| root.physical_path.clone());
-            path_is_within_root(&draft_norm, &resolved)
-        })
-    });
-    matched.then_some(fp.summary_note)
+    let fingerprints = detect_engine_fingerprints(&managed_path, &exe_path, env);
+    let mut notes = Vec::new();
+    for fp in fingerprints {
+        let matched = drafts.iter().any(|draft| {
+            let draft_norm = normalize_path(Path::new(&draft.scope.root_path));
+            fp.roots.iter().any(|root| {
+                let resolved = root
+                    .physical_path
+                    .canonicalize()
+                    .map(|p| strip_verbatim_prefix(&p))
+                    .unwrap_or_else(|_| root.physical_path.clone());
+                path_is_within_root(&draft_norm, &resolved)
+            })
+        });
+        if matched && !notes.contains(&fp.summary_note) {
+            notes.push(fp.summary_note);
+        }
+    }
+    notes
 }
 
 fn discover_scan_roots(game: &Game) -> Result<Vec<crate::domain::ScanRoot>, String> {
@@ -1301,12 +1308,24 @@ fn discover_steam_appids(managed: &Path) -> Vec<String> {
                     appids.push(appid.to_string());
                 }
             }
-        } else if file_name == "steam_emu.ini" {
+        } else if matches!(
+            file_name.as_str(),
+            "steam_emu.ini" | "rune.ini" | "codex.ini" | "tenoke.ini" | "onlinefix.ini" | "flt.ini"
+        ) {
             if let Ok(content) = fs::read_to_string(entry.path()) {
                 for line in content.lines() {
                     let trimmed = line.trim();
-                    if trimmed.to_ascii_lowercase().starts_with("appid=") {
-                        let appid = trimmed["appid=".len()..].trim();
+                    let Some((key, value)) = trimmed.split_once('=') else {
+                        continue;
+                    };
+                    if matches!(key.trim().to_ascii_lowercase().as_str(), "appid" | "id") {
+                        let appid = value
+                            .split([';', '#'])
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
                         if !appid.is_empty()
                             && appid.chars().all(|c| c.is_ascii_digit())
                             && !appids.iter().any(|existing| existing == appid)
@@ -2285,8 +2304,8 @@ fn preview_scope_drafts(game: &Game) -> Result<SaveLearningResult, String> {
     let snapshot = collect_snapshot_with_coverage(&roots, |_, _| {}, &|| false, Some(&mut coverage))?;
     let (drafts, mut notes) = preview_drafts_from_roots(&roots, &snapshot);
     if !drafts.is_empty() {
-        if let Some(engine_note) =
-            engine_fingerprint_note_for_drafts(game, &drafts, &KnownEnvRoots::from_system())
+        for engine_note in
+            engine_fingerprint_notes_for_drafts(game, &drafts, &KnownEnvRoots::from_system())
         {
             notes.push(engine_note);
         }
@@ -5004,8 +5023,7 @@ mod tests {
         );
         let env_roots = super::KnownEnvRoots {
             local_low: Some(local_low),
-            local_app_data: None,
-            app_data: None,
+            ..Default::default()
         };
 
         let mut roots = vec![ScanRoot {
@@ -5028,9 +5046,88 @@ mod tests {
         assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Protect);
         assert_eq!(drafts[0].evidence_level, SaveCandidateEvidenceLevel::Review);
 
-        let note = super::engine_fingerprint_note_for_drafts(&game, &drafts, &env_roots)
-            .expect("命中 Unity 外部目录后应产出引擎定位说明");
-        assert!(note.contains("Unity"));
+        let notes = super::engine_fingerprint_notes_for_drafts(&game, &drafts, &env_roots);
+        assert!(notes.iter().any(|n| n.contains("Unity")));
+    }
+
+    #[test]
+    fn engine_fingerprint_goldberg_and_kirikiri_preserve_protect_policy_on_external_roots() {
+        let workspace = temp_root("fp-goldberg-kirikiri");
+        let app_data = workspace.join("FakeAppData");
+
+        // 1. Goldberg SteamEmu：AppData\Goldberg SteamEmu Saves\<appid> 应被识别为专用容器（Protect）
+        let gse_game_dir = workspace.join("GoldbergGame");
+        fs::create_dir_all(gse_game_dir.join("steam_settings")).unwrap();
+        fs::write(
+            gse_game_dir.join("steam_settings").join("steam_appid.txt"),
+            "1903340\n",
+        )
+        .unwrap();
+        let gse_save_dir = app_data.join("Goldberg SteamEmu Saves").join("1903340");
+        fs::create_dir_all(&gse_save_dir).unwrap();
+        fs::write(gse_save_dir.join("slot1.sav"), b"gse-save").unwrap();
+        fs::write(gse_save_dir.join("achievements.ini"), b"noise").unwrap();
+
+        let gse_game = crate::domain::Game::new_pending(
+            "独立游戏展示名",
+            gse_game_dir.to_string_lossy(),
+            "Game.exe",
+        );
+        let env_roots = super::KnownEnvRoots {
+            app_data: Some(app_data.clone()),
+            ..Default::default()
+        };
+        let mut roots = vec![ScanRoot {
+            root_type: SaveRootType::ManagedGame,
+            physical_path: gse_game_dir.clone(),
+        }];
+        roots.extend(super::collect_engine_fingerprint_roots(
+            &gse_game_dir,
+            &gse_game,
+            true,
+            &env_roots,
+        ));
+        let snapshot = collect_snapshot(&roots, |_, _| {}, &|| false).unwrap();
+        let (drafts, _) = preview_drafts_from_roots(&roots, &snapshot);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].scope.confirmed_files, ["slot1.sav"]);
+        assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Protect);
+        let notes = super::engine_fingerprint_notes_for_drafts(&gse_game, &drafts, &env_roots);
+        assert!(notes.iter().any(|n| n.contains("Steam 模拟器")));
+
+        // 2. KiriKiri .cf 定位到 AppData\<Circle>\<Game>
+        let krkr_dir = workspace.join("KrkrGame");
+        fs::create_dir_all(&krkr_dir).unwrap();
+        fs::write(krkr_dir.join("data.xp3"), b"xp3").unwrap();
+        fs::write(
+            krkr_dir.join("MyGal.cf"),
+            "datapath=$(savedata)\\CircleA\\MyGal\\savedata\n",
+        )
+        .unwrap();
+        let krkr_saves = app_data.join("CircleA").join("MyGal").join("savedata");
+        fs::create_dir_all(&krkr_saves).unwrap();
+        fs::write(krkr_saves.join("data0.ksd"), b"krkr-save").unwrap();
+
+        let krkr_game = crate::domain::Game::new_pending(
+            "完全无关的中文译名",
+            krkr_dir.to_string_lossy(),
+            "MyGal.exe",
+        );
+        let mut krkr_roots = vec![ScanRoot {
+            root_type: SaveRootType::ManagedGame,
+            physical_path: krkr_dir.clone(),
+        }];
+        krkr_roots.extend(super::collect_engine_fingerprint_roots(
+            &krkr_dir,
+            &krkr_game,
+            true,
+            &env_roots,
+        ));
+        let krkr_snapshot = collect_snapshot(&krkr_roots, |_, _| {}, &|| false).unwrap();
+        let (krkr_drafts, _) = preview_drafts_from_roots(&krkr_roots, &krkr_snapshot);
+        assert_eq!(krkr_drafts.len(), 1);
+        assert_eq!(krkr_drafts[0].scope.confirmed_files, ["data0.ksd"]);
+        assert_eq!(krkr_drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Protect);
     }
 
     #[test]
@@ -5047,9 +5144,8 @@ mod tests {
             "PrettyDisplayName.exe",
         );
         let env_roots = super::KnownEnvRoots {
-            local_low: None,
             local_app_data: Some(local_app_data.clone()),
-            app_data: None,
+            ..Default::default()
         };
 
         // 1. preview 模式不会挂入尚未创建的目录，避免误报 unreadable

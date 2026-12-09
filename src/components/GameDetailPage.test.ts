@@ -572,4 +572,37 @@ describe("GameDetailPage component robustness", () => {
 
     wrapperB.unmount();
   });
+
+  it("opens gear manage popover without hero overflow clipping", async () => {
+    const game = makeGame({ gameUid: "uid-gear", displayName: "JOJO群星之战" });
+    setupAppBackendMock({
+      games: [game],
+      details: { [game.gameUid]: makeGameDetailView(game) },
+    });
+
+    const wrapper = mount(GameDetailPage, {
+      props: { game },
+    });
+    await flushUi(6);
+
+    const gearBtn = wrapper.find('button[aria-label="管理游戏"]');
+    expect(gearBtn.exists()).toBe(true);
+    expect(wrapper.find(".manage-menu-popover").exists()).toBe(false);
+
+    await gearBtn.trigger("click");
+    await flushUi(2);
+
+    const popover = wrapper.find(".manage-menu-popover");
+    expect(popover.exists()).toBe(true);
+    expect(wrapper.find(".steam-hero > .steam-hero-bg").exists()).toBe(true);
+    expect(popover.text()).toContain("更新游戏本体");
+    expect(popover.text()).toContain("卸载游戏本体");
+    expect(popover.text()).toContain("彻底删除游戏");
+
+    await wrapper.find(".menu-backdrop").trigger("click");
+    await flushUi(2);
+    expect(wrapper.find(".manage-menu-popover").exists()).toBe(false);
+
+    wrapper.unmount();
+  });
 });

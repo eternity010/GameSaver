@@ -326,10 +326,6 @@
   overflow-wrap: anywhere;
 }
 
-.store-version-option {
-  grid-template-columns: 16px minmax(0, 1fr) auto 36px;
-}
-
 .version-radio-dot {
   width: 14px;
   height: 14px;

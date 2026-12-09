@@ -226,7 +226,7 @@ fn get_cached_cloud_games_blocking(
     let mut result = CloudGamePage::from_games(
         games,
         page.unwrap_or(1),
-        page_size.unwrap_or(9),
+        page_size.unwrap_or(12),
         search.as_deref(),
     );
     result.cache_ttl_ms = cache_ttl_ms;
@@ -309,7 +309,7 @@ fn list_cloud_games_blocking(
     let mut result = CloudGamePage::from_games(
         games,
         page.unwrap_or(1),
-        page_size.unwrap_or(9),
+        page_size.unwrap_or(12),
         search.as_deref(),
     );
     result.cache_ttl_ms = Some(remaining.as_millis() as u64);

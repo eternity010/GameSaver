@@ -10,11 +10,19 @@
 /* ----- Immersive Hero Banner ----- */
 .steam-hero {
   position: relative;
-  overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   background: linear-gradient(135deg, #1b2a40 0%, #121b28 60%, #0f1621 100%);
   box-shadow: var(--shadow-md), var(--inner-highlight);
+}
+
+/* 仅对背景虚化层做圆角裁切，避免 .steam-hero 自身 overflow:hidden 切掉底部管理弹出菜单 */
+.steam-hero-bg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
 }
 
 .steam-hero-backdrop {
@@ -218,6 +226,8 @@
   gap: 16px;
   padding: 14px 20px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom-left-radius: calc(var(--radius-lg) - 1px);
+  border-bottom-right-radius: calc(var(--radius-lg) - 1px);
   background: linear-gradient(180deg, rgba(22, 31, 45, 0.94), rgba(16, 23, 34, 0.98));
 }
 

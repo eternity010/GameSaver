@@ -1449,8 +1449,10 @@ onUnmounted(() => {
 
     <template v-else>
       <section class="steam-hero">
-        <div v-if="coverDisplayUrl" class="steam-hero-backdrop" :style="{ backgroundImage: `url(${coverDisplayUrl})` }" aria-hidden="true"></div>
-        <div class="steam-hero-scrim" aria-hidden="true"></div>
+        <div class="steam-hero-bg" aria-hidden="true">
+          <div v-if="coverDisplayUrl" class="steam-hero-backdrop" :style="{ backgroundImage: `url(${coverDisplayUrl})` }"></div>
+          <div class="steam-hero-scrim"></div>
+        </div>
 
         <div class="steam-hero-inner">
           <div class="steam-hero-cover" :class="{ 'always-show-actions': !coverDisplayUrl || coverCapturePending }">

@@ -264,7 +264,7 @@ export function setupAppBackendMock(
     cloudGamesPage: initial.cloudGamesPage ?? {
       games: [],
       page: 1,
-      pageSize: 9,
+      pageSize: 12,
       totalCount: 0,
       totalPages: 1,
       hasMore: false,

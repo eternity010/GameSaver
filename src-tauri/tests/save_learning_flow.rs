@@ -443,3 +443,68 @@ fn preview_uses_unreal_engine_fingerprint_for_deep_portable_save_games() {
         }
     }
 }
+
+#[test]
+fn preview_uses_goldberg_portable_local_save_and_kirikiri_cf_exepath() {
+    let dir = TargetTmpDir::new("engine-fp-goldberg-kirikiri");
+
+    // 1. Goldberg local_save.txt 指向深层便携目录
+    let gse_game_dir = dir.join("gse-portable");
+    install_fake_game_exe(&gse_game_dir, "fake-game.exe");
+    write_file(&gse_game_dir.join("steam_settings/steam_appid.txt"), b"2050650\n");
+    write_file(&gse_game_dir.join("steam_settings/local_save.txt"), b"custom_emu/sub/saves\n");
+    write_file(
+        &gse_game_dir.join("custom_emu/sub/saves/remote/slot01.sav"),
+        b"gse-portable-save",
+    );
+    let gse_game = build_game("Goldberg Portable", &gse_game_dir, Vec::new());
+    let gse_result = SaveLearningService::preview(&gse_game).expect("preview goldberg");
+    assert!(
+        gse_result.scope_drafts.iter().any(|d| {
+            d.scope.unknown_file_policy == UnknownFilePolicy::Protect
+                && d.scope
+                    .confirmed_files
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case("slot01.sav"))
+        }),
+        "Goldberg local_save.txt should locate deep portable saves: {:?}",
+        gse_result.scope_drafts
+    );
+    assert!(
+        gse_result.notes.iter().any(|n| n.contains("Steam 模拟器")),
+        "expected Steam emulator note, got: {:?}",
+        gse_result.notes
+    );
+
+    // 2. KiriKiri .cf $(exepath) 指向自定义子目录
+    let krkr_dir = dir.join("krkr-portable");
+    install_fake_game_exe(&krkr_dir, "fake-game.exe");
+    write_file(&krkr_dir.join("data.xp3"), b"xp3");
+    write_file(
+        &krkr_dir.join("fake-game.cf"),
+        b"datapath=$(exepath)\\nested\\deep\\custom_slots\\savedata\r\n",
+    );
+    write_file(
+        &krkr_dir.join("nested/deep/custom_slots/savedata/data00.ksd"),
+        b"krkr-save",
+    );
+    let krkr_game = build_game("KiriKiri Portable", &krkr_dir, Vec::new());
+    let krkr_result = SaveLearningService::preview(&krkr_game).expect("preview kirikiri");
+    assert!(
+        krkr_result.scope_drafts.iter().any(|d| {
+            d.scope.root_path.to_ascii_lowercase().ends_with("savedata")
+                && d.scope.unknown_file_policy == UnknownFilePolicy::Protect
+                && d.scope
+                    .confirmed_files
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case("data00.ksd"))
+        }),
+        "KiriKiri .cf should locate deep portable savedata: {:?}",
+        krkr_result.scope_drafts
+    );
+    assert!(
+        krkr_result.notes.iter().any(|n| n.contains("KiriKiri")),
+        "expected KiriKiri note, got: {:?}",
+        krkr_result.notes
+    );
+}

@@ -261,6 +261,10 @@ pub(crate) fn is_save_container_directory(path: &Path) -> bool {
         || norm.contains(r"\rune\")
         || norm.contains(r"\codex\")
         || norm.contains(r"\onlinefix\")
+        || norm.contains(r"\goldberg steamemu saves\")
+        || norm.contains(r"\gse saves\")
+        || norm.contains(r"\flt\")
+        || norm.contains(r"\tenoke\")
     {
         if name.chars().all(|c| c.is_ascii_digit()) && name.len() >= 2 {
             return true;
