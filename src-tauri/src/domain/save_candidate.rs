@@ -37,23 +37,83 @@ pub(crate) const RESOURCE_EXTENSIONS: [&str; 12] = [
 pub(crate) const NAME_HINTS: [&str; 8] = [
     "save", "slot", "profile", "userdata", "autosave", "progress", "system", "remote",
 ];
+/// 专属存档扩展名白名单（同时覆盖通用后缀与常见游戏引擎专用后缀）。
+///
+/// 用于 `explicit_only` 混放目录（如游戏安装根目录、共享存档根目录）的同层窄提议：
+/// 只提议与已确认文件共享这些专属后缀的同目录兄弟文件，避开 `.dat` / `.json` / `.ini` / `.txt`
+/// 等容易与程序资源、配置混淆的通用格式。
+pub(crate) const EXPLICIT_ENGINE_SAVE_EXTENSIONS: [&str; 9] = [
+    "rmmzsave", "rpgsave", "rvdata2", "rxdata", "nson", "ksd", "sdat", "lsd", "sav2",
+];
+
+pub(crate) fn is_explicit_save_extension(ext: &str) -> bool {
+    SAVE_EXTENSIONS
+        .iter()
+        .chain(EXPLICIT_ENGINE_SAVE_EXTENSIONS.iter())
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
 /// 目录名命中即认为「这个目录本身就是存档容器」。
-pub(crate) const SAVE_DIRECTORY_HINTS: [&str; 9] = [
+pub(crate) const SAVE_DIRECTORY_HINTS: [&str; 12] = [
     "save",
     "savedata",
     "saves",
     "savegame",
     "savegames",
+    "gamesave",
+    "gamesaves",
+    "steamdata",
     "profile",
     "profiles",
     "userdata",
     "remote",
 ];
 
+/// 判断 `.txt` 文件名是否属于运行日志/崩溃日志（而非 `save.txt` / `slot1.txt` 一类文本存档）。
+fn is_log_text_file(path: &Path) -> bool {
+    let is_txt = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+    if !is_txt {
+        return false;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    stem == "log"
+        || stem == "logs"
+        || stem.starts_with("log_")
+        || stem.starts_with("log-")
+        || stem.starts_with("gamelog")
+        || stem.starts_with("output_log")
+        || stem.starts_with("output-log")
+        || stem.starts_with("player_log")
+        || stem.starts_with("player-log")
+        || stem.starts_with("debug_log")
+        || stem.starts_with("debug-log")
+        || stem.starts_with("debuglog")
+        || stem.starts_with("error_log")
+        || stem.starts_with("error-log")
+        || stem.starts_with("errorlog")
+        || stem.starts_with("crash_log")
+        || stem.starts_with("crash-log")
+        || stem.starts_with("crashlog")
+        || stem.ends_with("_log")
+        || stem.ends_with("-log")
+        || stem.contains("_log_")
+        || stem.contains("-log-")
+}
+
 /// 纯噪音路径：日志、崩溃转储、浏览器缓存等，绝不可能是存档。
 ///
 /// 这条判定同时被 ETW 事件解析与快照扫描使用，两侧口径必须一致。
 pub(crate) fn should_ignore_event_path(path: &Path) -> bool {
+    if is_log_text_file(path) {
+        return true;
+    }
     let text = path.to_string_lossy().to_ascii_lowercase();
     if text.ends_with(".log")
         || text.ends_with(".xlog")

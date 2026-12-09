@@ -1,20 +1,29 @@
 use std::{fs::File, io::Read, path::Path};
 
-pub(crate) fn detect_unity_player_prefs(executable: &Path) -> Option<String> {
-    let mut data_dir = executable.file_stem()?.to_os_string();
-    data_dir.push("_Data");
-    let info = executable.with_file_name(data_dir).join("app.info");
+pub(crate) fn read_unity_app_info_file(info_path: &Path) -> Option<(String, String)> {
     let mut contents = String::new();
-    File::open(info)
+    File::open(info_path)
         .ok()?
         .take(8193)
         .read_to_string(&mut contents)
         .ok()?;
-    let key = player_prefs_subkey(&contents)?;
+    parse_unity_app_info(&contents)
+}
+
+pub(crate) fn read_unity_app_info(executable: &Path) -> Option<(String, String)> {
+    let mut data_dir = executable.file_stem()?.to_os_string();
+    data_dir.push("_Data");
+    let info = executable.with_file_name(data_dir).join("app.info");
+    read_unity_app_info_file(&info)
+}
+
+pub(crate) fn detect_unity_player_prefs(executable: &Path) -> Option<String> {
+    let (company, product) = read_unity_app_info(executable)?;
+    let key = format!(r"Software\{company}\{product}");
     has_game_preferences(&key).then(|| format!(r"HKCU\{key}"))
 }
 
-fn player_prefs_subkey(info: &str) -> Option<String> {
+pub(crate) fn parse_unity_app_info(info: &str) -> Option<(String, String)> {
     if info.len() > 8192 {
         return None;
     }
@@ -24,12 +33,19 @@ fn player_prefs_subkey(info: &str) -> Option<String> {
     for part in [company, product] {
         if part.is_empty()
             || matches!(part, "." | "..")
-            || part.contains(['\\', '/'])
+            || part.contains(['\\', '/', ':'])
             || part.chars().any(char::is_control)
+            || part.chars().count() > 128
         {
             return None;
         }
     }
+    Some((company.to_string(), product.to_string()))
+}
+
+#[cfg(test)]
+fn player_prefs_subkey(info: &str) -> Option<String> {
+    let (company, product) = parse_unity_app_info(info)?;
     Some(format!(r"Software\{company}\{product}"))
 }
 

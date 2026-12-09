@@ -54,6 +54,7 @@ describe("domain/game", () => {
     expect(scope.includeDirectories).toEqual(["."]);
     expect(scope.unknownFilePolicy).toBe("protect");
     expect(scope.maxFileBytes).toBe(10 * 1024 * 1024);
+    expect(scope.excludeDirectories).toContain("analytics");
 
     scope.excludePatterns.push("*.custom");
     scope.excludeDirectories.push("temp_extra");

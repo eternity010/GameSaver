@@ -7,7 +7,7 @@ use common::fake_game::{
 use gamesaver_next_lib::{
     domain::{
         Game, GameHealth, GameLifecycle, SaveCandidateEvidenceLevel, SaveRootType, SaveScope,
-        ScanRoot,
+        ScanRoot, UnknownFilePolicy,
     },
     services::SaveLearningService,
 };
@@ -313,4 +313,133 @@ fn candidate_verification_only_observes_selected_scopes_and_confirms_writes() {
         lower_changed.iter().all(|p| !p.contains("ignored.sav")),
         "unselected directory write ignored.sav must not be scanned during candidate verification, got: {lower_changed:?}"
     );
+}
+
+#[test]
+fn learning_filters_txt_logs_zero_byte_files_and_proposes_explicit_root_siblings() {
+    let dir = TargetTmpDir::new("recognition-optimizations");
+    let game_dir = dir.join("tyrano-rpg");
+    install_fake_game_exe(&game_dir, "fake-game.exe");
+    write_file(&game_dir.join("tyrano_quick.sav"), b"existing-quick-save");
+    write_file(&game_dir.join("icudtl.dat"), b"runtime-asset");
+    let _guard = ProcessCleanupGuard::new(game_dir.clone());
+
+    let script = concat!(
+        "mkdir GameSave 2>NUL & ",
+        "mkdir Analytics 2>NUL & ",
+        "echo main-save> tyrano_data.sav & ",
+        "echo slot-1> GameSave\\1.s & ",
+        "type nul > GameSave\\empty.sav & ",
+        "echo log-line> GameSave\\GameLog_2026-12-06_19-51-14.txt & ",
+        "echo telemetry> Analytics\\events.dat"
+    );
+    let game = build_game("Tyrano RPG", &game_dir, cmd_args_script(script));
+    let canonical_root = game_dir.canonicalize().expect("canonicalize game dir");
+    let roots = vec![ScanRoot {
+        root_type: SaveRootType::ManagedGame,
+        physical_path: canonical_root,
+    }];
+
+    let session = SaveLearningService::start_with_roots_without_etw(
+        &game,
+        roots,
+        false,
+        |_, _| {},
+        || false,
+    )
+    .expect("start learning without etw");
+
+    wait_until_directory_idle(&game_dir, Duration::from_secs(10));
+    SaveLearningService::ensure_session_game_exited(&session, &game_dir)
+        .expect("game should have exited");
+
+    let result = SaveLearningService::finish_session(&session, &game, |_, _| {}, || false)
+        .expect("finish learning session");
+
+    let game_save_draft = result
+        .scope_drafts
+        .iter()
+        .find(|d| d.scope.root_path.to_ascii_lowercase().ends_with("gamesave"))
+        .expect("expected dedicated GameSave draft");
+    assert_eq!(game_save_draft.scope.unknown_file_policy, UnknownFilePolicy::Protect);
+    assert_eq!(game_save_draft.scope.confirmed_files, vec!["1.s".to_string()]);
+    assert!(game_save_draft.scope.exclude_directories.iter().any(|d| d == "analytics"));
+
+    let mixed_root_draft = result
+        .scope_drafts
+        .iter()
+        .find(|d| d.scope.root_path.to_ascii_lowercase().ends_with("tyrano-rpg"))
+        .expect("expected mixed game root draft");
+    assert_eq!(mixed_root_draft.scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+    assert_eq!(mixed_root_draft.scope.confirmed_files, vec!["tyrano_data.sav".to_string()]);
+    assert_eq!(mixed_root_draft.proposed_files, vec!["tyrano_quick.sav".to_string()]);
+
+    for draft in &result.scope_drafts {
+        for file in draft.scope.confirmed_files.iter().chain(draft.proposed_files.iter()) {
+            let lower = file.to_ascii_lowercase();
+            assert!(!lower.contains("gamelog_"), "txt log must be filtered: {file}");
+            assert!(!lower.contains("empty.sav"), "0-byte file must be filtered: {file}");
+            assert!(!lower.contains("icudtl.dat"), "non-save asset must not be proposed: {file}");
+        }
+        assert!(
+            !draft.scope.root_path.to_ascii_lowercase().contains("analytics"),
+            "Analytics dir must never become a save scope draft"
+        );
+    }
+}
+
+#[test]
+fn preview_uses_unreal_engine_fingerprint_for_deep_portable_save_games() {
+    let dir = TargetTmpDir::new("engine-fp-unreal-preview");
+    let game_dir = dir.join("stellar-odyssey");
+    install_fake_game_exe(&game_dir, "fake-game.exe");
+    fs::create_dir_all(game_dir.join("Engine").join("Binaries")).unwrap();
+    fs::create_dir_all(game_dir.join("ProjectNebula").join("Content").join("Paks")).unwrap();
+    // 放在第 5 层（ManagedGame 默认 max_depth=4 扫不到），验证引擎指纹补充的扫描根能精准命中
+    write_file(
+        &game_dir.join("ProjectNebula/Saved/SaveGames/Slot01/save.sav"),
+        b"deep-ue-save",
+    );
+    write_file(
+        &game_dir.join("ProjectNebula/Saved/Config/WindowsNoEditor/GameUserSettings.ini"),
+        b"[ScalabilityGroups]",
+    );
+    write_file(
+        &game_dir.join("ProjectNebula/Saved/Logs/ProjectNebula.log"),
+        b"ue-log",
+    );
+
+    let game = build_game("Stellar Odyssey", &game_dir, Vec::new());
+    let result = SaveLearningService::preview(&game).expect("preview with unreal fingerprint");
+
+    let save_games_draft = result
+        .scope_drafts
+        .iter()
+        .find(|d| d.scope.root_path.to_ascii_lowercase().ends_with("savegames"))
+        .expect("Unreal fingerprint should locate deep portable SaveGames scope");
+    assert_eq!(save_games_draft.evidence_level, SaveCandidateEvidenceLevel::Review);
+    assert_eq!(
+        save_games_draft.scope.unknown_file_policy,
+        UnknownFilePolicy::Protect
+    );
+    assert!(
+        save_games_draft
+            .scope
+            .confirmed_files
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("Slot01/save.sav")),
+        "expected deep Slot01/save.sav in confirmed_files, got: {:?}",
+        save_games_draft.scope.confirmed_files
+    );
+    assert!(
+        result.notes.iter().any(|n| n.contains("Unreal")),
+        "expected Unreal engine fingerprint note, got: {:?}",
+        result.notes
+    );
+    for draft in &result.scope_drafts {
+        for file in &draft.scope.confirmed_files {
+            assert!(!file.to_ascii_lowercase().contains("gameusersettings.ini"));
+            assert!(!file.to_ascii_lowercase().ends_with(".log"));
+        }
+    }
 }

@@ -146,6 +146,7 @@ export const DEFAULT_EXCLUDE_DIRECTORIES: string[] = [
   "gpucache",
   "d3dscache",
   "vulkan",
+  "analytics",
 ];
 
 export function createDefaultSaveScope(rootPath: string, rootType: SaveRootType = "custom"): SaveScope {

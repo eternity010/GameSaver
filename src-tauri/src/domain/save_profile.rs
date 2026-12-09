@@ -58,7 +58,7 @@ pub const DEFAULT_EXCLUDE_PATTERNS: [&str; 8] = [
     "*.tmp", "*.temp", "*.log", "*.dmp", "*.bak", "*.etl", "*.csv", "*.cache",
 ];
 
-pub const DEFAULT_EXCLUDE_DIRECTORIES: [&str; 9] = [
+pub const DEFAULT_EXCLUDE_DIRECTORIES: [&str; 10] = [
     "logs",
     "crashdumps",
     "cache",
@@ -68,6 +68,7 @@ pub const DEFAULT_EXCLUDE_DIRECTORIES: [&str; 9] = [
     "gpucache",
     "d3dscache",
     "vulkan",
+    "analytics",
 ];
 
 impl SaveScope {
@@ -284,6 +285,7 @@ mod tests {
             .exclude_directories
             .contains(&"shader_cache".to_string()));
         assert!(scope.exclude_directories.contains(&"vulkan".to_string()));
+        assert!(scope.exclude_directories.contains(&"analytics".to_string()));
     }
 
     #[test]

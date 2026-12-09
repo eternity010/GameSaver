@@ -3,9 +3,9 @@ use crate::domain::{
     path_utils::{normalize_path, strip_verbatim_prefix},
 };
 use crate::domain::save_candidate::{
-    is_automatic_save_file, is_generic_config_file, is_noise_path, is_save_candidate, is_save_container_directory,
-    path_has_save_container_ancestor, path_has_segment, should_ignore_event_path, NAME_HINTS,
-    RESOURCE_EXTENSIONS, SAVE_EXTENSIONS,
+    is_automatic_save_file, is_explicit_save_extension, is_generic_config_file, is_noise_path,
+    is_save_candidate, is_save_container_directory, path_has_save_container_ancestor,
+    path_has_segment, should_ignore_event_path, NAME_HINTS, RESOURCE_EXTENSIONS, SAVE_EXTENSIONS,
 };
 use crate::domain::{
     EtwCaptureHandle, FileFingerprint, Game, LearningSessionView,
@@ -14,8 +14,8 @@ use crate::domain::{
     DEFAULT_MAX_FILE_BYTES,
 };
 use crate::services::learning::{
-    collect_related_files_by_trace, stop_etw_capture, try_start_etw_capture, FileOperationKind,
-    FileOperationTrace,
+    collect_related_files_by_trace, detect_engine_fingerprint, stop_etw_capture,
+    try_start_etw_capture, FileOperationKind, FileOperationTrace, KnownEnvRoots,
 };
 #[cfg(test)]
 use crate::services::learning::FileOperation;
@@ -577,6 +577,13 @@ impl SaveLearningService {
         let no_completed_paths = HashMap::new();
         let completed_paths = analysis.as_ref().map(|result| &result.completed_paths)
             .unwrap_or(&no_completed_paths);
+        if event_capture_mode == "snapshot" {
+            // 引擎指纹可能在学习启动前提前挂入了尚未创建的外部目录；若游戏退出后仍未创建，
+            // 需从有效根中移除，避免误掩盖「未发现外部存档目录」的诊断提示。
+            effective_roots.retain(|root| {
+                root.root_type == SaveRootType::ManagedGame || root.physical_path.is_dir()
+            });
+        }
         let (changed_files, mut scope_drafts, mut inference_notes) = if event_capture_mode == "insufficient" {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -588,6 +595,15 @@ impl SaveLearningService {
         if is_cancelled() {
             return Err("任务已取消".to_string());
         }
+        if !scope_drafts.is_empty() && !active.validation_only {
+            if let Some(engine_note) = engine_fingerprint_note_for_drafts(
+                game,
+                &scope_drafts,
+                &KnownEnvRoots::from_system(),
+            ) {
+                notes.push(engine_note);
+            }
+        }
         notes.append(&mut inference_notes);
         let mut transaction_summary = analysis.map(|result| result.summary);
         let mut confidence = calculate_learning_confidence(
@@ -596,20 +612,12 @@ impl SaveLearningService {
             transaction_summary.as_ref(),
         );
         if event_capture_mode == "etw_partial" {
-            notes.push("ETW 采集不完整，现有记录仅作候选，不视为已完整验证。".into());
-            confidence = confidence.min(64);
-            for draft in &mut scope_drafts {
-                draft.evidence_level = SaveCandidateEvidenceLevel::Review;
-                draft.evidence_reason = "采集不完整，请核对候选路径或重新识别。".into();
-                draft.confidence = draft.confidence.min(64);
-                draft.scope.unknown_file_policy = UnknownFilePolicy::Ignore;
-            }
-            if let Some(summary) = &mut transaction_summary {
-                if summary.status == "completed" {
-                    summary.status = "candidate".into();
-                }
-                summary.confidence = summary.confidence.min(64);
-            }
+            apply_etw_partial_downgrade(
+                &mut scope_drafts,
+                &mut confidence,
+                &mut notes,
+                transaction_summary.as_mut(),
+            );
         }
         let registry_save_key = if scope_drafts.is_empty() && !active.validation_only {
             managed_executable_path(game)
@@ -828,6 +836,73 @@ fn managed_executable_path(game: &Game) -> Result<PathBuf, String> {
     Ok(root.join(relative))
 }
 
+fn collect_engine_fingerprint_roots(
+    managed_path: &Path,
+    game: &Game,
+    preview: bool,
+    env: &KnownEnvRoots,
+) -> Vec<crate::domain::ScanRoot> {
+    let exe_path = safe_join(managed_path, &game.launch.executable_relative_path)
+        .unwrap_or_else(|_| managed_path.to_path_buf());
+    let Some(fp) = detect_engine_fingerprint(managed_path, &exe_path, env) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for item in fp.roots {
+        if item.physical_path.is_dir() {
+            let resolved = item
+                .physical_path
+                .canonicalize()
+                .map(|p| strip_verbatim_prefix(&p))
+                .unwrap_or(item.physical_path);
+            roots.push(crate::domain::ScanRoot {
+                root_type: item.root_type,
+                physical_path: resolved,
+            });
+        } else if !preview && item.allow_uncreated_for_learning {
+            roots.push(crate::domain::ScanRoot {
+                root_type: item.root_type,
+                physical_path: item.physical_path,
+            });
+        }
+    }
+    if !roots.is_empty() {
+        crate::logging::info(format!(
+            "引擎指纹命中 {:?}（preview={}），补充 {} 个扫描根",
+            fp.engine,
+            preview,
+            roots.len()
+        ));
+    }
+    roots
+}
+
+fn engine_fingerprint_note_for_drafts(
+    game: &Game,
+    drafts: &[SaveScopeDraft],
+    env: &KnownEnvRoots,
+) -> Option<String> {
+    let managed_path = PathBuf::from(&game.managed_path)
+        .canonicalize()
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| PathBuf::from(&game.managed_path));
+    let exe_path = safe_join(&managed_path, &game.launch.executable_relative_path)
+        .unwrap_or_else(|_| managed_path.clone());
+    let fp = detect_engine_fingerprint(&managed_path, &exe_path, env)?;
+    let matched = drafts.iter().any(|draft| {
+        let draft_norm = normalize_path(Path::new(&draft.scope.root_path));
+        fp.roots.iter().any(|root| {
+            let resolved = root
+                .physical_path
+                .canonicalize()
+                .map(|p| strip_verbatim_prefix(&p))
+                .unwrap_or_else(|_| root.physical_path.clone());
+            path_is_within_root(&draft_norm, &resolved)
+        })
+    });
+    matched.then_some(fp.summary_note)
+}
+
 fn discover_scan_roots(game: &Game) -> Result<Vec<crate::domain::ScanRoot>, String> {
     discover_scan_roots_with(game, false, &mut ScanCoverage::default())
 }
@@ -850,8 +925,15 @@ fn discover_scan_roots_with(
     );
     let mut roots = vec![crate::domain::ScanRoot {
         root_type: SaveRootType::ManagedGame,
-        physical_path: managed_path,
+        physical_path: managed_path.clone(),
     }];
+    let engine_roots = collect_engine_fingerprint_roots(
+        &managed_path,
+        game,
+        preview,
+        &KnownEnvRoots::from_system(),
+    );
+    roots.extend(engine_roots);
     let hints = if preview {
         preview_name_hints(game)
     } else {
@@ -1695,8 +1777,8 @@ fn propose_directory_saves(scope_root: &Path, confirmed: &[String]) -> Vec<Strin
             continue;
         };
         // 提议是「确认后要不要一起管」，所以按管理上限而不是候选上限来筛：
-        // 超过 `DEFAULT_MAX_FILE_BYTES` 的文件即便列出来也无从纳入。
-        if metadata.len() > DEFAULT_MAX_FILE_BYTES {
+        // 0 字节空占位文件与超过 `DEFAULT_MAX_FILE_BYTES` 的文件即便列出来也无从纳入。
+        if metadata.len() == 0 || metadata.len() > DEFAULT_MAX_FILE_BYTES {
             continue;
         }
         if !is_save_candidate(&normalize_path(entry.path())) {
@@ -1713,6 +1795,81 @@ fn propose_directory_saves(scope_root: &Path, confirmed: &[String]) -> Vec<Strin
             continue;
         }
         proposals.push(relative);
+    }
+    proposals.sort();
+    proposals.dedup();
+    proposals
+}
+
+/// 面向 `explicit_only` 混放目录（如游戏安装根目录、共享存档根目录）的同层窄提议：
+/// 只扫描已确认存档所在的同一层目录（绝不递归整个游戏目录），且只提议共享同一
+/// 专属存档扩展名（如 `.sav` / `.rmmzsave`）的非空兄弟文件。
+fn propose_explicit_only_siblings(scope_root: &Path, confirmed: &[String]) -> Vec<String> {
+    if !scope_root.is_dir() {
+        return Vec::new();
+    }
+    let mut watched_dirs: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for relative in confirmed {
+        let full = scope_root.join(relative.replace('/', "\\"));
+        let Some(ext) = full.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !is_explicit_save_extension(ext) {
+            continue;
+        }
+        let Some(parent) = full.parent() else {
+            continue;
+        };
+        watched_dirs
+            .entry(parent.to_path_buf())
+            .or_default()
+            .insert(ext.to_ascii_lowercase());
+    }
+
+    let mut proposals = Vec::new();
+    let mut scanned = 0usize;
+    for (dir, allowed_exts) in watched_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            if scanned >= MAX_PROPOSAL_SCAN_ENTRIES || proposals.len() >= MAX_PROPOSED_FILES {
+                break;
+            }
+            scanned += 1;
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else { continue };
+            if !file_type.is_file() {
+                continue;
+            }
+            if is_noise_path(&path) {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if !allowed_exts.contains(&ext.to_ascii_lowercase()) {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.len() == 0 || metadata.len() > DEFAULT_MAX_FILE_BYTES {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(scope_root) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if confirmed
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(&relative))
+            {
+                continue;
+            }
+            proposals.push(relative);
+        }
     }
     proposals.sort();
     proposals.dedup();
@@ -1854,12 +2011,19 @@ fn infer_scope_drafts_with_mode(
             if !final_snapshot.contains_key(path) {
                 continue;
             }
+            if fingerprint.size == 0 {
+                continue;
+            }
             if fingerprint.size > DEFAULT_MAX_FILE_BYTES {
                 oversize_skipped += 1;
                 continue;
             }
             let key = normalize_path(&scope_root);
-            let explicit_only = shared_scan_root && key == normalize_path(&scan_root.physical_path);
+            let scan_root_norm = normalize_path(&scan_root.physical_path);
+            let explicit_only = key == scan_root_norm
+                && (shared_scan_root
+                    || (scan_root.root_type == SaveRootType::ManagedGame
+                        && !is_save_container_directory(&scope_root)));
             let entry = groups.entry(key).or_insert_with(|| ScopeGroup {
                 physical_path: scope_root,
                 files: Vec::new(),
@@ -1922,10 +2086,15 @@ fn infer_scope_drafts_with_mode(
         // 默认 Protect = 前端徽章上的「自动保护新存档」，也正是 R2b 补上的那一半：学习**之后**
         // 才出现的档位、游戏写出的带时间戳自动存档，会按候选启发式自动纳入版本库。用户想收窄成
         // 「仅保护已确认文件」，在向导里把这个范围切到 Ignore 即可。
+        // 混放根目录（共享存档根 / 游戏安装根，`explicit_only`）强制 Ignore；
+        // 非专用存档目录在只读初稿或出现未知扩展名时保持 Ignore 待人工核对；
+        // 专用存档容器（Save / SaveData / GameSave / SteamData 等）在非混放前提下保持 Protect。
         let has_unknown_format = !etw_files.is_empty() && group.files.iter().any(|file| {
             !is_etw_candidate(&normalize_path(&group.physical_path.join(file)))
         });
-        let unknown_file_policy = if preview || group.explicit_only || has_unknown_format {
+        let unknown_file_policy = if group.explicit_only
+            || (!protects_container && (preview || has_unknown_format))
+        {
             UnknownFilePolicy::Ignore
         } else {
             UnknownFilePolicy::Protect
@@ -1959,15 +2128,17 @@ fn infer_scope_drafts_with_mode(
                 scope.exclude_directories.retain(|value| value != &rule);
             }
         }
-        let mut proposed_files = if preview || mode.validation || group.explicit_only
-            || (etw_files.is_empty() && protects_container)
-        {
+        let mut proposed_files = if preview || mode.validation {
+            Vec::new()
+        } else if group.explicit_only {
+            propose_explicit_only_siblings(&group.physical_path, &group.files)
+        } else if etw_files.is_empty() && protects_container {
             Vec::new()
         } else {
             propose_directory_saves(&group.physical_path, &group.files)
         };
         proposed_files.retain(|file| matching_exclusion(file, &scope).is_none());
-        if !etw_files.is_empty() && !proposed_files.is_empty() {
+        if !etw_files.is_empty() && !proposed_files.is_empty() && !protects_container {
             scope.unknown_file_policy = UnknownFilePolicy::Ignore;
         }
         drafts.push(SaveScopeDraft {
@@ -1982,7 +2153,7 @@ fn infer_scope_drafts_with_mode(
 
     let limit_mb = DEFAULT_MAX_FILE_BYTES / (1024 * 1024);
     let mut notes = vec![(if preview {
-        "初稿默认仅保护列表中的文件，不会自动纳入其他档位。"
+        "只读初稿未记录游戏写入，请核对识别到的存档目录与文件；非专用存档目录默认仅保护列表中的文件。"
     } else if etw_files.is_empty() {
         "当前使用快照差异按文件夹归类，已自动注入标准排除规则与伴生噪音过滤。"
     } else {
@@ -2112,7 +2283,14 @@ fn preview_scope_drafts(game: &Game) -> Result<SaveLearningResult, String> {
     let mut coverage = ScanCoverage::default();
     let roots = discover_scan_roots_with(game, true, &mut coverage)?;
     let snapshot = collect_snapshot_with_coverage(&roots, |_, _| {}, &|| false, Some(&mut coverage))?;
-    let (drafts, notes) = preview_drafts_from_roots(&roots, &snapshot);
+    let (drafts, mut notes) = preview_drafts_from_roots(&roots, &snapshot);
+    if !drafts.is_empty() {
+        if let Some(engine_note) =
+            engine_fingerprint_note_for_drafts(game, &drafts, &KnownEnvRoots::from_system())
+        {
+            notes.push(engine_note);
+        }
+    }
     Ok(preview_result(drafts, notes, roots.len(), &coverage))
 }
 
@@ -2156,6 +2334,33 @@ fn classify_scope_evidence(
             "检测到候选文件变更，但没有足够证据确认同一存档完成写入并关闭或重命名。".to_string(),
             if file_count >= 2 { 75 } else { 68 },
         ),
+    }
+}
+
+/// 当 ETW 采集不完整（`etw_partial`）时，统一降级证据等级与置信度；
+/// 仅对非专用存档目录收紧为 `Ignore`，专用存档容器保留既有自动保护策略
+/// （混放的共享根目录在归组阶段已标记 `Ignore`，不会被这里放宽）。
+fn apply_etw_partial_downgrade(
+    scope_drafts: &mut [SaveScopeDraft],
+    confidence: &mut u8,
+    notes: &mut Vec<String>,
+    transaction_summary: Option<&mut crate::domain::SaveTransactionSummary>,
+) {
+    notes.push("ETW 采集不完整，现有记录仅作候选，不视为已完整验证。".into());
+    *confidence = (*confidence).min(64);
+    for draft in scope_drafts {
+        draft.evidence_level = SaveCandidateEvidenceLevel::Review;
+        draft.evidence_reason = "采集不完整，请核对候选路径或重新识别。".into();
+        draft.confidence = draft.confidence.min(64);
+        if !is_save_container_directory(Path::new(&draft.scope.root_path)) {
+            draft.scope.unknown_file_policy = UnknownFilePolicy::Ignore;
+        }
+    }
+    if let Some(summary) = transaction_summary {
+        if summary.status == "completed" {
+            summary.status = "candidate".into();
+        }
+        summary.confidence = summary.confidence.min(64);
     }
 }
 
@@ -3110,7 +3315,8 @@ mod tests {
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].scope.confirmed_files, ["slot0.sav"]);
         assert_eq!(drafts[0].proposed_files, ["slot1.sav"]);
-        assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+        // SaveData 属于非共享的专用存档容器，即使存在未变化的旧档也应保持 Protect 自动保护新旧档位。
+        assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Protect);
         let missing = HashSet::from([normalize_path(&other.join("missing.sav"))]);
         let snapshot = collect_targeted_snapshot(&roots, &missing, &|| false).expect("missing target snapshot");
         assert!(snapshot.is_empty());
@@ -3280,7 +3486,8 @@ mod tests {
             draft.scope.root_path
         );
         assert_eq!(draft.scope.confirmed_files, vec!["slot1.sav".to_string()]);
-        assert_eq!(draft.scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+        // SAVEDATA 是专用存档容器，只读初稿仍应默认开启自动保护新存档（证据等级仍诚实保持 Review）。
+        assert_eq!(draft.scope.unknown_file_policy, UnknownFilePolicy::Protect);
         // 没有任何写入证据 ⇒ 证据等级必须是「待确认」，且说明里要写清这是只读推断。
         assert_eq!(draft.evidence_level, SaveCandidateEvidenceLevel::Review);
         assert!(
@@ -4591,5 +4798,308 @@ mod tests {
             "存在的目录应保留磁盘真实大小写，实际为：{}",
             root.physical_path.display()
         );
+    }
+
+    #[test]
+    fn etw_partial_keeps_protect_for_dedicated_save_containers_and_ignores_non_containers() {
+        let root = temp_root("etw-partial-policy");
+        let dedicated = root.join("SaveData");
+        let non_container = root.join("StudioGame");
+        let shared = root.join("VendorSaves").join("Saves");
+        fs::create_dir_all(&dedicated).unwrap();
+        fs::create_dir_all(&non_container).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        let d_file = dedicated.join("slot1.sav");
+        let n_file = non_container.join("slot1.sav");
+        let s_file = shared.join("game-a.sav");
+        fs::write(&d_file, b"save").unwrap();
+        fs::write(&n_file, b"save").unwrap();
+        fs::write(&s_file, b"save").unwrap();
+
+        let roots = [
+            ScanRoot { root_type: SaveRootType::ManagedGame, physical_path: root.to_path_buf() },
+            ScanRoot { root_type: SaveRootType::AppData, physical_path: shared.clone() },
+        ];
+        let files = HashSet::from([
+            normalize_path(&d_file),
+            normalize_path(&n_file),
+            normalize_path(&s_file),
+        ]);
+        let snapshot = collect_targeted_snapshot(&roots, &files, &|| false).unwrap();
+        let (_, mut drafts, mut notes) = infer_scope_drafts(&roots, &snapshot, None, &files, &[]);
+        let mut confidence = 88u8;
+        super::apply_etw_partial_downgrade(&mut drafts, &mut confidence, &mut notes, None);
+
+        assert!(confidence <= 64);
+        assert!(drafts.iter().all(|d| d.evidence_level == SaveCandidateEvidenceLevel::Review));
+        assert!(drafts.iter().all(|d| d.confidence <= 64));
+
+        let by_root = |path: &Path| {
+            let expected = normalize_path(path);
+            drafts
+                .iter()
+                .find(|d| normalize_path(Path::new(&d.scope.root_path)) == expected)
+                .expect("expected draft for root")
+        };
+        assert_eq!(by_root(&dedicated).scope.unknown_file_policy, UnknownFilePolicy::Protect);
+        assert_eq!(by_root(&non_container).scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+        assert_eq!(by_root(&shared).scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+    }
+
+    #[test]
+    fn non_container_dir_with_etw_proposals_and_preview_stays_ignore() {
+        let root = temp_root("non-container-policy");
+        let game_profile = root.join("StudioGame");
+        fs::create_dir_all(&game_profile).unwrap();
+        let slot0 = game_profile.join("slot0.sav");
+        let slot1 = game_profile.join("slot1.sav");
+        fs::write(&slot0, b"save0").unwrap();
+        fs::write(&slot1, b"save1").unwrap();
+
+        let roots = [ScanRoot { root_type: SaveRootType::LocalAppData, physical_path: root.to_path_buf() }];
+        let files = HashSet::from([normalize_path(&slot0)]);
+        let snapshot = collect_targeted_snapshot(&roots, &files, &|| false).unwrap();
+        let (_, drafts, _) = infer_scope_drafts(&roots, &snapshot, None, &files, &[]);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].proposed_files, ["slot1.sav"]);
+        assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+
+        let full_snapshot = collect_snapshot(&roots, |_, _| {}, &|| false).unwrap();
+        let (preview_drafts, _) = preview_drafts_from_roots(&roots, &full_snapshot);
+        assert_eq!(preview_drafts.len(), 1);
+        assert_eq!(preview_drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+    }
+
+    #[test]
+    fn log_txt_files_are_filtered_while_save_txt_files_remain_candidates() {
+        for noise in [
+            r"E:\GameSaverGames\MyGame\SaveData\GameLog_2026-12-06_19-51-14.txt",
+            r"E:\GameSaverGames\MyGame\output_log.txt",
+            r"E:\GameSaverGames\MyGame\Player_Log.txt",
+            r"E:\GameSaverGames\MyGame\debug_log.txt",
+            r"E:\GameSaverGames\MyGame\crash_log_01.txt",
+            r"E:\GameSaverGames\MyGame\game_log.txt",
+            r"E:\GameSaverGames\MyGame\log.txt",
+            r"E:\GameSaverGames\MyGame\log_2026.txt",
+        ] {
+            assert!(
+                super::should_ignore_event_path(Path::new(noise)),
+                "日志文本文件必须被过滤：{noise}"
+            );
+            assert!(
+                !is_save_candidate(noise),
+                "日志文本文件不能成为存档候选：{noise}"
+            );
+        }
+
+        for legitimate in [
+            r"E:\GameSaverGames\MyGame\SaveData\save.txt",
+            r"E:\GameSaverGames\MyGame\SaveData\slot1.txt",
+            r"E:\GameSaverGames\MyGame\SaveData\backlog.txt",
+            r"E:\GameSaverGames\MyGame\SaveData\dialog.txt",
+            r"E:\GameSaverGames\MyGame\SaveData\prologue_save.txt",
+        ] {
+            assert!(
+                !super::should_ignore_event_path(Path::new(legitimate)),
+                "合法文本存档不应被误判为日志：{legitimate}"
+            );
+            assert!(
+                is_save_candidate(legitimate),
+                "SaveData 下的合法文本存档应保留为候选：{legitimate}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_zero_byte_files_are_skipped_from_learning_and_proposals() {
+        let root = temp_root("zero-byte-filter");
+        let save_dir = root.join("SaveData");
+        fs::create_dir_all(&save_dir).unwrap();
+        let real = save_dir.join("slot1.sav");
+        let empty_confirmed = save_dir.join("empty_placeholder.sav");
+        let empty_proposal = save_dir.join("empty_slot2.sav");
+        let valid_proposal = save_dir.join("slot2.sav");
+        fs::write(&real, b"real-save").unwrap();
+        fs::write(&empty_confirmed, b"").unwrap();
+        fs::write(&empty_proposal, b"").unwrap();
+        fs::write(&valid_proposal, b"other-save").unwrap();
+
+        let roots = [ScanRoot { root_type: SaveRootType::ManagedGame, physical_path: root.to_path_buf() }];
+        let files = HashSet::from([normalize_path(&real), normalize_path(&empty_confirmed)]);
+        let snapshot = collect_targeted_snapshot(&roots, &files, &|| false).unwrap();
+        let (_, drafts, _) = infer_scope_drafts(&roots, &snapshot, None, &files, &[]);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].scope.confirmed_files, ["slot1.sav"]);
+        assert_eq!(drafts[0].proposed_files, ["slot2.sav"]);
+    }
+
+    #[test]
+    fn explicit_only_managed_game_root_keeps_ignore_and_proposes_same_extension_save_siblings() {
+        let game_root = temp_root("tyrano-mixed-root");
+        let nested = game_root.join("subdir");
+        fs::create_dir_all(&nested).unwrap();
+        let data_sav = game_root.join("tyranoproject_tyrano_data.sav");
+        let quick_sav = game_root.join("tyranoproject_tyrano_quick_save.sav");
+        let empty_sav = game_root.join("tyranoproject_empty.sav");
+        let nested_sav = nested.join("other.sav");
+        fs::write(&data_sav, b"main-save").unwrap();
+        fs::write(&quick_sav, b"quick-save").unwrap();
+        fs::write(&empty_sav, b"").unwrap();
+        fs::write(&nested_sav, b"nested-save").unwrap();
+        fs::write(game_root.join("Game.exe"), b"MZ").unwrap();
+        fs::write(game_root.join("resources.pak"), b"pak").unwrap();
+        fs::write(game_root.join("icudtl.dat"), b"icu").unwrap();
+        fs::write(game_root.join("package.json"), b"{}").unwrap();
+        fs::write(game_root.join("readme.txt"), b"readme").unwrap();
+
+        let roots = [ScanRoot { root_type: SaveRootType::ManagedGame, physical_path: game_root.to_path_buf() }];
+        let files = HashSet::from([normalize_path(&data_sav)]);
+        let snapshot = collect_targeted_snapshot(&roots, &files, &|| false).unwrap();
+        let (_, drafts, notes) = infer_scope_drafts(&roots, &snapshot, None, &files, &[]);
+
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Ignore);
+        assert_eq!(drafts[0].scope.confirmed_files, ["tyranoproject_tyrano_data.sav"]);
+        assert_eq!(
+            drafts[0].proposed_files,
+            ["tyranoproject_tyrano_quick_save.sav"],
+            "混放游戏根目录应仅提议同目录同专属扩展名的非空存档兄弟文件，排除程序资源、空文件与子目录文件"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("疑似存档")),
+            "应提示用户目录里还有可勾选的疑似存档：{notes:?}"
+        );
+    }
+
+    #[test]
+    fn dedicated_container_hints_include_gamesave_and_steamdata() {
+        for dir in [
+            r"E:\GameSaverGames\GameA\GameSave",
+            r"E:\GameSaverGames\GameB\Game_Saves",
+            r"E:\GameSaverGames\GameC\SteamData",
+        ] {
+            assert!(
+                is_save_container_directory(Path::new(dir)),
+                "应将常见专用存档目录识别为存档容器：{dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_fingerprint_preview_locates_unrelated_unity_local_low_directory() {
+        let workspace = temp_root("fp-unity-preview");
+        let game_dir = workspace.join("ChineseTitleGame");
+        let data_dir = game_dir.join("Codename_Data");
+        let local_low = workspace.join("FakeLocalLow");
+        let external_saves = local_low.join("StudioX").join("CodenameZ").join("Saves");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&external_saves).unwrap();
+        fs::write(data_dir.join("app.info"), "StudioX\nCodenameZ\n").unwrap();
+        fs::write(external_saves.join("slot1.sav"), b"unity-save").unwrap();
+
+        let game = crate::domain::Game::new_pending(
+            "完全无关的中文游戏名",
+            game_dir.to_string_lossy(),
+            "Launcher.exe",
+        );
+        let env_roots = super::KnownEnvRoots {
+            local_low: Some(local_low),
+            local_app_data: None,
+            app_data: None,
+        };
+
+        let mut roots = vec![ScanRoot {
+            root_type: SaveRootType::ManagedGame,
+            physical_path: game_dir.clone(),
+        }];
+        roots.extend(super::collect_engine_fingerprint_roots(&game_dir, &game, true, &env_roots));
+        assert_eq!(roots.len(), 2, "应通过 Unity app.info 补充 LocalLow 扫描根");
+        assert_eq!(roots[1].root_type, SaveRootType::LocalLow);
+
+        let mut coverage = super::ScanCoverage::default();
+        let snapshot =
+            super::collect_snapshot_with_coverage(&roots, |_, _| {}, &|| false, Some(&mut coverage))
+                .unwrap();
+        assert_eq!(coverage.unreadable, 0);
+        let (drafts, _) = preview_drafts_from_roots(&roots, &snapshot);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].scope.root_type, SaveRootType::LocalLow);
+        assert_eq!(drafts[0].scope.confirmed_files, ["slot1.sav"]);
+        assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Protect);
+        assert_eq!(drafts[0].evidence_level, SaveCandidateEvidenceLevel::Review);
+
+        let note = super::engine_fingerprint_note_for_drafts(&game, &drafts, &env_roots)
+            .expect("命中 Unity 外部目录后应产出引擎定位说明");
+        assert!(note.contains("Unity"));
+    }
+
+    #[test]
+    fn engine_fingerprint_learning_captures_first_run_created_unreal_saves_and_prunes_uncreated() {
+        let workspace = temp_root("fp-unreal-first-run");
+        let game_dir = workspace.join("PrettyDisplayName");
+        let local_app_data = workspace.join("FakeLocalAppData");
+        fs::create_dir_all(game_dir.join("Engine").join("Binaries")).unwrap();
+        fs::create_dir_all(game_dir.join("ProjectNebula").join("Content").join("Paks")).unwrap();
+
+        let game = crate::domain::Game::new_pending(
+            "展示名与工程代号完全无关",
+            game_dir.to_string_lossy(),
+            "PrettyDisplayName.exe",
+        );
+        let env_roots = super::KnownEnvRoots {
+            local_low: None,
+            local_app_data: Some(local_app_data.clone()),
+            app_data: None,
+        };
+
+        // 1. preview 模式不会挂入尚未创建的目录，避免误报 unreadable
+        let preview_roots =
+            super::collect_engine_fingerprint_roots(&game_dir, &game, true, &env_roots);
+        assert!(preview_roots.is_empty());
+
+        // 2. learning 模式提前挂入尚未创建的外部 Saved 目录，基线快照静默跳过
+        let mut learning_roots = vec![ScanRoot {
+            root_type: SaveRootType::ManagedGame,
+            physical_path: game_dir.clone(),
+        }];
+        learning_roots.extend(super::collect_engine_fingerprint_roots(
+            &game_dir,
+            &game,
+            false,
+            &env_roots,
+        ));
+        let baseline = collect_snapshot(&learning_roots, |_, _| {}, &|| false).unwrap();
+        assert!(baseline.is_empty());
+
+        // 若游戏运行后未创建该外部目录，过滤不存在的外部根后应正确识别为仅安装目录
+        let mut uncreated_only = learning_roots.clone();
+        uncreated_only.retain(|r| r.root_type == SaveRootType::ManagedGame || r.physical_path.is_dir());
+        assert!(discovered_only_the_install_dir(&uncreated_only));
+
+        // 3. 模拟游戏首次运行在 LocalAppData\ProjectNebula\Saved 下创建存档与噪音
+        let saved = local_app_data.join("ProjectNebula").join("Saved");
+        fs::create_dir_all(saved.join("SaveGames")).unwrap();
+        fs::create_dir_all(saved.join("Config").join("WindowsNoEditor")).unwrap();
+        fs::create_dir_all(saved.join("Logs")).unwrap();
+        fs::write(saved.join("SaveGames").join("slot1.sav"), b"ue-save").unwrap();
+        fs::write(
+            saved.join("Config").join("WindowsNoEditor").join("GameUserSettings.ini"),
+            b"[Settings]",
+        )
+        .unwrap();
+        fs::write(saved.join("Logs").join("ProjectNebula.log"), b"log").unwrap();
+
+        let final_snapshot = collect_snapshot(&learning_roots, |_, _| {}, &|| false).unwrap();
+        let (_, drafts, _) =
+            infer_scope_drafts(&learning_roots, &final_snapshot, Some(&baseline), &HashSet::new(), &[]);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].scope.root_type, SaveRootType::LocalAppData);
+        assert!(
+            normalize_path(Path::new(&drafts[0].scope.root_path)).ends_with(r"\savegames"),
+            "Unreal 存档应归组到 SaveGames 容器，实际：{}",
+            drafts[0].scope.root_path
+        );
+        assert_eq!(drafts[0].scope.confirmed_files, ["slot1.sav"]);
+        assert_eq!(drafts[0].scope.unknown_file_policy, UnknownFilePolicy::Protect);
     }
 }
