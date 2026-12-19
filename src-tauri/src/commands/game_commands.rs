@@ -54,10 +54,25 @@ pub fn rename_game(
     game_uid: String,
     new_display_name: String,
 ) -> Result<crate::domain::Game, String> {
-    let game_uid = game_uid.trim().to_string();
-    let new_name = validate_game_display_name(&new_display_name)?;
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    let updated_game = rename_game_in(&app_data_dir, &state, &game_uid, &new_display_name)?;
+    maybe_sync_catalog_to_cloud_async(app, updated_game.clone());
+    Ok(updated_game)
+}
 
-    let updated_game = state.with_store_mut(|candidate| {
+pub fn rename_game_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+    new_display_name: &str,
+) -> Result<crate::domain::Game, String> {
+    let game_uid = game_uid.trim().to_string();
+    let new_name = validate_game_display_name(new_display_name)?;
+
+    state.with_store_mut(|candidate| {
         let game = candidate
             .games
             .iter_mut()
@@ -67,13 +82,9 @@ pub fn rename_game(
         game.display_name = new_name.to_string();
         let updated_game = game.clone();
 
-        GameRepository::persist(&app, candidate)?;
+        GameRepository::persist_in(app_data_dir, candidate)?;
         Ok(updated_game)
-    })?;
-
-    maybe_sync_catalog_to_cloud_async(app, updated_game.clone());
-
-    Ok(updated_game)
+    })
 }
 
 fn maybe_sync_catalog_to_cloud_async(app: AppHandle, game: crate::domain::Game) {

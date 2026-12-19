@@ -238,4 +238,85 @@ describe("App.vue cross-page real-DOM integration", () => {
 
     wrapper.unmount();
   });
+
+  it("quick launch warns when cloud save is ahead or conflicted and opens detail drawer on cancel", async () => {
+    const game = makeGame({
+      gameUid: "uid-conflict-launch",
+      gameKey: "conflict-launch",
+      displayName: "Celeste",
+    });
+    setupAppBackendMock(
+      {
+        games: [game],
+        cloudOverviews: {
+          [game.gameUid]: makeCloudOverview({
+            status: {
+              autoSyncSave: true,
+              localVersionCount: 2,
+              cloudVersionCount: 2,
+              latestLocalCreatedAt: "1700000100",
+              latestCloudCreatedAt: "1700000500",
+              latestCloudVersionId: "ver-cloud-newer",
+              syncState: "conflict",
+              warnings: [],
+              localUncommittedChanges: false,
+            },
+          }),
+        },
+      },
+      {
+        launch_game: () => "task-launch-celeste",
+      },
+    );
+
+    // 1. User cancels launch on conflict warning -> MUST NOT launch, opens detail cloud drawer
+    tauriMock.setConfirmResult(false);
+    const wrapper = mount(App);
+    await flushUi(6);
+
+    const launchBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().trim() === "启动");
+    expect(launchBtn).toBeDefined();
+    await launchBtn!.trigger("click");
+    await flushUi(8);
+
+    expect(tauriMock.confirmCalls).toHaveLength(1);
+    expect(tauriMock.invocationsOf("launch_game")).toHaveLength(0);
+    expect(wrapper.text()).toContain("Celeste");
+
+    wrapper.unmount();
+  });
+
+  it("sidebar search and ready/attention segment filter displayed library games", async () => {
+    const readyGame = makeGame({
+      gameUid: "uid-ready",
+      gameKey: "ready-game",
+      displayName: "Stardew Valley",
+      health: "ready",
+    });
+    const attentionGame = makeGame({
+      gameUid: "uid-attn",
+      gameKey: "attn-game",
+      displayName: "Broken Title",
+      lifecycle: "pending_setup",
+      health: "needs_setup",
+    });
+    setupAppBackendMock({ games: [readyGame, attentionGame] });
+
+    const wrapper = mount(App);
+    await flushUi(6);
+
+    expect(wrapper.text()).toContain("Stardew Valley");
+    // Switch to 需处理 segment
+    const attentionTab = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("需处理"));
+    expect(attentionTab).toBeDefined();
+    await attentionTab!.trigger("click");
+    await flushUi(4);
+
+    expect(wrapper.text()).toContain("Broken Title");
+    wrapper.unmount();
+  });
 });

@@ -17,7 +17,7 @@ use std::{
 use uuid::Uuid;
 
 mod restore;
-pub(crate) use restore::merge_profile;
+pub use restore::merge_profile;
 
 const FORMAT_VERSION: u32 = 1;
 const REMOTE_DIRECTORY: &str = "/apps/GameSaver/account";

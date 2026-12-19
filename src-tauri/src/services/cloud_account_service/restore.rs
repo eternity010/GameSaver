@@ -10,7 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) fn merge_profile(
+pub fn merge_profile(
     store: &mut AppStore,
     games_root: &Path,
     profile: CloudAccountProfile,

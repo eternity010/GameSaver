@@ -292,4 +292,96 @@ describe("GameStorePage.vue real-DOM integration", () => {
 
     wrapper.unmount();
   });
+
+  it("store detail modal selects non-latest version, deletes cloud version, and paginates", async () => {
+    const multiVersionGame = makeCloudGameSummary({
+      gameUid: "uid-multi-ver",
+      gameKey: "multi-ver-game",
+      displayName: "Multi Version RPG",
+      versionId: "ver-latest",
+      installed: true,
+      versions: [
+        {
+          versionId: "ver-latest",
+          createdAt: "1700000200",
+          size: 2048,
+          fileCount: 20,
+          totalBytes: 4096,
+          path: "/apps/GameSaver/games/multi-ver-game/body/ver-latest.zip",
+          fsId: 101,
+          packageSha256: "c".repeat(64),
+          syncState: "remote_only",
+          manifestVerified: true,
+        },
+        {
+          versionId: "ver-older",
+          createdAt: "1700000100",
+          size: 1024,
+          fileCount: 15,
+          totalBytes: 3072,
+          path: "/apps/GameSaver/games/multi-ver-game/body/ver-older.zip",
+          fsId: 100,
+          packageSha256: "d".repeat(64),
+          syncState: "remote_only",
+          manifestVerified: true,
+        },
+      ],
+    });
+
+    const wrapper = mount(GameStorePage, {
+      props: {
+        games: [multiVersionGame],
+        pendingStoreUploadKeys: new Set<string>(),
+        search: "",
+        loading: false,
+        loaded: true,
+        syncing: false,
+        loadError: "",
+        installUid: "",
+        installProgress: 0,
+        installMessage: "",
+        installError: "",
+        installNotice: "",
+        feedbackGameKey: "",
+        page: 1,
+        pageSize: 12,
+        totalCount: 24,
+        totalPages: 2,
+        hasMore: true,
+      },
+    });
+    await flushUi(4);
+
+    // 1. 分页切换触发 pageChange(2)
+    const page2Btn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().trim() === "2");
+    expect(page2Btn).toBeDefined();
+    await page2Btn!.trigger("click");
+    expect(wrapper.emitted("pageChange")).toEqual([[2]]);
+
+    // 2. 打开云端游戏详情弹窗，选中旧版本 ver-older 并点击删除
+    const card = wrapper.find("article.steam-store-card");
+    await card.trigger("click");
+    await flushUi(4);
+
+    const dialog = document.body.querySelector("section.store-detail-dialog");
+    expect(dialog).not.toBeNull();
+    const olderOption = dialog!.querySelector('article[aria-label="选择云端版本 ver-older"]') as HTMLElement | null;
+    expect(olderOption).not.toBeNull();
+    olderOption!.click();
+    await flushUi(2);
+    expect(dialog!.querySelector(".store-detail-selection")?.textContent).toContain("ver-older");
+
+    const deleteBtn = dialog!.querySelector('button[aria-label="删除云端版本 ver-older"]') as HTMLButtonElement | null;
+    expect(deleteBtn).not.toBeNull();
+    deleteBtn!.click();
+    await flushUi(2);
+
+    const deletedEvents = wrapper.emitted("deleteVersion");
+    expect(deletedEvents).toHaveLength(1);
+    expect((deletedEvents![0]?.[1] as { versionId: string }).versionId).toBe("ver-older");
+
+    wrapper.unmount();
+  });
 });

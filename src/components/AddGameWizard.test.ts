@@ -329,4 +329,157 @@ describe("AddGameWizard.vue real-DOM integration", () => {
 
     wrapper.unmount();
   });
+
+  it("review phase adopts proposed sibling saves, confirms save profile, and reaches done", async () => {
+    const pendingGame = makeGame({
+      gameUid: "uid-review-adopt",
+      gameKey: "tyrano-game",
+      displayName: "Tyrano VN",
+      lifecycle: "pending_setup",
+    });
+
+    tauriMock.mockCommands({
+      get_pending_game_setup: () => ({
+        game: pendingGame,
+        session: null,
+        validationOnly: false,
+        taskId: null,
+        taskType: null,
+      }),
+      preview_save_scopes: () => ({
+        sessionId: "preview-adopt",
+        changedFiles: [],
+        scopeDrafts: [
+          {
+            scope: {
+              rootType: "managed_game",
+              rootPath: pendingGame.managedPath,
+              confirmedFiles: ["tyrano_data.sav"],
+              includeDirectories: ["."],
+              excludeExact: [],
+              excludePatterns: ["*.log"],
+              excludeDirectories: ["logs", "analytics"],
+              unknownFilePolicy: "ignore",
+              maxFileBytes: 10 * 1024 * 1024,
+            },
+            changedFiles: ["tyrano_data.sav"],
+            proposedFiles: ["tyrano_quick_save.sav"],
+            confidence: 80,
+            evidenceLevel: "review",
+            evidenceReason: "只读初稿",
+          },
+        ],
+        confidence: 80,
+        notes: ["目录里还有 1 个疑似存档、本次没有变化"],
+        eventCaptureMode: "preview",
+      }),
+      confirm_save_profile: (args) => ({
+        profileId: "profile-adopt",
+        gameUid: pendingGame.gameUid,
+        executableHash: "a".repeat(64),
+        scopes: args?.scopes ?? [],
+        detectionEvidence: ["snapshot_diff"],
+        confidence: 80,
+        enabled: true,
+        keepVersions: 5,
+        createdAt: "1700000000",
+        updatedAt: "1700000000",
+      }),
+      get_game: () => ({ ...pendingGame, lifecycle: "active", saveProfileId: "profile-adopt" }),
+    });
+
+    const wrapper = mount(AddGameWizard, { props: { gameUid: pendingGame.gameUid } });
+    await flushUi(8);
+
+    const openDraftBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("查看并编辑这份初稿"));
+    expect(openDraftBtn).toBeDefined();
+    await openDraftBtn!.trigger("click");
+    await flushUi(4);
+
+    expect(wrapper.text()).toContain("tyrano_quick_save.sav");
+    const adoptAllBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("全部纳入保护"));
+    expect(adoptAllBtn).toBeDefined();
+    await adoptAllBtn!.trigger("click");
+    await flushUi(2);
+
+    const confirmBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("确认并加入游戏库"));
+    expect(confirmBtn).toBeDefined();
+    await confirmBtn!.trigger("click");
+    await flushUi(8);
+
+    const calls = tauriMock.invocationsOf("confirm_save_profile");
+    expect(calls).toHaveLength(1);
+    const submittedScopes = calls[0]?.args?.scopes as Array<{ confirmedFiles: string[] }>;
+    expect(submittedScopes[0]?.confirmedFiles).toContain("tyrano_data.sav");
+    expect(submittedScopes[0]?.confirmedFiles).toContain("tyrano_quick_save.sav");
+
+    const backBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("返回游戏库"));
+    expect(backBtn).toBeDefined();
+    await backBtn!.trigger("click");
+    expect(wrapper.emitted("completed")).toHaveLength(1);
+
+    wrapper.unmount();
+  });
+
+  it("finishes adding a pending game without save protection after user confirmation", async () => {
+    const pendingGame = makeGame({
+      gameUid: "uid-skip-save",
+      gameKey: "skip-save-game",
+      displayName: "Skip Save Game",
+      lifecycle: "pending_setup",
+    });
+
+    tauriMock.mockCommands({
+      get_pending_game_setup: () => ({
+        game: pendingGame,
+        session: null,
+        validationOnly: false,
+        taskId: null,
+        taskType: null,
+      }),
+      preview_save_scopes: () => ({
+        sessionId: "preview-empty",
+        changedFiles: [],
+        scopeDrafts: [],
+        confidence: 0,
+        notes: [],
+        eventCaptureMode: "preview",
+      }),
+      finish_add_game_without_save_protection: () => ({
+        ...pendingGame,
+        lifecycle: "active",
+        saveProtectionSkipped: true,
+      }),
+    });
+
+    tauriMock.setConfirmResult(true);
+    const wrapper = mount(AddGameWizard, { props: { gameUid: pendingGame.gameUid } });
+    await flushUi(8);
+
+    const skipBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("暂不启用存档保护"));
+    expect(skipBtn).toBeDefined();
+    await skipBtn!.trigger("click");
+    await flushUi(8);
+
+    expect(tauriMock.invocationsOf("finish_add_game_without_save_protection")).toHaveLength(1);
+    expect(wrapper.text()).toContain("此游戏未启用存档保护");
+    const backBtn = wrapper
+      .findAll("button")
+      .find((btn) => btn.text().includes("返回游戏库"));
+    expect(backBtn).toBeDefined();
+    await backBtn!.trigger("click");
+    expect(wrapper.emitted("completed")).toHaveLength(1);
+
+    wrapper.unmount();
+  });
 });

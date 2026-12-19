@@ -377,9 +377,23 @@ fn delete_game_body_package_task(
     version: &GameBodyVersion,
     root: &Path,
 ) -> Result<serde_json::Value, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
     let state = app.state::<AppState>();
+    delete_game_body_package_task_in(&app_data_dir, state.inner(), task_id, version, root)
+}
+
+pub fn delete_game_body_package_task_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    task_id: &str,
+    version: &GameBodyVersion,
+    root: &Path,
+) -> Result<serde_json::Value, String> {
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         20,
@@ -393,7 +407,7 @@ fn delete_game_body_package_task(
         }
     }
     TaskService::update(
-        &state,
+        state,
         task_id,
         TaskStatus::Running,
         70,
@@ -414,7 +428,7 @@ fn delete_game_body_package_task(
             &version.game_uid,
             Some(&version.version_id),
         );
-        GameRepository::persist(app, candidate)
+        GameRepository::persist_in(app_data_dir, candidate)
             .map_err(|error| format!("保存本体版本记录失败：{error}"))?;
         Ok(keeps_archive)
     })?;
@@ -427,9 +441,23 @@ fn package_game_body_task(
     game: &crate::domain::Game,
     protected_paths: &[String],
 ) -> Result<serde_json::Value, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
     let state = app.state::<AppState>();
+    package_game_body_task_in(&app_data_dir, state.inner(), task_id, game, protected_paths)
+}
+
+pub fn package_game_body_task_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    task_id: &str,
+    game: &crate::domain::Game,
+    protected_paths: &[String],
+) -> Result<serde_json::Value, String> {
     let version_id = Uuid::new_v4().to_string();
-    let cache_root = body_package_cache_root(app)?;
+    let cache_root = state.body_packages_root()?;
     let result = BodyPackageService::create_package_with_exclusions(
         Path::new(&game.managed_path),
         &cache_root,
@@ -439,7 +467,7 @@ fn package_game_body_task(
         protected_paths,
         |progress, message| {
             TaskService::update(
-                &state,
+                state,
                 task_id,
                 TaskStatus::Running,
                 progress,
@@ -447,7 +475,7 @@ fn package_game_body_task(
                 None,
             )
         },
-        || TaskService::is_cancelled(&state, task_id),
+        || TaskService::is_cancelled(state, task_id),
     )?;
     let body_version = crate::domain::GameBodyVersion {
         version_id: version_id.clone(),
@@ -472,7 +500,7 @@ fn package_game_body_task(
             .ok_or_else(|| "游戏已移除，无法登记本体包".to_string())?;
         current.record_pending_body_package(&version_id);
         candidate.body_versions.push(body_version);
-        GameRepository::persist(app, candidate)
+        GameRepository::persist_in(app_data_dir, candidate)
     }) {
         let _ = std::fs::remove_file(&result.package_path);
         return Err(format!("保存游戏本体包记录失败：{error}"));
@@ -621,10 +649,6 @@ fn join_body_relative(base: &Path, relative: &str) -> Result<String, String> {
     } else {
         Ok(parts.join("/"))
     }
-}
-
-fn body_package_cache_root(app: &AppHandle) -> Result<PathBuf, String> {
-    app.state::<AppState>().body_packages_root()
 }
 
 fn auto_upload_enabled(app: &AppHandle) -> bool {

@@ -805,7 +805,29 @@ fn confirm_save_profile_blocking(
     confidence: u8,
     capture_mode: Option<String>,
 ) -> Result<SaveProfile, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
     let state = app.state::<AppState>();
+    confirm_save_profile_in(
+        &app_data_dir,
+        state.inner(),
+        game_uid,
+        scopes,
+        confidence,
+        capture_mode,
+    )
+}
+
+pub fn confirm_save_profile_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: String,
+    scopes: Vec<SaveScope>,
+    confidence: u8,
+    capture_mode: Option<String>,
+) -> Result<SaveProfile, String> {
     let game_uid = game_uid.trim().to_string();
     crate::logging::info(format!(
         "开始确认存档保护：game_uid={game_uid} scopes={} capture_mode={:?}",
@@ -817,12 +839,12 @@ fn confirm_save_profile_blocking(
     }
     state.claim_operation(&game_uid, "该游戏已有操作正在进行，请稍后确认存档保护")?;
     let _operation_guard = SaveProfileOperationGuard {
-        state: &state,
+        state,
         key: AppState::game_operation_key(&game_uid),
         active: true,
     };
     state.ensure_save_restore_idle(&game_uid)?;
-    ensure_no_active_learning_session(&state, &game_uid, "请先停止存档识别，再确认存档保护")?;
+    ensure_no_active_learning_session(state, &game_uid, "请先停止存档识别，再确认存档保护")?;
 
     // 在独占 operation 锁保护下，先短锁读取游戏信息，把磁盘扫描与大 EXE 哈希移出全局 store 锁，
     // 随后再进入 `with_store_mut` 复核状态一致性并原子提交落盘。
@@ -913,7 +935,7 @@ fn confirm_save_profile_blocking(
             .find(|item| item.game_uid == game_uid)
             .ok_or_else(|| "游戏登记已不存在".to_string())?;
         target.activate(profile.profile_id.clone());
-        GameRepository::persist(&app, store).map_err(|error| {
+        GameRepository::persist_in(app_data_dir, store).map_err(|error| {
             crate::logging::error(format!(
                 "确认存档保护失败：持久化失败：game_uid={game_uid} error={error}"
             ));
@@ -934,27 +956,39 @@ pub async fn finish_add_game_without_save_protection(
     game_uid: String,
 ) -> Result<Game, String> {
     super::run_blocking(move || {
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
         let state = app.state::<AppState>();
-        let game_uid = game_uid.trim();
-        state.claim_operation(game_uid, "该游戏已有操作正在进行，请稍后确认添加")?;
-        let _operation_guard = SaveProfileOperationGuard {
-            state: &state,
-            key: AppState::game_operation_key(game_uid),
-            active: true,
-        };
-        state.ensure_save_restore_idle(game_uid)?;
-        ensure_no_active_learning_session(&state, game_uid, "请先停止存档识别，再确认添加游戏")?;
-        state.with_store_mut(|store| {
-            let game = GameLibraryService::finish_without_save_protection(store, game_uid)?;
-            SaveLearningService::ensure_game_exited(Path::new(&game.managed_path), None)?;
-            if !managed_executable_path(&game)?.is_file() {
-                return Err("启动程序不存在，请先修复游戏本体".into());
-            }
-            GameRepository::persist(&app, store)?;
-            Ok(game)
-        })
+        finish_add_game_without_save_protection_in(&app_data_dir, state.inner(), &game_uid)
     })
     .await
+}
+
+pub fn finish_add_game_without_save_protection_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+) -> Result<Game, String> {
+    let game_uid = game_uid.trim();
+    state.claim_operation(game_uid, "该游戏已有操作正在进行，请稍后确认添加")?;
+    let _operation_guard = SaveProfileOperationGuard {
+        state,
+        key: AppState::game_operation_key(game_uid),
+        active: true,
+    };
+    state.ensure_save_restore_idle(game_uid)?;
+    ensure_no_active_learning_session(state, game_uid, "请先停止存档识别，再确认添加游戏")?;
+    state.with_store_mut(|store| {
+        let game = GameLibraryService::finish_without_save_protection(store, game_uid)?;
+        SaveLearningService::ensure_game_exited(Path::new(&game.managed_path), None)?;
+        if !managed_executable_path(&game)?.is_file() {
+            return Err("启动程序不存在，请先修复游戏本体".into());
+        }
+        GameRepository::persist_in(app_data_dir, store)?;
+        Ok(game)
+    })
 }
 
 struct SaveProfileOperationGuard<'a> {
@@ -1170,9 +1204,22 @@ pub fn update_save_profile_keep_versions(
     game_uid: String,
     keep_versions: usize,
 ) -> Result<SaveProfile, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    update_save_profile_keep_versions_in(&app_data_dir, &state, &game_uid, keep_versions)
+}
+
+pub fn update_save_profile_keep_versions_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+    keep_versions: usize,
+) -> Result<SaveProfile, String> {
     let game_uid = game_uid.trim().to_string();
     let keep_versions = keep_versions.clamp(1, 100);
-    reserve_maintenance(&state, &game_uid)?;
+    reserve_maintenance(state, &game_uid)?;
     let result = (|| {
         let (updated_profile, pruned_versions) = {
             let mut store = state
@@ -1198,20 +1245,20 @@ pub fn update_save_profile_keep_versions(
             let pruned =
                 SaveRepository::prune_game_save_versions(&mut candidate, &game_uid, keep_versions);
 
-            GameRepository::persist(&app, &candidate)?;
+            GameRepository::persist_in(app_data_dir, &candidate)?;
             *store = candidate;
             (updated_profile, pruned)
         };
-        crate::events::library_changed(&state);
+        crate::events::library_changed(state);
         // 版本清单已落盘，此时回收旧对象才安全（顺序不可颠倒，见
         // SaveRepository::prune_game_save_versions）；放在守卫块之外，顺带让 store 锁早于
         // GC 的全盘扫描释放。
         if let Some(versions) = pruned_versions.as_ref() {
-            let _ = SaveRepository::collect_garbage(&app, versions);
+            let _ = SaveRepository::collect_garbage_in(state, versions);
         }
         Ok(updated_profile)
     })();
-    release_maintenance(&state, &game_uid);
+    release_maintenance(state, &game_uid);
     result
 }
 
@@ -1224,14 +1271,36 @@ pub fn rebind_save_scope(
     expected_root_path: String,
     directory: String,
 ) -> Result<SaveProfile, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+    rebind_save_scope_in(
+        &app_data_dir,
+        &state,
+        &game_uid,
+        scope_index,
+        &expected_root_path,
+        &directory,
+    )
+}
+
+pub fn rebind_save_scope_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+    scope_index: usize,
+    expected_root_path: &str,
+    directory: &str,
+) -> Result<SaveProfile, String> {
     let game_uid = game_uid.trim().to_string();
     let directory = strip_verbatim_prefix(
-        &Path::new(&directory)
+        &Path::new(directory)
             .canonicalize()
             .map_err(|err| format!("无法解析新的存档目录：{err}"))?,
     );
 
-    reserve_maintenance(&state, &game_uid)?;
+    reserve_maintenance(state, &game_uid)?;
     let result = (|| {
         let mut store = state
             .store
@@ -1250,21 +1319,21 @@ pub fn rebind_save_scope(
             })
             .ok_or_else(|| "未找到存档保护配置".to_string())?;
 
-        rebind_scope(profile, &game, scope_index, &expected_root_path, &directory)?;
+        rebind_scope(profile, &game, scope_index, expected_root_path, &directory)?;
         profile.updated_at = now_iso();
         let updated_profile = profile.clone();
 
-        GameRepository::persist(&app, &candidate)?;
+        GameRepository::persist_in(app_data_dir, &candidate)?;
         *store = candidate;
         drop(store);
-        crate::events::library_changed(&state);
+        crate::events::library_changed(state);
         crate::logging::info(format!(
             "存档保护范围已更新：game_uid={game_uid} profile_id={}",
             updated_profile.profile_id
         ));
         Ok(updated_profile)
     })();
-    release_maintenance(&state, &game_uid);
+    release_maintenance(state, &game_uid);
     result
 }
 
