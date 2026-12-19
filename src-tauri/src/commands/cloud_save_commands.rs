@@ -5,7 +5,7 @@ use crate::{
     repositories::BaiduConfigRepository,
     services::{
         BaiduNetdiskClient, CloudSaveManifestVersion, CloudSaveOverview, CloudSaveService,
-        CloudSaveSyncStatusView, TaskService,
+        CloudSaveSyncStatusView, TaskService, UploadGuard,
     },
 };
 use tauri::{AppHandle, Manager, State};
@@ -111,7 +111,7 @@ pub fn start_upload_save_version_task(
     game_uid: String,
     version_id: String,
 ) -> Result<String, String> {
-    start_upload_save_version_inner(app, &state, game_uid, version_id)
+    start_upload_save_version_inner(app, &state, game_uid, version_id, UploadGuard::AllowOverwrite)
         .map_err(|(_, error)| error)
 }
 
@@ -121,9 +121,13 @@ pub(crate) fn start_auto_upload_save_version_task(
     version_id: String,
 ) {
     let state = app.state::<AppState>();
-    if let Err((task_recorded, error)) =
-        start_upload_save_version_inner(app.clone(), &state, game_uid.clone(), version_id.clone())
-    {
+    if let Err((task_recorded, error)) = start_upload_save_version_inner(
+        app.clone(),
+        &state,
+        game_uid.clone(),
+        version_id.clone(),
+        UploadGuard::RejectOnDivergence,
+    ) {
         crate::logging::warn(format!(
             "游戏退出后启动自动云存档同步失败：game_uid={game_uid} version_id={version_id} error={error}"
         ));
@@ -138,6 +142,7 @@ fn start_upload_save_version_inner(
     state: &AppState,
     game_uid: String,
     version_id: String,
+    guard: UploadGuard,
 ) -> Result<String, (bool, String)> {
     let claim = CloudOperationClaim::claim(state, &game_uid).map_err(|error| (false, error))?;
     let store = state
@@ -208,6 +213,7 @@ fn start_upload_save_version_inner(
                 &profile,
                 &version,
                 keep_limit,
+                guard,
             )
         },
         move |result| {
@@ -398,6 +404,7 @@ fn upload_save_worker(
     profile: &SaveProfile,
     version: &SaveVersion,
     keep_limit: usize,
+    guard: UploadGuard,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     TaskService::update(
@@ -409,13 +416,14 @@ fn upload_save_worker(
         None,
     );
     let client = load_baidu_client(app)?;
-    CloudSaveService::upload_save_version(
+    CloudSaveService::upload_save_version_with_guard(
         app,
         &client,
         game,
         profile,
         version,
         keep_limit,
+        guard,
         |pct, msg| {
             TaskService::update(&state, task_id, TaskStatus::Running, pct, msg, None);
             !TaskService::is_cancelled(&state, task_id)

@@ -1,5 +1,6 @@
 use crate::{
     app_state::AppState,
+    commands::run_blocking,
     domain::{
         compare_created_at, GameLifecycle, SaveProfile, SaveVersion, TaskCategory, TaskStatus,
     },
@@ -9,6 +10,127 @@ use crate::{
 use std::path::Path;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+/// 立即把当前磁盘上的受保护存档提交为一个新的本地版本（若无变化返回 `None`）。
+///
+/// 适用场景：用户在软件外游玩、手动修改存档、或调整存档规则后，无需重新启动再退出游戏
+/// 即可一键将磁盘上的最新进度收入版本库，并随后同步到云端。
+#[tauri::command]
+pub async fn backup_save_now(app: AppHandle, game_uid: String) -> Result<Option<String>, String> {
+    run_blocking(move || {
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("解析应用数据目录失败：{err}"))?;
+        let state = app.state::<AppState>();
+        backup_save_now_in(&app_data_dir, state.inner(), &game_uid)
+    })
+    .await
+}
+
+pub fn backup_save_now_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game_uid: &str,
+) -> Result<Option<String>, String> {
+    let game_uid = game_uid.trim().to_string();
+    reserve_maintenance(state, &game_uid)?;
+    struct MaintenanceGuard<'a> {
+        state: &'a AppState,
+        game_uid: String,
+    }
+    impl Drop for MaintenanceGuard<'_> {
+        fn drop(&mut self) {
+            release_maintenance(self.state, &self.game_uid);
+        }
+    }
+    let _guard = MaintenanceGuard {
+        state,
+        game_uid: game_uid.clone(),
+    };
+
+    let (game, profile, latest) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "lock GameSaver store failed".to_string())?;
+        let game =
+            GameLibraryService::find(&store, &game_uid).ok_or_else(|| "游戏不存在".to_string())?;
+        if !matches!(game.lifecycle, GameLifecycle::Active) {
+            return Err("游戏尚未完成设置".to_string());
+        }
+        let profile = store
+            .save_profiles
+            .iter()
+            .find(|profile| {
+                game.save_profile_id.as_deref() == Some(profile.profile_id.as_str())
+                    && profile.game_uid == game_uid
+                    && profile.enabled
+            })
+            .cloned()
+            .ok_or_else(|| "存档保护配置不存在".to_string())?;
+        let latest = game
+            .latest_save_version_id
+            .as_ref()
+            .and_then(|id| {
+                store
+                    .save_versions
+                    .iter()
+                    .find(|version| version.game_uid == game_uid && &version.version_id == id)
+            })
+            .cloned();
+        (game, profile, latest)
+    };
+
+    SaveRepository::ensure_no_pending_restore_in(app_data_dir, &game_uid)?;
+    let Some(version) = SaveRepository::commit_in(state, &game, &profile, latest.as_ref(), |_, _| {})?
+    else {
+        return Ok(None);
+    };
+    let pending = version.clone();
+    let version_id = version.version_id.clone();
+    let pruned = match state.with_store_mut(|candidate| {
+        let Some(game_record) = candidate
+            .games
+            .iter_mut()
+            .find(|item| item.game_uid == game_uid)
+        else {
+            return Err("游戏记录不存在".to_string());
+        };
+        candidate.save_versions.push(version);
+        game_record.latest_save_version_id = Some(version_id.clone());
+        let keep_versions = game_record
+            .save_profile_id
+            .as_deref()
+            .and_then(|pid| {
+                candidate
+                    .save_profiles
+                    .iter()
+                    .find(|p| p.game_uid == game_uid && p.profile_id == pid && p.enabled)
+                    .map(|p| p.keep_versions)
+            })
+            .unwrap_or(profile.keep_versions);
+        let pruned =
+            SaveRepository::prune_game_save_versions(candidate, &game_uid, keep_versions);
+        GameRepository::persist_in(app_data_dir, candidate)?;
+        Ok(pruned)
+    }) {
+        Ok(pruned) => pruned,
+        Err(error) => {
+            crate::repositories::release_pending_objects(&pending);
+            return Err(error);
+        }
+    };
+    if let Some(versions) = pruned.as_ref() {
+        if let Err(error) = SaveRepository::collect_garbage_in(state, versions) {
+            crate::logging::warn(format!(
+                "手动备份后回收旧存档对象失败（不影响新版本落盘）：game_uid={game_uid} error={error}"
+            ));
+        }
+    }
+    crate::repositories::release_pending_objects(&pending);
+    Ok(Some(version_id))
+}
 
 #[tauri::command]
 pub fn restore_save_version(

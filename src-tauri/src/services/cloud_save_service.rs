@@ -65,6 +65,8 @@ pub struct CloudSaveManifestVersion {
     pub total_bytes: u64,
     #[serde(default)]
     pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +93,16 @@ pub struct CloudSaveSyncStatusView {
     pub latest_cloud_version_id: Option<String>,
     pub sync_state: String,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub local_uncommitted_changes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadGuard {
+    /// 用户显式手动上传：允许以所选本地版本推进或覆盖云端最新指针（用于手动解决分叉冲突）。
+    AllowOverwrite,
+    /// 游戏退出后自动后台同步：若检测到云端已存在与当前本地版本分叉或更新的版本，暂停上传防止静默覆盖。
+    RejectOnDivergence,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,13 +247,39 @@ impl CloudSaveService {
         on_progress: impl Fn(u8, &str) -> bool + Sync,
         begin_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<CloudSaveManifestVersion, String> {
-        Self::upload_save_version_in(
+        Self::upload_save_version_with_guard(
+            app,
+            client,
+            game,
+            profile,
+            version,
+            keep_limit,
+            UploadGuard::AllowOverwrite,
+            on_progress,
+            begin_commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_save_version_with_guard(
+        app: &AppHandle,
+        client: &BaiduNetdiskClient,
+        game: &Game,
+        profile: &SaveProfile,
+        version: &SaveVersion,
+        keep_limit: usize,
+        guard: UploadGuard,
+        on_progress: impl Fn(u8, &str) -> bool + Sync,
+        begin_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<CloudSaveManifestVersion, String> {
+        Self::upload_save_version_in_with_guard(
             app.state::<AppState>().inner(),
             client,
             game,
             profile,
             version,
             keep_limit,
+            guard,
             on_progress,
             begin_commit,
         )
@@ -254,6 +292,31 @@ impl CloudSaveService {
         profile: &SaveProfile,
         version: &SaveVersion,
         keep_limit: usize,
+        on_progress: impl Fn(u8, &str) -> bool + Sync,
+        begin_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<CloudSaveManifestVersion, String> {
+        Self::upload_save_version_in_with_guard(
+            state,
+            client,
+            game,
+            profile,
+            version,
+            keep_limit,
+            UploadGuard::AllowOverwrite,
+            on_progress,
+            begin_commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_save_version_in_with_guard(
+        state: &AppState,
+        client: &BaiduNetdiskClient,
+        game: &Game,
+        profile: &SaveProfile,
+        version: &SaveVersion,
+        keep_limit: usize,
+        guard: UploadGuard,
         on_progress: impl Fn(u8, &str) -> bool + Sync,
         begin_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<CloudSaveManifestVersion, String> {
@@ -270,6 +333,9 @@ impl CloudSaveService {
             latest_version_id: None,
             versions: Vec::new(),
         });
+        if guard == UploadGuard::RejectOnDivergence {
+            ensure_auto_sync_not_diverged(state, &game.game_uid, version, &manifest)?;
+        }
         if let Some(existing) = manifest
             .versions
             .iter()
@@ -328,6 +394,16 @@ impl CloudSaveService {
                 latest_version_id: None,
                 versions: Vec::new(),
             });
+        if guard == UploadGuard::RejectOnDivergence {
+            if let Err(error) =
+                ensure_auto_sync_not_diverged(state, &game.game_uid, version, &latest_manifest)
+            {
+                if let Err(cleanup_error) = client.delete_file(&remote_pkg) {
+                    crate::logging::warn(format!("分叉拦截后的存档包清理失败：{cleanup_error}"));
+                }
+                return Err(error);
+            }
+        }
 
         let manifest_version = CloudSaveManifestVersion {
             version_id: version.version_id.clone(),
@@ -339,6 +415,7 @@ impl CloudSaveService {
             file_count: version.files.iter().filter(|f| !f.deleted).count(),
             total_bytes: version.total_bytes,
             device_name: Some(hostname()),
+            parent_version_id: version.parent_version_id.clone(),
         };
 
         manifest::merge_uploaded_version(&mut latest_manifest, manifest_version.clone(), now_iso());
@@ -687,18 +764,29 @@ impl CloudSaveService {
             .map(|c| c.auto_sync_save)
             .unwrap_or(true);
 
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| "锁定本地存储失败".to_string())?;
-
-        let mut local_versions = store
-            .save_versions
-            .iter()
-            .filter(|v| v.game_uid == game.game_uid)
-            .cloned()
-            .collect::<Vec<_>>();
-        drop(store);
+        let (mut local_versions, active_profile) = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| "锁定本地存储失败".to_string())?;
+            let local_versions = store
+                .save_versions
+                .iter()
+                .filter(|v| v.game_uid == game.game_uid)
+                .cloned()
+                .collect::<Vec<_>>();
+            let active_profile = game
+                .save_profile_id
+                .as_deref()
+                .and_then(|pid| {
+                    store
+                        .save_profiles
+                        .iter()
+                        .find(|p| p.game_uid == game.game_uid && p.profile_id == pid && p.enabled)
+                })
+                .cloned();
+            (local_versions, active_profile)
+        };
         local_versions.sort_by(|a, b| compare_created_at(&b.created_at, &a.created_at));
 
         let latest_local = game.latest_save_version_id.as_deref().and_then(|id| {
@@ -707,8 +795,23 @@ impl CloudSaveService {
                 .find(|version| version.version_id == id)
         });
         let latest_local_created_at = latest_local.map(|v| v.created_at.clone());
+        let local_uncommitted_changes = if state.runtime_of(&game.game_uid).is_none() {
+            active_profile
+                .as_ref()
+                .and_then(|profile| {
+                    SaveRepository::has_uncommitted_changes_in(state, game, profile, latest_local)
+                        .ok()
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
         let Some(client) = client else {
+            let mut warnings = vec!["未连接或未授权百度网盘".to_string()];
+            if local_uncommitted_changes {
+                warnings.push("本地存档目录存在尚未备份的新改动，建议先手动备份".to_string());
+            }
             return Ok(CloudSaveOverview {
                 status: CloudSaveSyncStatusView {
                     auto_sync_save,
@@ -718,7 +821,8 @@ impl CloudSaveService {
                     latest_cloud_created_at: None,
                     latest_cloud_version_id: None,
                     sync_state: "offline".to_string(),
-                    warnings: vec!["未连接或未授权百度网盘".to_string()],
+                    warnings,
+                    local_uncommitted_changes,
                 },
                 versions: Vec::new(),
             });
@@ -729,7 +833,7 @@ impl CloudSaveService {
             .as_ref()
             .map(|m| m.versions.clone())
             .unwrap_or_default();
-        let status = build_sync_status(
+        let mut status = build_sync_status(
             auto_sync_save,
             &local_versions,
             &cloud_versions,
@@ -738,12 +842,86 @@ impl CloudSaveService {
                 .as_ref()
                 .and_then(|value| value.latest_version_id.as_deref()),
         );
+        status.local_uncommitted_changes = local_uncommitted_changes;
+        if local_uncommitted_changes {
+            status
+                .warnings
+                .push("本地存档目录存在尚未备份的新改动，建议先备份后再同步".to_string());
+        }
 
         Ok(CloudSaveOverview {
             status,
             versions: cloud_versions,
         })
     }
+}
+
+fn ensure_auto_sync_not_diverged(
+    state: &AppState,
+    game_uid: &str,
+    uploading_version: &SaveVersion,
+    manifest: &CloudSaveManifest,
+) -> Result<(), String> {
+    if manifest.versions.is_empty() {
+        return Ok(());
+    }
+    let mut local_versions = state
+        .store
+        .lock()
+        .map_err(|_| "锁定本地存储失败".to_string())?
+        .save_versions
+        .iter()
+        .filter(|v| v.game_uid == game_uid)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !local_versions
+        .iter()
+        .any(|v| v.version_id == uploading_version.version_id)
+    {
+        local_versions.push(uploading_version.clone());
+    }
+    let status = build_sync_status(
+        true,
+        &local_versions,
+        &manifest.versions,
+        Some(&uploading_version.version_id),
+        manifest.latest_version_id.as_deref(),
+    );
+    if matches!(status.sync_state.as_str(), "conflict" | "cloud_ahead") {
+        return Err(
+            "检测到云端已有其他设备提交的新存档（版本已分叉），已暂停自动上传以防覆盖；请打开「云端存档」核对并选择保留本地或云端版本"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 沿 `parent_version_id` 在本地与云端合并血缘图上追溯祖先链。
+/// 返回 `(所有可达祖先集合, 是否因旧版本被剪枝而提前断链)`。
+fn collect_ancestors(
+    start_id: &str,
+    parents: &HashMap<&str, Option<&str>>,
+) -> (HashSet<String>, bool) {
+    let mut ancestors = HashSet::new();
+    let mut visited = HashSet::from([start_id]);
+    let mut current = start_id;
+    for _ in 0..256 {
+        let Some(parent_opt) = parents.get(current) else {
+            return (ancestors, true);
+        };
+        let Some(parent_id) = *parent_opt else {
+            return (ancestors, false);
+        };
+        if !visited.insert(parent_id) {
+            return (ancestors, true);
+        }
+        ancestors.insert(parent_id.to_string());
+        if !parents.contains_key(parent_id) {
+            return (ancestors, true);
+        }
+        current = parent_id;
+    }
+    (ancestors, true)
 }
 
 fn build_sync_status(
@@ -772,6 +950,24 @@ fn build_sync_status(
     let latest_cloud_created_at = latest_cloud.map(|v| v.created_at.clone());
     let latest_cloud_version_id = latest_cloud.map(|v| v.version_id.clone());
 
+    let mut parents: HashMap<&str, Option<&str>> = HashMap::new();
+    for version in local_versions {
+        parents.insert(
+            version.version_id.as_str(),
+            version.parent_version_id.as_deref(),
+        );
+    }
+    for version in cloud_versions {
+        parents
+            .entry(version.version_id.as_str())
+            .and_modify(|existing| {
+                if existing.is_none() {
+                    *existing = version.parent_version_id.as_deref();
+                }
+            })
+            .or_insert(version.parent_version_id.as_deref());
+    }
+
     let sync_state = match (latest_local, latest_cloud) {
         (None, None) => "synced",
         (Some(_), None) => "no_cloud_saves",
@@ -779,12 +975,37 @@ fn build_sync_status(
         (Some(loc), Some(cld)) => {
             if loc.version_id == cld.version_id {
                 "synced"
-            } else if compare_created_at(&loc.created_at, &cld.created_at).is_gt() {
-                "local_ahead"
-            } else if compare_created_at(&loc.created_at, &cld.created_at).is_eq() {
-                "conflict"
+            } else if loc.parent_version_id.is_none() && cld.parent_version_id.is_none() {
+                // 兼容历史老版本（升级前尚无 parent_version_id）：沿用时间戳口径，避免老数据误报冲突
+                match compare_created_at(&loc.created_at, &cld.created_at) {
+                    std::cmp::Ordering::Greater => "local_ahead",
+                    std::cmp::Ordering::Equal => "conflict",
+                    std::cmp::Ordering::Less => "cloud_ahead",
+                }
             } else {
-                "cloud_ahead"
+                let (loc_ancestors, loc_truncated) =
+                    collect_ancestors(&loc.version_id, &parents);
+                let (cld_ancestors, cld_truncated) =
+                    collect_ancestors(&cld.version_id, &parents);
+                if loc_ancestors.contains(&cld.version_id) {
+                    "local_ahead"
+                } else if cld_ancestors.contains(&loc.version_id) {
+                    "cloud_ahead"
+                } else if loc_ancestors
+                    .iter()
+                    .any(|ancestor| cld_ancestors.contains(ancestor))
+                    || (!loc_truncated && !cld_truncated)
+                {
+                    // 双方有共同祖先但互不为祖先，或各自完整历史毫无交集 => 确定性分叉冲突
+                    "conflict"
+                } else {
+                    // 历史被保留策略剪枝截断且未发现交集时，平滑回退时间戳口径
+                    match compare_created_at(&loc.created_at, &cld.created_at) {
+                        std::cmp::Ordering::Greater => "local_ahead",
+                        std::cmp::Ordering::Equal => "conflict",
+                        std::cmp::Ordering::Less => "cloud_ahead",
+                    }
+                }
             }
         }
     };
@@ -798,6 +1019,7 @@ fn build_sync_status(
         latest_cloud_version_id,
         sync_state: sync_state.to_string(),
         warnings: Vec::new(),
+        local_uncommitted_changes: false,
     }
 }
 
@@ -1294,6 +1516,7 @@ mod tests {
             file_count: 1,
             total_bytes: 1,
             device_name: None,
+            parent_version_id: None,
         }
     }
 
@@ -1314,6 +1537,7 @@ mod tests {
                     mtime_ms: None,
                 }],
                 total_bytes: 1,
+                parent_version_id: None,
             },
             game_key: game_key.to_string(),
             display_name: "Test Game".to_string(),
@@ -1449,6 +1673,7 @@ mod tests {
                 file_count: 3,
                 total_bytes: 4096,
                 device_name: Some("DESKTOP".to_string()),
+                parent_version_id: None,
             }],
         };
 
@@ -1486,6 +1711,7 @@ mod tests {
             created_at: "200".to_string(),
             files: Vec::new(),
             total_bytes: 0,
+            parent_version_id: None,
         }];
         let mut cloud = remote_version("cloud-old");
         cloud.created_at = "100".to_string();
@@ -1887,5 +2113,63 @@ mod tests {
             format_save_transfer_message("正在准备上传存档"),
             "正在准备上传存档"
         );
+    }
+
+    #[test]
+    fn build_sync_status_detects_lineage_conflict_even_with_skewed_timestamps() {
+        let mk_local = |id: &str, parent: Option<&str>, ts: &str| SaveVersion {
+            version_id: id.to_string(),
+            game_uid: "game-1".to_string(),
+            created_at: ts.to_string(),
+            files: Vec::new(),
+            total_bytes: 0,
+            parent_version_id: parent.map(str::to_string),
+        };
+        let mk_cloud = |id: &str, parent: Option<&str>, ts: &str| {
+            let mut v = remote_version(id);
+            v.created_at = ts.to_string();
+            v.parent_version_id = parent.map(str::to_string);
+            v
+        };
+
+        // 1. 真正的多机分叉：共享祖先 v0，本地 vA 时间戳更大（500 > 100），旧算法会误判 local_ahead，
+        // 新血缘算法必须识别为 conflict
+        let local_diverged = vec![
+            mk_local("v0", None, "100"),
+            mk_local("vA", Some("v0"), "500"),
+        ];
+        let cloud_diverged = vec![
+            mk_cloud("v0", None, "100"),
+            mk_cloud("vB", Some("v0"), "200"),
+        ];
+        let status = build_sync_status(
+            true,
+            &local_diverged,
+            &cloud_diverged,
+            Some("vA"),
+            Some("vB"),
+        );
+        assert_eq!(status.sync_state, "conflict");
+
+        // 2. 合法本地快进（多跳祖先）：即使本地时钟比云端慢，v0 是 v2 的祖先，应判 local_ahead
+        let local_ff = vec![
+            mk_local("v0", None, "100"),
+            mk_local("v1", Some("v0"), "90"),
+            mk_local("v2", Some("v1"), "95"),
+        ];
+        let cloud_base = vec![mk_cloud("v0", None, "100")];
+        let status_ff = build_sync_status(true, &local_ff, &cloud_base, Some("v2"), Some("v0"));
+        assert_eq!(status_ff.sync_state, "local_ahead");
+
+        // 3. 合法云端快进：云端 vB 从本地 v0 演化而来，应判 cloud_ahead
+        let status_cloud_ff =
+            build_sync_status(true, &[mk_local("v0", None, "100")], &cloud_diverged, Some("v0"), Some("vB"));
+        assert_eq!(status_cloud_ff.sync_state, "cloud_ahead");
+
+        // 4. 剪枝截断回退：本地保留策略把中间版本 v1 剪掉导致链条截断且无交集，平滑回退时间戳
+        let local_pruned = vec![mk_local("v2", Some("v1-pruned"), "300")];
+        let status_pruned =
+            build_sync_status(true, &local_pruned, &cloud_base, Some("v2"), Some("v0"));
+        assert_eq!(status_pruned.sync_state, "local_ahead");
     }
 }

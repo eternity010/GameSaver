@@ -410,6 +410,21 @@ fn run_game_session_in(
     if has_running_process_in_directory(Path::new(&game.managed_path)) {
         return Err("启动游戏失败：检测到该游戏已在运行，请先关闭当前游戏窗口".to_string());
     }
+    let pre_launch_baseline = profile
+        .and_then(|active_profile| {
+            protect_dirty_save_before_launch_in(
+                app_data_dir,
+                state,
+                game,
+                active_profile,
+                latest,
+                task_id,
+            )
+        });
+    let effective_latest = pre_launch_baseline.as_ref().or(latest);
+    if TaskService::is_cancelled(state, task_id) {
+        return Ok(GameSessionOutcome::Cancelled);
+    }
     let executable = managed_executable_path(game)?;
     let working_directory = game
         .launch
@@ -439,7 +454,99 @@ fn run_game_session_in(
         task_id: Some(task_id.to_string()),
     });
     let mut root = SessionRoot::Spawned(child);
-    finish_game_session_in(app_data_dir, state, game, profile, latest, task_id, &mut root)
+    finish_game_session_in(
+        app_data_dir,
+        state,
+        game,
+        profile,
+        effective_latest,
+        task_id,
+        &mut root,
+    )
+}
+
+/// 启动游戏前若磁盘上存在尚未提交的本地存档改动（例如用户在软件外游玩或手动修改了存档），
+/// 先自动落盘一份保护快照作为本场会话的新基线；若磁盘干净则快速返回 `None`，绝不阻塞启动。
+fn protect_dirty_save_before_launch_in(
+    app_data_dir: &Path,
+    state: &AppState,
+    game: &Game,
+    profile: &SaveProfile,
+    latest: Option<&SaveVersion>,
+    task_id: &str,
+) -> Option<SaveVersion> {
+    let version = match SaveRepository::commit_in(state, game, profile, latest, |_, _| {}) {
+        Ok(Some(version)) => version,
+        Ok(None) => return None,
+        Err(error) => {
+            crate::logging::warn(format!(
+                "启动前检测本地未提交存档失败（不阻断启动）：game_uid={} error={error}",
+                game.game_uid
+            ));
+            return None;
+        }
+    };
+    let pending = version.clone();
+    let persist_result = state.with_store_mut(|candidate| {
+        let Some(game_record) = candidate
+            .games
+            .iter_mut()
+            .find(|item| item.game_uid == game.game_uid)
+        else {
+            return Err("游戏记录不存在".to_string());
+        };
+        candidate.save_versions.push(version.clone());
+        game_record.latest_save_version_id = Some(version.version_id.clone());
+        let keep_versions = game_record
+            .save_profile_id
+            .as_deref()
+            .and_then(|pid| {
+                candidate
+                    .save_profiles
+                    .iter()
+                    .find(|p| p.game_uid == game.game_uid && p.profile_id == pid && p.enabled)
+                    .map(|p| p.keep_versions)
+            })
+            .unwrap_or(profile.keep_versions);
+        let pruned =
+            SaveRepository::prune_game_save_versions(candidate, &game.game_uid, keep_versions);
+        GameRepository::persist_in(app_data_dir, candidate)?;
+        Ok(pruned)
+    });
+    match persist_result {
+        Ok(pruned) => {
+            if let Some(versions) = pruned.as_ref() {
+                if let Err(error) = SaveRepository::collect_garbage_in(state, versions) {
+                    crate::logging::warn(format!(
+                        "启动前保护快照回收旧对象失败（不影响启动）：game_uid={} error={error}",
+                        game.game_uid
+                    ));
+                }
+            }
+            crate::repositories::release_pending_objects(&pending);
+            TaskService::update(
+                state,
+                task_id,
+                TaskStatus::Running,
+                8,
+                "已为启动前未提交的本地存档创建保护快照",
+                None,
+            );
+            crate::logging::info(format!(
+                "启动前自动保护本地未提交存档：game_uid={} version_id={}",
+                game.game_uid, version.version_id
+            ));
+            Some(version)
+        }
+        Err(error) => {
+            crate::repositories::release_pending_objects(&pending);
+            crate::logging::warn(format!(
+                "启动前持久化保护快照失败（不阻断启动）：game_uid={} error={error}",
+                game.game_uid
+            ));
+            None
+        }
+    }
 }
 
 /// 等会话结束，然后提交存档快照。
@@ -520,20 +627,35 @@ fn finish_game_session_in(
     let version = latest_profile
         .as_ref()
         .map(|active_profile| {
-            SaveRepository::commit_in(
-                state,
-                &latest_game,
-                active_profile,
-                latest_version.as_ref(),
-                |progress, message| {
+            retry_transient_commit(
+                &POST_EXIT_COMMIT_RETRY_DELAYS,
+                |attempt, total| {
                     TaskService::update(
                         state,
                         task_id,
                         TaskStatus::Running,
-                        70 + progress / 3,
-                        message,
+                        70,
+                        &format!("存档文件暂被占用，正在重试提交 ({attempt}/{total})"),
                         None,
                     );
+                },
+                || {
+                    SaveRepository::commit_in(
+                        state,
+                        &latest_game,
+                        active_profile,
+                        latest_version.as_ref(),
+                        |progress, message| {
+                            TaskService::update(
+                                state,
+                                task_id,
+                                TaskStatus::Running,
+                                70 + progress / 3,
+                                message,
+                                None,
+                            );
+                        },
+                    )
                 },
             )
         })
@@ -630,9 +752,54 @@ fn finish_game_session_in(
     })
 }
 
-const LAUNCHER_HANDOFF_SESSION_WINDOW: Duration = Duration::from_secs(15);
+const LAUNCHER_HANDOFF_SESSION_WINDOW: Duration = Duration::from_secs(180);
 const LAUNCHER_HANDOFF_GRACE: Duration = Duration::from_secs(2);
 const NORMAL_EXIT_SETTLE_GRACE: Duration = Duration::from_millis(500);
+const POST_EXIT_COMMIT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1500),
+];
+
+fn is_transient_commit_lock_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("os error 32")
+        || lower.contains("os error 33")
+        || lower.contains("os error 5")
+        || lower.contains("being used by another process")
+        || lower.contains("sharing violation")
+        || lower.contains("lock violation")
+        || lower.contains("access is denied")
+        || error.contains("另一个程序正在使用此文件")
+        || error.contains("进程无法访问文件")
+        || error.contains("拒绝访问")
+}
+
+fn retry_transient_commit<T>(
+    delays: &[Duration],
+    mut on_retry: impl FnMut(usize, usize),
+    mut attempt_commit: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let total_retries = delays.len();
+    for (index, delay) in delays.iter().enumerate() {
+        match attempt_commit() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_commit_lock_error(&error) => {
+                crate::logging::warn(format!(
+                    "游戏退出后提交存档命中短暂文件占用，准备重试 ({}/{}): {error}",
+                    index + 1,
+                    total_retries
+                ));
+                on_retry(index + 1, total_retries);
+                if !delay.is_zero() {
+                    thread::sleep(*delay);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    attempt_commit()
+}
 
 fn exit_settle_grace(session_elapsed: Duration, saw_child_processes: bool) -> Duration {
     if !saw_child_processes && session_elapsed < LAUNCHER_HANDOFF_SESSION_WINDOW {
@@ -1472,9 +1639,13 @@ mod tests {
     }
 
     #[test]
-    fn exit_settle_grace_gives_launcher_handoff_window_only_for_short_childless_sessions() {
+    fn exit_settle_grace_gives_launcher_handoff_window_for_childless_config_launchers() {
         assert_eq!(
             super::exit_settle_grace(Duration::from_secs(3), false),
+            super::LAUNCHER_HANDOFF_GRACE
+        );
+        assert_eq!(
+            super::exit_settle_grace(Duration::from_secs(60), false),
             super::LAUNCHER_HANDOFF_GRACE
         );
         assert_eq!(
@@ -1482,7 +1653,7 @@ mod tests {
             super::NORMAL_EXIT_SETTLE_GRACE
         );
         assert_eq!(
-            super::exit_settle_grace(Duration::from_secs(60), false),
+            super::exit_settle_grace(Duration::from_secs(300), false),
             super::NORMAL_EXIT_SETTLE_GRACE
         );
     }
@@ -1639,6 +1810,7 @@ mod tests {
                 created_at: "200".into(),
                 files: Vec::new(),
                 total_bytes: 0,
+                parent_version_id: None,
             });
             store.games[0].latest_save_version_id = Some("v2".into());
         }
@@ -1647,5 +1819,47 @@ mod tests {
             super::load_latest_session_context(&state, &uid).expect("应读到最新上下文");
         assert_eq!(fresh_profile.unwrap().keep_versions, 12);
         assert_eq!(fresh_latest.unwrap().version_id, "v2");
+    }
+
+    #[test]
+    fn transient_commit_lock_retry_recovers_on_sharing_violation_and_stops_on_fatal_error() {
+        assert!(super::is_transient_commit_lock_error(
+            "读取存档文件失败：另一个程序正在使用此文件，进程无法访问。 (os error 32)"
+        ));
+        assert!(super::is_transient_commit_lock_error(
+            "The process cannot access the file because it is being used by another process"
+        ));
+        assert!(super::is_transient_commit_lock_error("拒绝访问 (os error 5)"));
+        assert!(!super::is_transient_commit_lock_error("存档目录不存在"));
+
+        let mut attempts = 0usize;
+        let mut retries = Vec::new();
+        let recovered = super::retry_transient_commit(
+            &[Duration::ZERO, Duration::ZERO, Duration::ZERO],
+            |attempt, total| retries.push((attempt, total)),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err("读取存档失败 (os error 32)".to_string())
+                } else {
+                    Ok("committed")
+                }
+            },
+        );
+        assert_eq!(recovered.unwrap(), "committed");
+        assert_eq!(attempts, 3);
+        assert_eq!(retries, vec![(1, 3), (2, 3)]);
+
+        let mut fatal_attempts = 0usize;
+        let fatal = super::retry_transient_commit(
+            &[Duration::ZERO, Duration::ZERO],
+            |_, _| panic!("非占用类错误不应重试"),
+            || -> Result<(), String> {
+                fatal_attempts += 1;
+                Err("磁盘空间不足".to_string())
+            },
+        );
+        assert!(fatal.is_err());
+        assert_eq!(fatal_attempts, 1);
     }
 }

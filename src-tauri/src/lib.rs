@@ -360,6 +360,7 @@ pub fn run() {
             commands::launch_commands::launch_game,
             commands::launch_commands::get_game_runtime,
             commands::launch_commands::list_save_versions,
+            commands::save_version_commands::backup_save_now,
             commands::save_version_commands::restore_save_version,
             commands::save_version_commands::delete_save_version,
             commands::save_version_commands::prune_save_versions,
@@ -943,6 +944,7 @@ mod tests {
                 latest_cloud_version_id: Some("v1".into()),
                 sync_state: "synced".into(),
                 warnings: vec![],
+                local_uncommitted_changes: false,
             },
             versions: vec![CloudSaveManifestVersion {
                 version_id: "v1".into(),
@@ -954,6 +956,7 @@ mod tests {
                 file_count: 1,
                 total_bytes: 64,
                 device_name: Some("PC".into()),
+                parent_version_id: None,
             }],
         };
         let overview_json = serde_json::to_value(&overview).unwrap();

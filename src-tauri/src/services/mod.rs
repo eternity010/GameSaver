@@ -34,7 +34,7 @@ pub use cloud_manifest_service::{
 };
 pub use cloud_save_service::{
     CloudSaveManifest, CloudSaveManifestVersion, CloudSaveOverview, CloudSaveService,
-    CloudSaveSyncStatusView,
+    CloudSaveSyncStatusView, UploadGuard,
 };
 pub use cover_capture_service::{CaptureArmView, CoverCaptureService};
 pub use game_body_install_service::GameBodyInstallService;

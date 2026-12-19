@@ -605,4 +605,67 @@ describe("GameDetailPage component robustness", () => {
 
     wrapper.unmount();
   });
+
+  it("shows dirty uncommitted save banner and triggers one-click backup_save_now", async () => {
+    const game = makeGame({ gameUid: "uid-dirty-disk", displayName: "深空店铺" });
+    const backend = setupAppBackendMock(
+      {
+        games: [game],
+        details: { [game.gameUid]: makeGameDetailView(game) },
+        cloudOverviews: {
+          [game.gameUid]: makeCloudOverview({
+            status: {
+              autoSyncSave: true,
+              localVersionCount: 1,
+              cloudVersionCount: 1,
+              latestLocalCreatedAt: "1700000100",
+              latestCloudCreatedAt: "1700000100",
+              latestCloudVersionId: "ver-1",
+              syncState: "synced",
+              warnings: ["本地存档目录存在尚未备份的新改动，建议先备份后再同步"],
+              localUncommittedChanges: true,
+            },
+          }),
+        },
+      },
+      {
+        backup_save_now: () => {
+          backend.cloudOverviews[game.gameUid] = makeCloudOverview({
+            status: {
+              autoSyncSave: true,
+              localVersionCount: 2,
+              cloudVersionCount: 1,
+              latestLocalCreatedAt: "1700000200",
+              latestCloudCreatedAt: "1700000100",
+              latestCloudVersionId: "ver-1",
+              syncState: "local_ahead",
+              warnings: [],
+              localUncommittedChanges: false,
+            },
+          });
+          return "ver-new-manual";
+        },
+      },
+    );
+
+    const wrapper = mount(GameDetailPage, {
+      props: { game },
+    });
+    await flushUi(8);
+
+    expect(wrapper.text()).toContain("本地磁盘有未备份改动");
+    const dirtyBanner = wrapper.find(".dirty-save-banner");
+    expect(dirtyBanner.exists()).toBe(true);
+    const backupBtn = dirtyBanner.find("button");
+    expect(backupBtn.text()).toContain("立即备份");
+
+    await backupBtn.trigger("click");
+    await flushUi(8);
+
+    expect(tauriMock.invocationsOf("backup_save_now")).toHaveLength(1);
+    expect(wrapper.find(".dirty-save-banner").exists()).toBe(false);
+    expect(wrapper.text()).toContain("本地有待同步新存档");
+
+    wrapper.unmount();
+  });
 });

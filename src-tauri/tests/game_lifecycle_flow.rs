@@ -573,3 +573,59 @@ fn game_removal_abort_preserves_body_and_commit_cleanup_removes_everything() {
     assert!(reloaded.games.is_empty());
     assert!(reloaded.save_versions.is_empty());
 }
+
+#[test]
+fn launch_protects_dirty_uncommitted_disk_save_before_starting_game() {
+    let fixture = LocalGameFixture::new(
+        "lifecycle-prelaunch-dirty",
+        cmd_args_script("echo post-launch-progress> saves\\slot1.sav"),
+        5,
+    );
+
+    // 1. 已有基线版本 v1
+    let v1 = fixture.commit_manual_save(b"baseline-v1", Some("1000"));
+
+    // 2. 模拟用户在 GameSaver 外部游玩/修改了存档（未提交）
+    fs::write(fixture.save_dir.join("slot1.sav"), b"dirty-outside-progress").unwrap();
+
+    // 3. 启动游戏并正常退出：启动前应先自动为 dirty-outside-progress 建保护快照，
+    // 退出后再为 post-launch-progress 建新版本，且血缘链 v1 -> v_pre -> v_post 完整连续
+    let task_id = LaunchService::launch_in(
+        fixture.app_data_dir.clone(),
+        Arc::clone(&fixture.state),
+        fixture.game_uid.clone(),
+    )
+    .expect("launch_in");
+
+    let task = wait_for_task_terminal(&fixture.state, &task_id, Duration::from_secs(15));
+    assert_eq!(task.status, TaskStatus::Success, "task error: {:?}", task.error);
+
+    let persisted = GameRepository::load_in(&fixture.app_data_dir).expect("reload store");
+    assert_eq!(
+        persisted.save_versions.len(),
+        3,
+        "应保留 v1、启动前脏档保护快照、退出后新版本共 3 个版本"
+    );
+    let pre_launch = &persisted.save_versions[1];
+    let post_exit = &persisted.save_versions[2];
+    assert_eq!(
+        pre_launch.parent_version_id.as_deref(),
+        Some(v1.version_id.as_str())
+    );
+    assert_eq!(
+        post_exit.parent_version_id.as_deref(),
+        Some(pre_launch.version_id.as_str())
+    );
+    let pre_bytes = SaveRepository::read_object_in(
+        &fixture.state,
+        pre_launch.files[0].object_hash.as_deref().unwrap(),
+    )
+    .expect("read pre-launch protected save");
+    assert_eq!(pre_bytes, b"dirty-outside-progress");
+    let post_bytes = SaveRepository::read_object_in(
+        &fixture.state,
+        post_exit.files[0].object_hash.as_deref().unwrap(),
+    )
+    .expect("read post-exit save");
+    assert!(String::from_utf8_lossy(&post_bytes).contains("post-launch-progress"));
+}

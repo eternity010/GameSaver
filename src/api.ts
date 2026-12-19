@@ -554,6 +554,10 @@ export function listSaveVersions(gameUid: string): Promise<SaveVersion[]> {
   return invokeCommand<SaveVersion[]>("list_save_versions", { gameUid });
 }
 
+export function backupSaveNow(gameUid: string): Promise<string | null> {
+  return invokeCommand<string | null>("backup_save_now", { gameUid });
+}
+
 export function restoreSaveVersion(gameUid: string, versionId: string): Promise<string> {
   return invokeCommand<string>("restore_save_version", { gameUid, versionId });
 }

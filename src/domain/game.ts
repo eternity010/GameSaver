@@ -228,6 +228,7 @@ export interface CloudSaveManifestVersion {
   fileCount: number;
   totalBytes: number;
   deviceName?: string;
+  parentVersionId?: string;
 }
 
 export interface CloudSaveSyncStatusView {
@@ -237,8 +238,9 @@ export interface CloudSaveSyncStatusView {
   latestLocalCreatedAt?: string;
   latestCloudCreatedAt?: string;
   latestCloudVersionId?: string;
-  syncState: "synced" | "local_ahead" | "cloud_ahead" | "no_cloud_saves" | "offline" | string;
+  syncState: "synced" | "local_ahead" | "cloud_ahead" | "no_cloud_saves" | "offline" | "conflict" | string;
   warnings: string[];
+  localUncommittedChanges?: boolean;
 }
 
 export interface CloudSaveOverview {

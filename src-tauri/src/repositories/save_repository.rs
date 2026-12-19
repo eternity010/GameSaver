@@ -192,10 +192,113 @@ impl SaveRepository {
         if latest.is_some_and(|version| same_entries(&version.files, &entries)) {
             return Ok(None);
         }
-        let version = SaveVersion::new(game.game_uid.clone(), now_iso(), entries);
+        let version = SaveVersion::new(game.game_uid.clone(), now_iso(), entries)
+            .with_parent(latest.map(|item| item.version_id.clone()));
         protect_pending_objects(&version)?;
         on_progress(100, "存档版本已准备完成");
         Ok(Some(version))
+    }
+
+    /// 只读检测本地磁盘受保护存档是否相对 `latest` 存在尚未提交的改动（绝不写入对象库）。
+    pub fn has_uncommitted_changes_in(
+        state: &AppState,
+        game: &Game,
+        profile: &SaveProfile,
+        latest: Option<&SaveVersion>,
+    ) -> Result<bool, String> {
+        let known_paths = game_known_save_paths_in(state, &game.game_uid)?;
+        let lock = REPOSITORY_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().map_err(|_| "存档仓库锁定失败".to_string())?;
+        let scan = scan_profile_files(profile, latest, &known_paths)?;
+        let files = &scan.files;
+
+        let Some(latest) = latest else {
+            return Ok(!files.is_empty());
+        };
+
+        let mut old_entries_by_location: HashMap<(SaveRootType, String), Vec<&SaveFileEntry>> =
+            HashMap::new();
+        for entry in latest.files.iter() {
+            old_entries_by_location
+                .entry((
+                    effective_entry_root_type(entry),
+                    normalize_relative(&entry.relative_path),
+                ))
+                .or_default()
+                .push(entry);
+        }
+
+        let old_active_count = latest.files.iter().filter(|file| !file.deleted).count();
+        if old_active_count == files.len() {
+            let all_unmodified_fast = files.iter().all(|file| {
+                entries_at_location(
+                    &old_entries_by_location,
+                    file.root_type,
+                    &file.relative_path,
+                )
+                .iter()
+                .any(|old_entry| collected_is_unmodified_in(file, old_entry, state))
+            });
+            if all_unmodified_fast {
+                scan.verify_roots()?;
+                return Ok(false);
+            }
+        }
+
+        // 慢路径：对 mtime/size 变化或文件数不同的条目做内容哈希精确比对（不写对象库）
+        let mut collected_by_location: HashMap<(SaveRootType, String), Vec<&CollectedFile>> =
+            HashMap::new();
+        for file in files {
+            collected_by_location
+                .entry((file.root_type, normalize_relative(&file.relative_path)))
+                .or_default()
+                .push(file);
+            let matching_old = entries_at_location(
+                &old_entries_by_location,
+                file.root_type,
+                &file.relative_path,
+            )
+            .into_iter()
+            .find(|old_entry| !old_entry.deleted && collected_matches_entry(file, old_entry));
+            let Some(old_entry) = matching_old else {
+                return Ok(true);
+            };
+            if collected_is_unmodified_in(file, old_entry, state) {
+                continue;
+            }
+            let (bytes, size) = read_stable_file(&file.path)
+                .map_err(|error| unavailable_save_root(&file.path, error))?;
+            if size != old_entry.size {
+                return Ok(true);
+            }
+            let hash = sha256_bytes(&bytes);
+            if old_entry
+                .object_hash
+                .as_deref()
+                .is_none_or(|expected| !expected.eq_ignore_ascii_case(&hash))
+            {
+                return Ok(true);
+            }
+        }
+
+        for old_file in latest.files.iter().filter(|file| !file.deleted) {
+            let still_present = collected_by_location
+                .get(&(
+                    effective_entry_root_type(old_file),
+                    normalize_relative(&old_file.relative_path),
+                ))
+                .is_some_and(|bucket| {
+                    bucket
+                        .iter()
+                        .any(|file| collected_matches_entry(file, old_file))
+                });
+            if !still_present && confirmed_missing_entry(old_file, profile)?.is_some() {
+                return Ok(true);
+            }
+        }
+
+        scan.verify_roots()?;
+        Ok(false)
     }
 
     pub fn list_objects_root(app: &AppHandle) -> Result<PathBuf, String> {
@@ -2683,6 +2786,7 @@ mod tests {
             created_at: created_at.to_string(),
             files: Vec::new(),
             total_bytes: 0,
+            parent_version_id: None,
         }
     }
 
@@ -3117,6 +3221,7 @@ mod tests {
                 mtime_ms: None,
             }],
             total_bytes: 1,
+            parent_version_id: None,
         };
 
         assert!(!destination.exists());
@@ -3179,6 +3284,7 @@ mod tests {
                 },
             ],
             total_bytes: 1,
+            parent_version_id: None,
         };
 
         let (groups, _) = build_restore_groups(&game, &profile, &version)
@@ -3236,6 +3342,7 @@ mod tests {
                 },
             ],
             total_bytes: 1,
+            parent_version_id: None,
         };
 
         let (groups, _) = build_restore_groups(&game, &profile, &version)
@@ -3281,6 +3388,7 @@ mod tests {
                 mtime_ms: None,
             }],
             total_bytes: 0,
+            parent_version_id: None,
         };
 
         let (groups, _) =
@@ -4630,6 +4738,7 @@ mod tests {
                 },
             ],
             total_bytes: 2,
+            parent_version_id: None,
         };
 
         let (groups, _) = build_restore_groups(&game, &profile, &version)
@@ -4699,6 +4808,7 @@ mod tests {
                 mtime_ms: None,
             }],
             total_bytes: 0,
+            parent_version_id: None,
         }
     }
 
@@ -5477,6 +5587,7 @@ mod tests {
                 },
             ],
             total_bytes: 28,
+            parent_version_id: None,
         };
 
         let receipt = restore_expecting_success(&objects_root, &game, &profile, &version);

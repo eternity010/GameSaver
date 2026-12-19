@@ -783,6 +783,7 @@ mod tests {
             created_at: "1700000000".to_string(),
             total_bytes: 4096,
             files: vec![entry("slot1.sav"), entry("slot2.sav")],
+            parent_version_id: None,
         });
 
         let detail = query_game_detail_view(&store, &running, "test-uid-1").unwrap();

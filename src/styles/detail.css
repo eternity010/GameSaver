@@ -526,6 +526,27 @@
   box-shadow: 0 0 8px rgba(235, 87, 87, 0.7);
 }
 
+.dirty-save-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid rgba(246, 196, 83, 0.35);
+  border-radius: 9px;
+  background: rgba(246, 196, 83, 0.08);
+  color: #f9d88b;
+  font-size: 13px;
+}
+
+.dirty-save-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .detail-tab-panel {
   display: grid;
   gap: 16px;

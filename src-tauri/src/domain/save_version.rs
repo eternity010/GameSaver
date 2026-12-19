@@ -23,6 +23,8 @@ pub struct SaveVersion {
     pub created_at: String,
     pub files: Vec<SaveFileEntry>,
     pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version_id: Option<String>,
 }
 
 impl SaveVersion {
@@ -33,6 +35,12 @@ impl SaveVersion {
             created_at,
             total_bytes: files.iter().map(|file| file.size).sum(),
             files,
+            parent_version_id: None,
         }
+    }
+
+    pub fn with_parent(mut self, parent_version_id: Option<String>) -> Self {
+        self.parent_version_id = parent_version_id;
+        self
     }
 }

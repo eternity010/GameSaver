@@ -1510,6 +1510,7 @@ mod tests {
                     created_at: format!("170000000{i}"),
                     files: Vec::new(),
                     total_bytes: 100,
+                    parent_version_id: None,
                 })
                 .collect(),
             ..AppStore::default()

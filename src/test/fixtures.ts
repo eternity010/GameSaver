@@ -131,6 +131,7 @@ export function makeCloudOverview(overrides: Partial<CloudSaveOverview> = {}): C
       latestCloudVersionId: "ver-1",
       syncState: "synced",
       warnings: [],
+      localUncommittedChanges: false,
       ...overrides.status,
     },
     versions: overrides.versions ?? [makeCloudVersion({ versionId: "ver-1", createdAt: "1700000100" })],

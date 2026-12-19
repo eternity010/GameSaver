@@ -217,6 +217,7 @@ mod tests {
             created_at: created_at.to_string(),
             files: Vec::new(),
             total_bytes: 0,
+            parent_version_id: None,
         }
     }
 
@@ -235,6 +236,7 @@ mod tests {
                 mtime_ms: None,
             }],
             total_bytes: 1,
+            parent_version_id: None,
         }
     }
 
@@ -439,6 +441,7 @@ mod tests {
                 },
             ],
             total_bytes: 20,
+            parent_version_id: None,
         };
         let mut store = AppStore {
             games: vec![g],

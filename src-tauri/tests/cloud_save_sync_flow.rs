@@ -3,12 +3,13 @@ mod common;
 use common::mock_baidu::{MockBaiduServer, TempDir};
 use gamesaver_next_lib::{
     app_state::AppState,
+    commands::save_version_commands::backup_save_now_in,
     domain::{
         AppStore, Game, GameLifecycle, SaveProfile, SaveRootType, SaveScope, SaveVersion,
         UnknownFilePolicy,
     },
     repositories::{GameRepository, SaveRepository},
-    services::{BaiduNetdiskClient, CloudSaveManifestVersion, CloudSaveService},
+    services::{BaiduNetdiskClient, CloudSaveManifestVersion, CloudSaveService, UploadGuard},
 };
 use std::{
     collections::HashMap,
@@ -503,5 +504,172 @@ fn delete_cloud_version_updates_manifest_and_unsafe_paths_make_zero_remote_reque
         server.requests().is_empty(),
         "unsafe game_key or forged package_path must not trigger any remote IO, got: {:?}",
         server.requests()
+    );
+}
+
+#[test]
+fn auto_sync_rejects_diverged_cloud_branch_while_manual_upload_and_dirty_flag_work() {
+    let server = MockBaiduServer::start();
+    let machine_a = MachineFixture::new("sync-diverge-a", "diverge-game", &["slot1.sav"]);
+    let machine_b = MachineFixture::new("sync-diverge-b", "diverge-game", &["slot1.sav"]);
+    machine_a
+        .state
+        .with_store_mut(|s| {
+            s.games[0].save_profile_id = Some(machine_a.profile.profile_id.clone());
+            Ok(())
+        })
+        .unwrap();
+    machine_b
+        .state
+        .with_store_mut(|s| {
+            s.games[0].save_profile_id = Some(machine_b.profile.profile_id.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    let client_a = server.client(machine_a.app_data_dir.clone());
+    let client_b = server.client(machine_b.app_data_dir.clone());
+
+    // 1. A 提交并上传共同祖先 v0
+    machine_a.write_save("slot1.sav", b"shared-base-v0");
+    let v0 = machine_a.commit_save(Some("1000"));
+    assert_eq!(v0.parent_version_id, None);
+    let remote_v0 = CloudSaveService::upload_save_version_in(
+        &machine_a.state,
+        &client_a,
+        &machine_a.current_game(),
+        &machine_a.profile,
+        &v0,
+        10,
+        |_, _| true,
+        || Ok(()),
+    )
+    .expect("upload v0");
+
+    // 2. B 还原 v0 后继续游玩生成 vB (parent = v0) 并上传
+    CloudSaveService::download_and_restore_cloud_save_in(
+        &machine_b.app_data_dir,
+        &machine_b.state,
+        &client_b,
+        &machine_b.current_game(),
+        &machine_b.profile,
+        &remote_v0,
+        |_, _| true,
+        |_| Ok(()),
+        || Ok(()),
+    )
+    .expect("machine B restore v0");
+    machine_b.write_save("slot1.sav", b"machine-b-progress");
+    let vb = machine_b.commit_save(Some("1100"));
+    assert_eq!(vb.parent_version_id.as_deref(), Some(v0.version_id.as_str()));
+    CloudSaveService::upload_save_version_in_with_guard(
+        &machine_b.state,
+        &client_b,
+        &machine_b.current_game(),
+        &machine_b.profile,
+        &vb,
+        10,
+        UploadGuard::RejectOnDivergence,
+        |_, _| true,
+        || Ok(()),
+    )
+    .expect("machine B fast-forward auto upload should succeed");
+
+    // 3. A 离线从 v0 继续游玩生成 vA (parent = v0，且本机时间戳更大 = 9999)
+    machine_a.write_save("slot1.sav", b"machine-a-offline-progress");
+    let va = machine_a.commit_save(Some("9999"));
+    assert_eq!(va.parent_version_id.as_deref(), Some(v0.version_id.as_str()));
+
+    // A 查询云端状态必须识别为 conflict（即使 A 时间戳比 B 新得多）
+    let overview_a = CloudSaveService::get_overview_with_client(
+        &machine_a.app_data_dir,
+        &machine_a.state,
+        Some(&client_a),
+        &machine_a.current_game(),
+    )
+    .expect("overview on machine A");
+    assert_eq!(overview_a.status.sync_state, "conflict");
+    assert!(!overview_a.status.local_uncommitted_changes);
+
+    // 4. A 退出游戏的自动同步（RejectOnDivergence）必须被拦截，不得覆盖云端 latest_version_id
+    let auto_err = CloudSaveService::upload_save_version_in_with_guard(
+        &machine_a.state,
+        &client_a,
+        &machine_a.current_game(),
+        &machine_a.profile,
+        &va,
+        10,
+        UploadGuard::RejectOnDivergence,
+        |_, _| true,
+        || Ok(()),
+    )
+    .expect_err("diverged auto-sync must be rejected");
+    assert!(auto_err.contains("分叉") || auto_err.contains("云端存档"));
+    let manifest_after_reject =
+        CloudSaveService::fetch_manifest(&client_a, "diverge-game", &machine_a.game.game_uid)
+            .expect("fetch manifest")
+            .expect("manifest exists");
+    assert_eq!(
+        manifest_after_reject.latest_version_id.as_deref(),
+        Some(vb.version_id.as_str()),
+        "cloud latest_version_id must remain machine B's version after auto-sync rejection"
+    );
+
+    // 5. 用户手动解决冲突时（AllowOverwrite）允许显式上传 vA
+    CloudSaveService::upload_save_version_in_with_guard(
+        &machine_a.state,
+        &client_a,
+        &machine_a.current_game(),
+        &machine_a.profile,
+        &va,
+        10,
+        UploadGuard::AllowOverwrite,
+        |_, _| true,
+        || Ok(()),
+    )
+    .expect("explicit manual upload should resolve conflict");
+
+    // 6. 磁盘被软件外直接改写后，overview 必须报告 local_uncommitted_changes = true；
+    // 调用 backup_save_now_in 后生成新版本（parent = vA）并清除未提交标记
+    machine_a.write_save("slot1.sav", b"edited-outside-gamesaver");
+    let dirty_overview = CloudSaveService::get_overview_with_client(
+        &machine_a.app_data_dir,
+        &machine_a.state,
+        Some(&client_a),
+        &machine_a.current_game(),
+    )
+    .expect("dirty overview");
+    assert!(dirty_overview.status.local_uncommitted_changes);
+    assert!(dirty_overview
+        .status
+        .warnings
+        .iter()
+        .any(|w| w.contains("尚未备份")));
+
+    let backed_up_id = backup_save_now_in(
+        &machine_a.app_data_dir,
+        &machine_a.state,
+        &machine_a.game.game_uid,
+    )
+    .expect("backup_save_now_in")
+    .expect("should create new version for dirty disk");
+    let clean_overview = CloudSaveService::get_overview_with_client(
+        &machine_a.app_data_dir,
+        &machine_a.state,
+        Some(&client_a),
+        &machine_a.current_game(),
+    )
+    .expect("clean overview after manual backup");
+    assert!(!clean_overview.status.local_uncommitted_changes);
+    assert_eq!(clean_overview.status.sync_state, "local_ahead");
+    let store = machine_a.state.store.lock().unwrap();
+    let backed_up = store
+        .save_versions
+        .iter()
+        .find(|v| v.version_id == backed_up_id)
+        .expect("backed up version in store");
+    assert_eq!(
+        backed_up.parent_version_id.as_deref(),
+        Some(va.version_id.as_str())
     );
 }

@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, Archive, ArrowLeft, Camera, Check, CheckCircle2, Clock3, Cloud, CloudDownload, CloudUpload, Folder, FolderOpen, Gamepad2, HardDrive, ImagePlus, LoaderCircle, Pencil, Play, RefreshCw, RotateCcw, Settings, ShieldCheck, Trash2, Upload, X } from "@lucide/vue";
-import { armGameCoverCapture, confirmAction, deleteCloudSaveVersion, deleteGameBodyPackage, deleteSaveVersion, discardGameCoverCapture, getBaiduConfig, getBaiduStatus, getCloudSaveOverview, getGameCover, getGameCoverCaptureUrl, getGameCoverUrl, getGameDetailView, getGameRuntime, getSaveProfile, getTask, launchGame, listGameBodyVersions, openPathInExplorer, packageGameBody, precheckGameLaunch, pruneSaveVersions, rebindSaveScope, removeGameFromLibrary, renameGame, restoreSaveVersion, saveGameCover, startRestoreCloudSaveTask, startUploadSaveVersionTask, uninstallGameBody, updateGameBody, uploadGameBodyPackage, updateSaveProfileKeepVersions } from "../api";
+import { armGameCoverCapture, backupSaveNow, confirmAction, deleteCloudSaveVersion, deleteGameBodyPackage, deleteSaveVersion, discardGameCoverCapture, getBaiduConfig, getBaiduStatus, getCloudSaveOverview, getGameCover, getGameCoverCaptureUrl, getGameCoverUrl, getGameDetailView, getGameRuntime, getSaveProfile, getTask, launchGame, listGameBodyVersions, openPathInExplorer, packageGameBody, precheckGameLaunch, pruneSaveVersions, rebindSaveScope, removeGameFromLibrary, renameGame, restoreSaveVersion, saveGameCover, startRestoreCloudSaveTask, startUploadSaveVersionTask, uninstallGameBody, updateGameBody, uploadGameBodyPackage, updateSaveProfileKeepVersions } from "../api";
 import type { BaiduConfigView, BaiduStatus } from "../api";
 import { gameStatusLabel, needsStoreUpload } from "../domain/game";
 import type { CloudSaveManifestVersion, CloudSaveSyncStatusView, CoverCrop, CoverPosition, Game, GameBodyVersion, GameRuntime, LaunchPrecheck, SaveProfile, SaveRootType, SaveScope, SaveVersionSummary } from "../domain/game";
@@ -43,6 +43,7 @@ const versions = ref<SaveVersionSummary[]>([]);
 const bodyVersions = ref<GameBodyVersion[]>([]);
 const cloudSaveStatus = ref<CloudSaveSyncStatusView | null>(null);
 const cloudSaveVersions = ref<CloudSaveManifestVersion[]>([]);
+const backupBusy = ref(false);
 const cloudSaveDrawerOpen = ref(Boolean(props.initialOpenCloudDrawer));
 const manageMenuOpen = ref(false);
 const activeTab = ref<"saves" | "scopes" | "body">("saves");
@@ -458,6 +459,28 @@ async function deleteCloudSave(cloudVersion: CloudSaveManifestVersion) {
   }
 }
 
+async function backupCurrentSave() {
+  if (backupBusy.value || exclusiveBusy.value || runtime.value) return;
+  backupBusy.value = true;
+  error.value = "";
+  try {
+    const createdVersionId = await backupSaveNow(props.game.gameUid);
+    invalidateLocalStorageCaches();
+    invalidateCloudCaches();
+    await refresh(true);
+    emit("refresh");
+    if (createdVersionId) {
+      showToast("已将本地最新存档备份为新版本", { kind: "success" });
+    } else {
+      showToast("本地存档与当前版本一致，无需重复备份", { kind: "info" });
+    }
+  } catch (reason) {
+    error.value = String(reason);
+  } finally {
+    backupBusy.value = false;
+  }
+}
+
 async function syncLatestSave() {
   if (!canSyncLatest.value) return;
   if (!cloudSaveStatus.value) return;
@@ -485,7 +508,7 @@ function cloudSaveStatusText(): string {
   if (!cloudSaveStatus.value) return "等待查询";
   switch (cloudSaveStatus.value.syncState) {
     case "synced":
-      return "已与云端同步";
+      return cloudSaveStatus.value.localUncommittedChanges ? "本地磁盘有未备份改动" : "已与云端同步";
     case "local_ahead":
       return "本地有待同步新存档";
     case "cloud_ahead":
@@ -507,13 +530,15 @@ function cloudSaveStatusBadgeClass(): string {
   if (!cloudSaveStatus.value) return "";
   switch (cloudSaveStatus.value.syncState) {
     case "synced":
-      return "badge-synced";
+      return cloudSaveStatus.value.localUncommittedChanges ? "badge-ahead" : "badge-synced";
     case "local_ahead":
       return "badge-ahead";
     case "cloud_ahead":
       return "badge-cloud";
     case "no_cloud_saves":
       return "badge-empty";
+    case "conflict":
+      return "badge-ahead";
     default:
       return "";
   }
@@ -1716,6 +1741,23 @@ onUnmounted(() => {
               </div>
             </div>
 
+            <div v-if="cloudSaveStatus?.localUncommittedChanges && !runtime" class="dirty-save-banner" role="status">
+              <div class="dirty-save-banner-copy">
+                <AlertTriangle :size="15" />
+                <span>本地存档目录存在尚未备份的新改动（启动游戏前也会自动保护）。</span>
+              </div>
+              <button
+                class="secondary-button compact-button"
+                type="button"
+                :disabled="backupBusy || exclusiveBusy || !!runtime"
+                @click="backupCurrentSave"
+              >
+                <LoaderCircle v-if="backupBusy" :size="14" class="spin" />
+                <ShieldCheck v-else :size="14" />
+                <span>{{ backupBusy ? "备份中..." : "立即备份" }}</span>
+              </button>
+            </div>
+
             <div class="detail-panel-subhead">
               <div>
                 <h2>本地保存版本</h2>
@@ -1809,6 +1851,23 @@ onUnmounted(() => {
 
         <section v-else class="detail-body-tab-grid" role="tabpanel">
           <div class="detail-section detail-tab-panel">
+            <div v-if="cloudSaveStatus?.localUncommittedChanges && !runtime" class="dirty-save-banner" role="status">
+              <div class="dirty-save-banner-copy">
+                <AlertTriangle :size="15" />
+                <span>本地存档目录存在尚未备份的新改动（启动游戏前也会自动保护）。</span>
+              </div>
+              <button
+                class="secondary-button compact-button"
+                type="button"
+                :disabled="backupBusy || exclusiveBusy || !!runtime"
+                @click="backupCurrentSave"
+              >
+                <LoaderCircle v-if="backupBusy" :size="14" class="spin" />
+                <ShieldCheck v-else :size="14" />
+                <span>{{ backupBusy ? "备份中..." : "立即备份" }}</span>
+              </button>
+            </div>
+
             <div class="detail-panel-subhead">
               <div>
                 <h2>游戏本体与本地包</h2>
@@ -1860,6 +1919,23 @@ onUnmounted(() => {
           </div>
 
           <div class="detail-section detail-tab-panel detail-env-strip-card">
+            <div v-if="cloudSaveStatus?.localUncommittedChanges && !runtime" class="dirty-save-banner" role="status">
+              <div class="dirty-save-banner-copy">
+                <AlertTriangle :size="15" />
+                <span>本地存档目录存在尚未备份的新改动（启动游戏前也会自动保护）。</span>
+              </div>
+              <button
+                class="secondary-button compact-button"
+                type="button"
+                :disabled="backupBusy || exclusiveBusy || !!runtime"
+                @click="backupCurrentSave"
+              >
+                <LoaderCircle v-if="backupBusy" :size="14" class="spin" />
+                <ShieldCheck v-else :size="14" />
+                <span>{{ backupBusy ? "备份中..." : "立即备份" }}</span>
+              </button>
+            </div>
+
             <div class="detail-panel-subhead">
               <div>
                 <h2>启动前环境检查</h2>

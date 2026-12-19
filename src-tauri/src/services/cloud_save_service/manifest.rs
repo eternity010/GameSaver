@@ -130,6 +130,10 @@ pub(super) fn validate(manifest: &CloudSaveManifest, game_key: &str) -> Result<(
     let mut paths = HashSet::new();
     for version in &manifest.versions {
         if !is_safe_path_segment(&version.version_id)
+            || version
+                .parent_version_id
+                .as_deref()
+                .is_some_and(|parent| !is_safe_path_segment(parent))
             || !ids.insert(&version.version_id)
             || !paths.insert(&version.package_path)
             || version.package_size == 0
@@ -259,6 +263,7 @@ mod tests {
             file_count: 1,
             total_bytes: 1,
             device_name: None,
+            parent_version_id: None,
         }
     }
 

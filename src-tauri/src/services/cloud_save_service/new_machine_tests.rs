@@ -118,6 +118,7 @@ fn export_old_machine(root: &Path) {
         created_at: "100".into(),
         total_bytes: files.iter().map(|entry| entry.size).sum(),
         files,
+        parent_version_id: None,
     };
     let meta = CloudSavePackageMeta {
         format_version: 2,
@@ -180,6 +181,7 @@ fn export_old_machine(root: &Path) {
             file_count: version.files.len(),
             total_bytes: version.total_bytes,
             device_name: Some("Old PC".into()),
+            parent_version_id: None,
         },
     };
     fs::write(
@@ -300,6 +302,7 @@ fn new_machine_missing_body_and_custom_roots_are_not_created_implicitly() {
                 mtime_ms: None,
             }],
             total_bytes: 8,
+            parent_version_id: None,
         };
         let profile = SaveProfile::new(
             game.game_uid.clone(),
@@ -478,6 +481,7 @@ fn new_machine_worker() {
         created_at: "200".into(),
         files: Vec::new(),
         total_bytes: 0,
+        parent_version_id: None,
     };
     if scenario != "roundtrip" {
         for scope in &profile.scopes {
