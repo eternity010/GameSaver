@@ -1,0 +1,301 @@
+use bytes::Bytes;
+use gamesaver_sync_engine::{BodyExclusionProvider, PayloadCodec, RemoteStorage, SyncError};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use uuid::Uuid;
+use walkdir::WalkDir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const BODIES_PREFIX: &str = "gamesaver-v2/bodies";
+
+#[derive(Debug, Error)]
+pub enum BodyArchiveError {
+    #[error("游戏本体目录不存在：{0}")]
+    SourceNotFound(String),
+
+    #[error("远端本体包不存在：{game_id}/{version_id}")]
+    RemoteVersionNotFound { game_id: String, version_id: String },
+
+    #[error("本体包完整性校验失败（期望 {expected}，实际 {actual}）")]
+    IntegrityMismatch { expected: String, actual: String },
+
+    #[error("归档内发现非法路径遍历项：{0}")]
+    UnsafeArchiveEntry(String),
+
+    #[error("同步层错误：{0}")]
+    Sync(#[from] SyncError),
+
+    #[error("规则排除查询失败：{0}")]
+    Rule(#[from] gamesaver_rule_engine::RuleEngineError),
+
+    #[error("ZIP 压缩/解压错误：{0}")]
+    Zip(#[from] zip::result::ZipError),
+
+    #[error("JSON 错误：{0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("IO 错误：{0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteBodyManifest {
+    pub format_version: u32,
+    pub game_id: String,
+    pub version_id: String,
+    pub display_name: String,
+    pub executable_rel: String,
+    pub file_count: usize,
+    pub total_raw_bytes: u64,
+    pub archive_bytes: u64,
+    pub archive_blake3: String,
+    pub excluded_patterns: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BodyInstallReport {
+    pub game_id: String,
+    pub version_id: String,
+    pub install_dir: PathBuf,
+    pub extracted_files: usize,
+    pub executable_rel: String,
+}
+
+/// 彻底解耦的可选扩展模块（ADR-007）：
+/// - 只通过 `BodyExclusionProvider` 单向读取 `<gameRoot>` 内受保护存档排除规则；
+/// - 复用 `RemoteStorage` + `PayloadCodec`（自动继承多云后端与可选 E2E 加密）；
+/// - 远端隔离在 `gamesaver-v2/bodies/<game_id>/` 下，绝不污染存档目录。
+pub struct BodyArchiveService {
+    storage: Arc<dyn RemoteStorage>,
+    codec: Arc<dyn PayloadCodec>,
+    exclusions: Arc<dyn BodyExclusionProvider>,
+}
+
+impl BodyArchiveService {
+    pub fn new(
+        storage: Arc<dyn RemoteStorage>,
+        codec: Arc<dyn PayloadCodec>,
+        exclusions: Arc<dyn BodyExclusionProvider>,
+    ) -> Self {
+        Self {
+            storage,
+            codec,
+            exclusions,
+        }
+    }
+
+    pub async fn package_and_upload(
+        &self,
+        game_id: &str,
+        display_name: &str,
+        install_root: &Path,
+        executable_rel: &str,
+    ) -> Result<RemoteBodyManifest, BodyArchiveError> {
+        if !install_root.is_dir() {
+            return Err(BodyArchiveError::SourceNotFound(
+                install_root.display().to_string(),
+            ));
+        }
+
+        let mut excluded_patterns = self.exclusions.protected_relative_exclusions(game_id)?;
+        excluded_patterns.extend(
+            ["**/*.log", "**/*.tmp", "**/*.dmp", "**/Crashpad/**"]
+                .into_iter()
+                .map(ToString::to_string),
+        );
+        excluded_patterns.sort();
+        excluded_patterns.dedup();
+        let exclude_set = build_ci_globset(&excluded_patterns);
+
+        let mut zip_buf = Cursor::new(Vec::<u8>::new());
+        let mut file_count = 0usize;
+        let mut total_raw_bytes = 0u64;
+        {
+            let mut writer = ZipWriter::new(&mut zip_buf);
+            let options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+
+            for entry in WalkDir::new(install_root)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let Ok(rel) = entry.path().strip_prefix(install_root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if exclude_set
+                    .as_ref()
+                    .map(|g| g.is_match(rel_str.to_ascii_lowercase()))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let data = fs::read(entry.path())?;
+                total_raw_bytes = total_raw_bytes.saturating_add(data.len() as u64);
+                writer.start_file(&rel_str, options)?;
+                writer.write_all(&data)?;
+                file_count += 1;
+            }
+            writer.finish()?;
+        }
+
+        let zip_bytes = zip_buf.into_inner();
+        let archive_blake3 = blake3::hash(&zip_bytes).to_hex().to_string();
+        let version_id = Uuid::new_v4().to_string();
+        let manifest = RemoteBodyManifest {
+            format_version: 1,
+            game_id: game_id.to_string(),
+            version_id: version_id.clone(),
+            display_name: display_name.to_string(),
+            executable_rel: executable_rel.replace('\\', "/"),
+            file_count,
+            total_raw_bytes,
+            archive_bytes: zip_bytes.len() as u64,
+            archive_blake3,
+            excluded_patterns,
+            created_at: now_unix(),
+        };
+
+        // 先上传本体 ZIP 归档，再上传 manifest（原子可见）
+        let zip_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.zip");
+        let enc_zip = self.codec.encode(&zip_remote, &zip_bytes)?;
+        self.storage.write(&zip_remote, enc_zip).await?;
+
+        let man_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.manifest.json");
+        let man_raw = serde_json::to_vec_pretty(&manifest)?;
+        let enc_man = self.codec.encode(&man_remote, &man_raw)?;
+        self.storage.write(&man_remote, enc_man).await?;
+
+        Ok(manifest)
+    }
+
+    pub async fn list_remote_versions(
+        &self,
+        game_id: &str,
+    ) -> Result<Vec<RemoteBodyManifest>, BodyArchiveError> {
+        let dir = format!("{BODIES_PREFIX}/{game_id}");
+        let entries = self.storage.list(&dir).await?;
+        let mut out = Vec::new();
+        for e in entries {
+            if e.is_dir || !e.path.ends_with(".manifest.json") {
+                continue;
+            }
+            let wire = self.storage.read(&e.path).await?;
+            let plain = self.codec.decode(&e.path, &wire)?;
+            let manifest: RemoteBodyManifest = serde_json::from_slice(&plain)?;
+            out.push(manifest);
+        }
+        out.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+        Ok(out)
+    }
+
+    pub async fn install_remote_body(
+        &self,
+        game_id: &str,
+        version_id: &str,
+        target_dir: &Path,
+    ) -> Result<BodyInstallReport, BodyArchiveError> {
+        let man_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.manifest.json");
+        let man_wire = self.storage.read(&man_remote).await.map_err(|e| match e {
+            SyncError::NotFound(_) => BodyArchiveError::RemoteVersionNotFound {
+                game_id: game_id.to_string(),
+                version_id: version_id.to_string(),
+            },
+            other => BodyArchiveError::Sync(other),
+        })?;
+        let man_plain = self.codec.decode(&man_remote, &man_wire)?;
+        let manifest: RemoteBodyManifest = serde_json::from_slice(&man_plain)?;
+
+        let zip_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.zip");
+        let zip_wire = self.storage.read(&zip_remote).await?;
+        let zip_plain: Bytes = self.codec.decode(&zip_remote, &zip_wire)?;
+
+        let actual = blake3::hash(&zip_plain).to_hex().to_string();
+        if actual != manifest.archive_blake3 {
+            return Err(BodyArchiveError::IntegrityMismatch {
+                expected: manifest.archive_blake3,
+                actual,
+            });
+        }
+
+        fs::create_dir_all(target_dir)?;
+        let mut archive = ZipArchive::new(Cursor::new(zip_plain.as_ref()))?;
+        let mut extracted_files = 0usize;
+
+        for idx in 0..archive.len() {
+            let mut file = archive.by_index(idx)?;
+            let name = file.name().to_string();
+            let safe_rel = validate_safe_rel_path(&name)?;
+            let dest = target_dir.join(safe_rel);
+            if file.is_dir() {
+                fs::create_dir_all(&dest)?;
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)?;
+            let mut out = File::create(&dest)?;
+            out.write_all(&content)?;
+            extracted_files += 1;
+        }
+
+        Ok(BodyInstallReport {
+            game_id: game_id.to_string(),
+            version_id: version_id.to_string(),
+            install_dir: target_dir.to_path_buf(),
+            extracted_files,
+            executable_rel: manifest.executable_rel,
+        })
+    }
+}
+
+fn validate_safe_rel_path(raw: &str) -> Result<PathBuf, BodyArchiveError> {
+    let p = Path::new(raw);
+    let mut clean = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            _ => return Err(BodyArchiveError::UnsafeArchiveEntry(raw.to_string())),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(BodyArchiveError::UnsafeArchiveEntry(raw.to_string()));
+    }
+    Ok(clean)
+}
+
+fn build_ci_globset(patterns: &[String]) -> Option<GlobSet> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut builder = GlobSetBuilder::new();
+    for p in patterns {
+        if let Ok(g) = Glob::new(&p.to_ascii_lowercase()) {
+            builder.add(g);
+        }
+    }
+    builder.build().ok()
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,238 @@
+<script setup lang="ts">
+import {
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuPortal,
+  DropdownMenuRoot,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "reka-ui";
+import {
+  Camera,
+  CloudUpload,
+  FileCode2,
+  GitBranch,
+  Play,
+  Radio,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-vue-next";
+import { computed, ref } from "vue";
+import { useLibraryStore } from "../../stores/library";
+import { useSessionStore } from "../../stores/session";
+import { useSyncStore } from "../../stores/sync";
+import { useToastStore } from "../../stores/toast";
+import { useVaultStore } from "../../stores/vault";
+import { extractErrorMessage } from "../../utils/format";
+
+const emit = defineEmits<{
+  (e: "export-ludusavi"): void;
+  (e: "open-env-tab"): void;
+}>();
+
+const library = useLibraryStore();
+const vault = useVaultStore();
+const session = useSessionStore();
+const sync = useSyncStore();
+const toast = useToastStore();
+
+const launching = ref(false);
+const snapshotting = ref(false);
+
+const game = computed(() => vault.game);
+const activeSession = computed(() =>
+  game.value ? session.activeSessions[game.value.game_id] ?? null : null,
+);
+const isBusy = computed(() =>
+  game.value ? vault.busyGameIds.has(game.value.game_id) : false,
+);
+
+async function handleLaunch() {
+  if (!game.value) return;
+  launching.value = true;
+  try {
+    const res = await session.launchGame(game.value.game_id, false);
+    if (res.kind === "blocked_by_cloud_conflict") {
+      toast.push("检测到未解决云端冲突，请先完成冲突裁决后再启动", "warn");
+      const conflictBranch = res.conflictBranches[0];
+      if (conflictBranch && sync.primaryRemote) {
+        await sync.openConflict({
+          remoteId: sync.primaryRemote.remoteId,
+          gameId: game.value.game_id,
+          localBranch: game.value.active_branch,
+          conflictBranch,
+        });
+      }
+      return;
+    }
+    toast.push(
+      res.preLaunchSnapshot
+        ? `已创建启动前快照并启动游戏 (PID ${res.pid})`
+        : `游戏已启动 (PID ${res.pid})`,
+      "success",
+    );
+    await session.refresh();
+    await vault.loadWorkbench(game.value.game_id);
+  } catch (err) {
+    toast.push(`启动失败：${extractErrorMessage(err)}`, "error");
+  } finally {
+    launching.value = false;
+  }
+}
+
+async function handleManualSnapshot() {
+  if (!game.value) return;
+  snapshotting.value = true;
+  try {
+    const snap = await vault.commitManual(game.value.game_id, "手动安全快照", false);
+    if (snap) {
+      toast.push("已生成手动快照", "success");
+      await library.loadGames();
+    } else {
+      toast.push("当前工作区较最新快照无变化，已跳过重复写入", "info");
+    }
+  } catch (err) {
+    toast.push(`快照失败：${extractErrorMessage(err)}`, "error");
+  } finally {
+    snapshotting.value = false;
+  }
+}
+
+async function handleQuickSync() {
+  if (!game.value) return;
+  const remote = sync.primaryRemote;
+  if (!remote) {
+    toast.push("请先在云同步页面配置远端存储", "warn");
+    library.setView("sync");
+    return;
+  }
+  try {
+    await sync.runSync(remote.remoteId, game.value.game_id, game.value.active_branch);
+    toast.push("云端同步已完成", "success");
+    await Promise.all([vault.loadWorkbench(game.value.game_id), library.loadGames()]);
+  } catch (err) {
+    toast.push(`云同步失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+</script>
+
+<template>
+  <section
+    v-if="game"
+    class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-surface p-5"
+  >
+    <div class="min-w-0 flex-1 space-y-2">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <h1 class="truncate text-xl font-semibold text-white">{{ game.display_name }}</h1>
+        <span
+          class="rounded bg-elevated px-2 py-0.5 text-[11px] font-medium uppercase text-slate-300"
+        >
+          {{ game.platform_source }}
+        </span>
+        <span
+          class="inline-flex items-center gap-1 rounded-full bg-brand/15 px-2.5 py-0.5 text-[11px] font-medium text-blue-300"
+        >
+          <GitBranch :size="11" />
+          {{ game.active_branch }}
+        </span>
+        <span
+          v-if="activeSession"
+          data-testid="live-session-pill"
+          class="inline-flex items-center gap-1.5 rounded-full bg-live/15 px-2.5 py-0.5 text-[11px] font-medium text-live"
+        >
+          <Radio :size="12" class="animate-pulse" />
+          守护运行中 · 热备 {{ activeSession.autosave_count }} 次
+        </span>
+        <span
+          v-else-if="vault.activeRule"
+          class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2.5 py-0.5 text-[11px] font-medium text-guard"
+        >
+          <ShieldCheck :size="12" />
+          已受保护
+        </span>
+        <span
+          v-else
+          class="inline-flex items-center gap-1 rounded-full bg-warn/15 px-2.5 py-0.5 text-[11px] font-medium text-warn"
+        >
+          <Sparkles :size="12" />
+          待首玩自动学习
+        </span>
+      </div>
+
+      <p class="truncate font-mono text-xs text-slate-500">
+        {{ game.install_root }} \ {{ game.executable_rel }}
+      </p>
+    </div>
+
+    <div class="flex shrink-0 items-center gap-2">
+      <button
+        type="button"
+        :disabled="launching || Boolean(activeSession)"
+        data-testid="launch-game-btn"
+        class="flex items-center gap-1.5 rounded-lg bg-guard px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-45 cursor-pointer"
+        @click="handleLaunch"
+      >
+        <Play :size="14" />
+        {{ activeSession ? "运行守护中" : "启动游戏" }}
+      </button>
+
+      <button
+        type="button"
+        :disabled="snapshotting || isBusy || !vault.activeRule"
+        data-testid="manual-snapshot-btn"
+        class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-slate-700/80 disabled:opacity-45 cursor-pointer"
+        @click="handleManualSnapshot"
+      >
+        <Camera :size="14" />
+        立即手动快照
+      </button>
+
+      <!-- Reka UI Portal 下拉菜单：彻底杜绝 v1 overflow:hidden 裁切问题 -->
+      <DropdownMenuRoot>
+        <DropdownMenuTrigger as-child>
+          <button
+            type="button"
+            data-testid="hero-gear-btn"
+            aria-label="更多操作"
+            class="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-elevated text-slate-300 hover:bg-slate-700 hover:text-white cursor-pointer"
+          >
+            <Settings2 :size="15" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuPortal>
+          <DropdownMenuContent
+            align="end"
+            :side-offset="6"
+            data-testid="hero-gear-menu"
+            class="z-50 min-w-48 rounded-lg border border-slate-700 bg-elevated p-1.5 text-xs text-slate-200 shadow-2xl"
+          >
+            <DropdownMenuItem
+              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
+              @select="handleQuickSync"
+            >
+              <CloudUpload :size="14" class="text-live" />
+              同步当前分支到云端
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
+              @select="emit('export-ludusavi')"
+            >
+              <FileCode2 :size="14" class="text-blue-400" />
+              导出 Ludusavi YAML 规则
+            </DropdownMenuItem>
+            <DropdownMenuSeparator class="my-1 h-px bg-slate-700/80" />
+            <DropdownMenuItem
+              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
+              @select="emit('open-env-tab')"
+            >
+              <ShieldAlert :size="14" class="text-warn" />
+              重绑安装目录 / 扩展管理
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenuPortal>
+      </DropdownMenuRoot>
+    </div>
+  </section>
+</template>

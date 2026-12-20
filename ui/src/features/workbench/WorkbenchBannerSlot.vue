@@ -1,0 +1,124 @@
+<script setup lang="ts">
+import { AlertTriangle, Camera, GitCompareArrows, Sparkles } from "lucide-vue-next";
+import { computed, ref } from "vue";
+import { useLibraryStore } from "../../stores/library";
+import { useSyncStore } from "../../stores/sync";
+import { useToastStore } from "../../stores/toast";
+import { useVaultStore } from "../../stores/vault";
+import { extractErrorMessage } from "../../utils/format";
+
+const library = useLibraryStore();
+const vault = useVaultStore();
+const sync = useSyncStore();
+const toast = useToastStore();
+
+const busy = ref(false);
+
+const conflictBranch = computed(
+  () => vault.branches.find((b) => b.is_conflict) ?? null,
+);
+const topSuggestion = computed(() => vault.pendingSuggestions[0] ?? null);
+const hasWorkspaceDiff = computed(() => Boolean(vault.workspaceDiff?.has_changes));
+
+async function openConflict() {
+  if (!vault.game || !conflictBranch.value) return;
+  const remoteId = sync.primaryRemote?.remoteId ?? "default";
+  try {
+    await sync.openConflict({
+      remoteId,
+      gameId: vault.game.game_id,
+      localBranch: vault.game.active_branch,
+      conflictBranch: conflictBranch.value.branch_name,
+    });
+  } catch (err) {
+    toast.push(`加载冲突对比失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function quickCommitDiff() {
+  if (!vault.game) return;
+  busy.value = true;
+  try {
+    await vault.commitManual(vault.game.game_id, "同步工作区增量变更", false);
+    toast.push("已将未提交存档变更纳入本地金库快照", "success");
+    await library.loadGames();
+  } catch (err) {
+    toast.push(`快照失败：${extractErrorMessage(err)}`, "error");
+  } finally {
+    busy.value = false;
+  }
+}
+</script>
+
+<template>
+  <!-- 优先级槽位：同一时刻至多展示 1 条行动提示，杜绝提示条堆叠 -->
+  <div
+    v-if="conflictBranch"
+    data-testid="banner-conflict"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-rose-200">
+      <AlertTriangle :size="16" class="shrink-0 text-danger" />
+      <span>
+        检测到多机云端分叉冲突分支
+        <strong class="font-mono text-white">{{ conflictBranch.branch_name }}</strong>
+        ，双方完整快照均已安全保留。
+      </span>
+    </div>
+    <button
+      type="button"
+      data-testid="open-conflict-btn"
+      class="flex items-center gap-1.5 rounded-lg bg-danger px-3 py-1.5 font-semibold text-white hover:bg-rose-500 cursor-pointer"
+      @click="openConflict"
+    >
+      <GitCompareArrows :size="14" />
+      打开双边冲突裁决
+    </button>
+  </div>
+
+  <div
+    v-else-if="topSuggestion"
+    data-testid="banner-suggestion"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-amber-100">
+      <Sparkles :size="16" class="shrink-0 text-warn" />
+      <span>
+        L3 行为打分器已完成分析，发现
+        <strong>{{ vault.pendingSuggestions.length }}</strong> 条待确认的存档路径建议。
+      </span>
+    </div>
+    <button
+      type="button"
+      data-testid="open-suggestion-btn"
+      class="rounded-lg bg-warn px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer"
+      @click="vault.suggestionSheetOpen = true"
+    >
+      查看打分依据并采纳
+    </button>
+  </div>
+
+  <div
+    v-else-if="hasWorkspaceDiff"
+    data-testid="banner-workspace-diff"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-live/35 bg-live/10 px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-sky-100">
+      <Camera :size="16" class="shrink-0 text-live" />
+      <span>
+        检测到工作区存在未提交存档改动（新增
+        {{ vault.workspaceDiff?.diff.added_files.length ?? 0 }} / 修改
+        {{ vault.workspaceDiff?.diff.modified_files.length ?? 0 }} / 删除
+        {{ vault.workspaceDiff?.diff.removed_files.length ?? 0 }}）。
+      </span>
+    </div>
+    <button
+      type="button"
+      :disabled="busy"
+      class="rounded-lg bg-live px-3 py-1.5 font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-50 cursor-pointer"
+      @click="quickCommitDiff"
+    >
+      一键生成快照
+    </button>
+  </div>
+</template>

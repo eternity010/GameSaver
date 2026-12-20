@@ -1,0 +1,154 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  ActiveSessionView,
+  AppSettings,
+  BodyInstallReport,
+  ConflictComparisonView,
+  ConflictResolutionChoice,
+  ConflictResolutionResult,
+  DaemonStatusView,
+  GameListItem,
+  GameRecord,
+  GameWorkbenchBundle,
+  LaunchOutcome,
+  ManifestInfoView,
+  RegisterGameInput,
+  RemoteBodyManifest,
+  RemoteConfigInput,
+  RestoreReport,
+  RetentionPolicy,
+  ScannedGamePreview,
+  SnapshotDiff,
+  SnapshotSummary,
+  SyncExecutionReport,
+  SyncRemoteSummary,
+  SyncStatusReport,
+  UnlockE2eResult,
+  VerifyAndGcResult,
+} from "./types";
+
+// --- Library ---
+export const libraryListGames = () => invoke<GameListItem[]>("library_list_games");
+export const libraryScanDirectory = (dir: string) =>
+  invoke<ScannedGamePreview[]>("library_scan_directory", { dir });
+export const libraryProbeSingle = (target: string) =>
+  invoke<ScannedGamePreview>("library_probe_single", { target });
+export const libraryRegisterGames = (items: RegisterGameInput[]) =>
+  invoke<GameRecord[]>("library_register_games", { items });
+export const libraryUpdateInstallRoot = (gameId: string, newRoot: string) =>
+  invoke<void>("library_update_install_root", { gameId, newRoot });
+
+// --- Vault & Workbench ---
+export const vaultGetWorkbench = (gameId: string) =>
+  invoke<GameWorkbenchBundle>("vault_get_workbench", { gameId });
+export const vaultCommitSnapshot = (
+  gameId: string,
+  opts?: { note?: string; pin?: boolean; force?: boolean },
+) =>
+  invoke<SnapshotSummary | null>("vault_commit_snapshot", {
+    gameId,
+    note: opts?.note ?? null,
+    pin: opts?.pin ?? false,
+    force: opts?.force ?? false,
+  });
+export const vaultListSnapshots = (gameId: string, branch?: string, limit = 100) =>
+  invoke<SnapshotSummary[]>("vault_list_snapshots", {
+    gameId,
+    branch: branch ?? null,
+    limit,
+  });
+export const vaultDiffSnapshots = (fromId: string, toId: string) =>
+  invoke<SnapshotDiff>("vault_diff_snapshots", { fromId, toId });
+export const vaultCreateBranch = (gameId: string, name: string, fromSnapshotId?: string) =>
+  invoke<void>("vault_create_branch", {
+    gameId,
+    name,
+    fromSnapshotId: fromSnapshotId ?? null,
+  });
+export const vaultSwitchBranch = (gameId: string, targetBranch: string) =>
+  invoke<RestoreReport>("vault_switch_branch", { gameId, targetBranch });
+export const vaultRestoreSnapshot = (gameId: string, snapshotId: string) =>
+  invoke<RestoreReport>("vault_restore_snapshot", { gameId, snapshotId });
+export const vaultApplyRule = (gameId: string, ruleYaml: string, suggestionId?: string) =>
+  invoke<string>("vault_apply_rule", {
+    gameId,
+    ruleYaml,
+    suggestionId: suggestionId ?? null,
+  });
+export const vaultDismissSuggestion = (suggestionId: string) =>
+  invoke<void>("vault_dismiss_suggestion", { suggestionId });
+export const vaultExportLudusaviYaml = (gameId: string) =>
+  invoke<string>("vault_export_ludusavi_yaml", { gameId });
+export const vaultSetSteamIdOverride = (gameId: string, steamId: string | null) =>
+  invoke<void>("vault_set_steam_id_override", { gameId, steamId });
+export const vaultVerifyAndGc = (
+  runGc: boolean,
+  gameId?: string,
+  policy?: RetentionPolicy,
+) =>
+  invoke<VerifyAndGcResult>("vault_verify_and_gc", {
+    gameId: gameId ?? null,
+    runGc,
+    policy: policy ?? null,
+  });
+
+// --- Session ---
+export const sessionLaunchGame = (gameId: string, bypassConflictCheck = false) =>
+  invoke<LaunchOutcome>("session_launch_game", { gameId, bypassConflictCheck });
+export const sessionListActive = () => invoke<ActiveSessionView[]>("session_list_active");
+
+// --- Sync ---
+export const syncListRemotes = () => invoke<SyncRemoteSummary[]>("sync_list_remotes");
+export const syncSaveRemote = (input: RemoteConfigInput) =>
+  invoke<SyncRemoteSummary>("sync_save_remote", { input });
+export const syncUnlockE2e = (remoteId: string, passphrase: string) =>
+  invoke<UnlockE2eResult>("sync_unlock_e2e", { remoteId, passphrase });
+export const syncInspectGame = (remoteId: string, gameId: string, branch: string) =>
+  invoke<SyncStatusReport>("sync_inspect_game", { remoteId, gameId, branch });
+export const syncRunGame = (remoteId: string, gameId: string, branch: string) =>
+  invoke<SyncExecutionReport>("sync_run_game", { remoteId, gameId, branch });
+export const syncGetConflictComparison = (
+  remoteId: string,
+  gameId: string,
+  localBranch: string,
+  conflictBranch: string,
+) =>
+  invoke<ConflictComparisonView>("sync_get_conflict_comparison", {
+    remoteId,
+    gameId,
+    localBranch,
+    conflictBranch,
+  });
+export const syncResolveConflict = (
+  remoteId: string,
+  gameId: string,
+  localBranch: string,
+  conflictBranch: string,
+  choice: ConflictResolutionChoice,
+) =>
+  invoke<ConflictResolutionResult>("sync_resolve_conflict", {
+    remoteId,
+    gameId,
+    localBranch,
+    conflictBranch,
+    choice,
+  });
+
+// --- Daemon & Settings ---
+export const daemonGetStatus = () => invoke<DaemonStatusView>("daemon_get_status");
+export const daemonReconnect = () => invoke<DaemonStatusView>("daemon_reconnect");
+export const settingsGet = () => invoke<[AppSettings, ManifestInfoView]>("settings_get");
+export const settingsUpdate = (settings: AppSettings) =>
+  invoke<AppSettings>("settings_update", { settings });
+
+// --- Optional Body Archive Extension ---
+export const bodyExtPackageGame = (remoteId: string, gameId: string) =>
+  invoke<RemoteBodyManifest>("body_ext_package_game", { remoteId, gameId });
+export const bodyExtListRemote = (remoteId: string, gameId: string) =>
+  invoke<RemoteBodyManifest[]>("body_ext_list_remote", { remoteId, gameId });
+export const bodyExtInstall = (
+  remoteId: string,
+  gameId: string,
+  versionId: string,
+  targetDir: string,
+) => invoke<BodyInstallReport>("body_ext_install", { remoteId, gameId, versionId, targetDir });

@@ -1,6 +1,7 @@
 # Rust / Cargo Workspace
 /target/
 crates/*/target/
+crates/app-tauri/gen/
 src-tauri/target/
 **/*.rs.bk
 

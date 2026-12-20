@@ -1,0 +1,132 @@
+import { defineStore } from "pinia";
+import { ref } from "vue";
+import {
+  daemonGetStatus,
+  daemonReconnect,
+  sessionLaunchGame,
+  sessionListActive,
+} from "../api/commands";
+import type { ActiveSessionView, DaemonStatusView, LaunchOutcome } from "../api/types";
+
+export interface LiveActivityItem {
+  id: string;
+  gameId: string;
+  message: string;
+  ts: number;
+  tone: "guard" | "live" | "warn";
+}
+
+export const useSessionStore = defineStore("session", () => {
+  const daemon = ref<DaemonStatusView>({
+    status: "disconnected",
+    version: null,
+    rssBytes: 0,
+    ioProvidersActive: false,
+    verifiedUserSid: null,
+  });
+  const activeSessions = ref<Record<string, ActiveSessionView>>({});
+  const recentFeed = ref<LiveActivityItem[]>([]);
+
+  async function refresh() {
+    const [status, sessions] = await Promise.all([
+      daemonGetStatus().catch(() => daemon.value),
+      sessionListActive().catch(() => [] as ActiveSessionView[]),
+    ]);
+    daemon.value = status;
+    const map: Record<string, ActiveSessionView> = {};
+    for (const s of sessions) {
+      map[s.game_id] = s;
+    }
+    activeSessions.value = map;
+  }
+
+  async function reconnect() {
+    daemon.value = { ...daemon.value, status: "reconnecting" };
+    daemon.value = await daemonReconnect();
+  }
+
+  async function launchGame(gameId: string, bypassConflictCheck = false): Promise<LaunchOutcome> {
+    return sessionLaunchGame(gameId, bypassConflictCheck);
+  }
+
+  function applyDaemonStatus(next: DaemonStatusView) {
+    daemon.value = next;
+  }
+
+  function applySessionStarted(payload: {
+    sessionId: string;
+    gameId: string;
+    pid: number;
+    mode: "GuardAndAdapt" | "FullLearning";
+    launchedExternally?: boolean;
+  }) {
+    activeSessions.value = {
+      ...activeSessions.value,
+      [payload.gameId]: {
+        session_id: payload.sessionId,
+        game_id: payload.gameId,
+        root_pid: payload.pid,
+        mode: payload.mode,
+        started_at_ms: Date.now(),
+        last_autosave_at_ms: null,
+        autosave_count: 0,
+      },
+    };
+    pushFeed(
+      payload.gameId,
+      payload.launchedExternally ? "检测到外部启动，已自动接管守护" : "游戏已启动并进入实时守护",
+      "guard",
+    );
+  }
+
+  function applyHotSnapshot(payload: { gameId: string; createdAt: number; storedBytes: number }) {
+    const cur = activeSessions.value[payload.gameId];
+    if (cur) {
+      activeSessions.value = {
+        ...activeSessions.value,
+        [payload.gameId]: {
+          ...cur,
+          last_autosave_at_ms: payload.createdAt * 1000,
+          autosave_count: cur.autosave_count + 1,
+        },
+      };
+    }
+    pushFeed(payload.gameId, "游戏中已自动热备 (autosave)", "live");
+  }
+
+  function applySessionExited(payload: { gameId: string; exitSnapshotId?: string | null }) {
+    const next = { ...activeSessions.value };
+    delete next[payload.gameId];
+    activeSessions.value = next;
+    pushFeed(
+      payload.gameId,
+      payload.exitSnapshotId ? "游戏退出并已提交正式快照" : "游戏已退出（存档无变化）",
+      "guard",
+    );
+  }
+
+  function pushFeed(gameId: string, message: string, tone: "guard" | "live" | "warn") {
+    recentFeed.value = [
+      { id: `${Date.now()}-${Math.random()}`, gameId, message, ts: Date.now(), tone },
+      ...recentFeed.value,
+    ].slice(0, 20);
+  }
+
+  function isGameRunning(gameId: string): boolean {
+    return Boolean(activeSessions.value[gameId]);
+  }
+
+  return {
+    daemon,
+    activeSessions,
+    recentFeed,
+    refresh,
+    reconnect,
+    launchGame,
+    applyDaemonStatus,
+    applySessionStarted,
+    applyHotSnapshot,
+    applySessionExited,
+    isGameRunning,
+  };
+});

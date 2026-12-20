@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #0b1018;
+  --color-rail: #0f1622;
+  --color-surface: #141d2b;
+  --color-elevated: #1b273a;
+  --color-guard: #22c55e;
+  --color-live: #38bdf8;
+  --color-warn: #f59e0b;
+  --color-danger: #f43f5e;
+  --color-brand: #3b82f6;
+}
+
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.25) transparent;
+}

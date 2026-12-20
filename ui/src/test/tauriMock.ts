@@ -1,0 +1,465 @@
+import type {
+  AppSettings,
+  ConflictComparisonView,
+  DaemonStatusView,
+  GameListItem,
+  GameWorkbenchBundle,
+  ManifestInfoView,
+  SnapshotDiff,
+  SyncRemoteSummary,
+} from "../api/types";
+
+type EventCallback = (event: { event: string; payload: unknown }) => void;
+
+export interface MockTauriController {
+  handlers: Record<string, (args?: Record<string, unknown>) => unknown | Promise<unknown>>;
+  invocations: Array<{ cmd: string; args?: Record<string, unknown> }>;
+  listeners: Map<string, Set<EventCallback>>;
+  emit: (eventName: string, payload: unknown) => void;
+  reset: () => void;
+}
+
+export function createMockTauriController(): MockTauriController {
+  const ctrl: MockTauriController = {
+    handlers: {},
+    invocations: [],
+    listeners: new Map(),
+    emit(eventName, payload) {
+      const cbs = ctrl.listeners.get(eventName);
+      if (!cbs) return;
+      for (const cb of cbs) {
+        cb({ event: eventName, payload });
+      }
+    },
+    reset() {
+      ctrl.handlers = createDefaultHandlers();
+      ctrl.invocations = [];
+      ctrl.listeners.clear();
+    },
+  };
+  ctrl.reset();
+  return ctrl;
+}
+
+export const SAMPLE_GAMES: GameListItem[] = [
+  {
+    gameId: "hollow_knight",
+    displayName: "Hollow Knight",
+    installRoot: "D:\\Games\\HollowKnight",
+    executableRel: "hollow_knight.exe",
+    platformSource: "steam",
+    platformAppId: "367520",
+    activeBranch: "main",
+    headSnapshotId: "snap-hk-002",
+    hasActiveRule: true,
+    pendingSuggestionCount: 0,
+    hasConflictBranch: false,
+    updatedAt: 1735000000,
+  },
+  {
+    gameId: "elden_ring",
+    displayName: "Elden Ring",
+    installRoot: "D:\\Games\\EldenRing",
+    executableRel: "eldenring.exe",
+    platformSource: "steam",
+    platformAppId: "1245620",
+    activeBranch: "main",
+    headSnapshotId: "snap-er-001",
+    hasActiveRule: true,
+    pendingSuggestionCount: 0,
+    hasConflictBranch: true,
+    updatedAt: 1735001000,
+  },
+  {
+    gameId: "indie_mystery",
+    displayName: "Indie Mystery",
+    installRoot: "D:\\Games\\IndieMystery",
+    executableRel: "game.exe",
+    platformSource: "local",
+    platformAppId: null,
+    activeBranch: "main",
+    headSnapshotId: null,
+    hasActiveRule: false,
+    pendingSuggestionCount: 1,
+    hasConflictBranch: false,
+    updatedAt: 1735002000,
+  },
+];
+
+export function makeSampleWorkbench(gameId: string): GameWorkbenchBundle {
+  if (gameId === "elden_ring") {
+    return {
+      game: {
+        game_id: "elden_ring",
+        display_name: "Elden Ring",
+        install_root: "D:\\Games\\EldenRing",
+        executable_rel: "eldenring.exe",
+        platform_source: "steam",
+        platform_app_id: "1245620",
+        steam_id_override: null,
+        active_branch: "main",
+        head_snapshot_id: "snap-er-001",
+        created_at: 1735000000,
+        updated_at: 1735001000,
+      },
+      activeRule: {
+        schema_version: 1,
+        game_id: "elden_ring",
+        source: "manifest",
+        confidence: 95,
+        scopes: [
+          {
+            kind: "file",
+            id: "s1",
+            root: "<winAppData>/EldenRing/<steamId>",
+            policy: "include_globs",
+            include: ["*.sl2"],
+          },
+        ],
+      },
+      pendingSuggestions: [],
+      branches: [
+        {
+          game_id: "elden_ring",
+          branch_name: "main",
+          tip_snapshot_id: "snap-er-001",
+          is_conflict: false,
+          is_active: true,
+          updated_at: 1735001000,
+        },
+        {
+          game_id: "elden_ring",
+          branch_name: "conflict/main-from-deck",
+          tip_snapshot_id: "snap-er-remote",
+          is_conflict: true,
+          is_active: false,
+          updated_at: 1735001500,
+        },
+      ],
+      snapshots: [
+        {
+          snapshot_id: "snap-er-001",
+          game_id: "elden_ring",
+          parent_id: null,
+          second_parent_id: null,
+          branch_name: "main",
+          kind: "exit",
+          device_id: "dev-desktop",
+          note: "击败女武神",
+          file_count: 2,
+          registry_count: 0,
+          logical_bytes: 28_000_000,
+          stored_bytes: 4_200_000,
+          pinned: true,
+          created_at: 1735001000,
+        },
+      ],
+      workspaceDiff: null,
+    };
+  }
+
+  if (gameId === "indie_mystery") {
+    return {
+      game: {
+        game_id: "indie_mystery",
+        display_name: "Indie Mystery",
+        install_root: "D:\\Games\\IndieMystery",
+        executable_rel: "game.exe",
+        platform_source: "local",
+        platform_app_id: null,
+        steam_id_override: null,
+        active_branch: "main",
+        head_snapshot_id: null,
+        created_at: 1735000000,
+        updated_at: 1735002000,
+      },
+      activeRule: null,
+      pendingSuggestions: [
+        {
+          suggestion_id: "sugg-indie-1",
+          game_id: "indie_mystery",
+          session_id: "sess-1",
+          proposed_yaml: "schema_version: 1\ngame_id: indie_mystery\nscopes:\n  - kind: file\n",
+          summary_json: JSON.stringify({
+            overall_confidence: 92,
+            filtered_noise_count: 14,
+            file_evaluations: [
+              {
+                template_path: "<winAppData>/IndieMystery/saves/slot1.sav",
+                score: 94,
+                verdict: "confirmed_save",
+                factors: [
+                  { code: "atomic_replace", delta: 28, reason: "检测到游戏原子替换落盘" },
+                  { code: "save_ext", delta: 25, reason: "典型存档扩展名 .sav" },
+                ],
+              },
+            ],
+            registry_evaluations: [],
+          }),
+          status: "pending",
+          created_at: 1735002000,
+        },
+      ],
+      branches: [],
+      snapshots: [],
+      workspaceDiff: null,
+    };
+  }
+
+  return {
+    game: {
+      game_id: "hollow_knight",
+      display_name: "Hollow Knight",
+      install_root: "D:\\Games\\HollowKnight",
+      executable_rel: "hollow_knight.exe",
+      platform_source: "steam",
+      platform_app_id: "367520",
+      steam_id_override: null,
+      active_branch: "main",
+      head_snapshot_id: "snap-hk-002",
+      created_at: 1735000000,
+      updated_at: 1735000500,
+    },
+    activeRule: {
+      schema_version: 1,
+      game_id: "hollow_knight",
+      source: "engine_plugin",
+      confidence: 90,
+      scopes: [
+        {
+          kind: "file",
+          id: "unity-saves",
+          root: "<winLocalAppDataLow>/Team Cherry/Hollow Knight",
+          policy: "include_globs",
+          include: ["user*.dat"],
+        },
+      ],
+    },
+    pendingSuggestions: [],
+    branches: [
+      {
+        game_id: "hollow_knight",
+        branch_name: "main",
+        tip_snapshot_id: "snap-hk-002",
+        is_conflict: false,
+        is_active: true,
+        updated_at: 1735000500,
+      },
+      {
+        game_id: "hollow_knight",
+        branch_name: "steel-soul",
+        tip_snapshot_id: "snap-hk-001",
+        is_conflict: false,
+        is_active: false,
+        updated_at: 1735000100,
+      },
+    ],
+    snapshots: [
+      {
+        snapshot_id: "snap-hk-002",
+        game_id: "hollow_knight",
+        parent_id: "snap-hk-auto-2",
+        second_parent_id: null,
+        branch_name: "main",
+        kind: "exit",
+        device_id: "dev-desktop",
+        note: "白宫通关",
+        file_count: 3,
+        registry_count: 1,
+        logical_bytes: 1_048_576,
+        stored_bytes: 120_000,
+        pinned: false,
+        created_at: 1735000500,
+      },
+      {
+        snapshot_id: "snap-hk-auto-2",
+        game_id: "hollow_knight",
+        parent_id: "snap-hk-auto-1",
+        second_parent_id: null,
+        branch_name: "main",
+        kind: "autosave",
+        device_id: "dev-desktop",
+        note: null,
+        file_count: 3,
+        registry_count: 1,
+        logical_bytes: 1_048_576,
+        stored_bytes: 18_000,
+        pinned: false,
+        created_at: 1735000400,
+      },
+      {
+        snapshot_id: "snap-hk-auto-1",
+        game_id: "hollow_knight",
+        parent_id: "snap-hk-001",
+        second_parent_id: null,
+        branch_name: "main",
+        kind: "autosave",
+        device_id: "dev-desktop",
+        note: null,
+        file_count: 3,
+        registry_count: 1,
+        logical_bytes: 1_048_576,
+        stored_bytes: 16_000,
+        pinned: false,
+        created_at: 1735000300,
+      },
+      {
+        snapshot_id: "snap-hk-001",
+        game_id: "hollow_knight",
+        parent_id: null,
+        second_parent_id: null,
+        branch_name: "main",
+        kind: "manual",
+        device_id: "dev-desktop",
+        note: "初始存档",
+        file_count: 2,
+        registry_count: 0,
+        logical_bytes: 512_000,
+        stored_bytes: 95_000,
+        pinned: true,
+        created_at: 1735000100,
+      },
+    ],
+    workspaceDiff: null,
+  };
+}
+
+function createDefaultHandlers(): Record<
+  string,
+  (args?: Record<string, unknown>) => unknown | Promise<unknown>
+> {
+  const settings: AppSettings = {
+    hotSnapshotEnabled: true,
+    hotSnapshotCooldownSec: 60,
+    retentionPolicy: {
+      keep_versions_per_branch: 20,
+      keep_autosaves_per_game: 2,
+    },
+    bodyArchiveExtensionEnabled: false,
+    customEnginePluginsDir: null,
+    deviceId: "dev-desktop",
+    deviceName: "Desktop-PC",
+  };
+  const manifest: ManifestInfoView = {
+    entryCount: 256,
+    etag: "etag-v2",
+    compiledAt: 1735000000,
+  };
+  const daemon: DaemonStatusView = {
+    status: "connected",
+    version: "2.0.0-alpha.1",
+    rssBytes: 8_388_608,
+    ioProvidersActive: true,
+    verifiedUserSid: "S-1-5-21-1001",
+  };
+  const remotes: SyncRemoteSummary[] = [
+    {
+      remoteId: "remote-1",
+      name: "NAS WebDAV",
+      driver: "webdav",
+      e2eEnabled: true,
+      e2eUnlocked: true,
+      enabled: true,
+    },
+  ];
+  const diff: SnapshotDiff = {
+    added_files: ["user1.dat.bak"],
+    modified_files: ["user1.dat"],
+    removed_files: [],
+    changed_registries: ["HKCU\\Software\\Team Cherry\\Hollow Knight"],
+  };
+  const conflictComp: ConflictComparisonView = {
+    game_id: "elden_ring",
+    local_branch: "main",
+    conflict_branch: "conflict/main-from-deck",
+    common_ancestor_id: "snap-er-base",
+    local_tip_id: "snap-er-001",
+    remote_tip_id: "snap-er-remote",
+    local_device_id: "dev-desktop",
+    remote_device_id: "dev-steamdeck",
+    local_updated_at: 1735001000,
+    remote_updated_at: 1735001500,
+    local_diff_from_base: {
+      added_files: [],
+      modified_files: ["ER0000.sl2"],
+      removed_files: [],
+      changed_registries: [],
+    },
+    remote_diff_from_base: {
+      added_files: ["ER0000.sl2.bak"],
+      modified_files: ["ER0000.sl2"],
+      removed_files: [],
+      changed_registries: [],
+    },
+  };
+
+  return {
+    library_list_games: () => [...SAMPLE_GAMES],
+    library_scan_directory: () => [
+      {
+        suggestedGameId: "celeste",
+        displayName: "Celeste",
+        installRoot: "D:\\SteamLibrary\\steamapps\\common\\Celeste",
+        executableRel: "Celeste.exe",
+        platformSource: "steam",
+        platformAppId: "504230",
+        recognition: {
+          tier: "l0_manifest",
+          confidence: 95,
+          direct_activate: true,
+          rule: {
+            schema_version: 1,
+            game_id: "celeste",
+            source: "manifest",
+            confidence: 95,
+            scopes: [],
+          },
+          candidates_for_etw: [],
+          explanations: ["命中 Ludusavi 知识库"],
+        },
+      },
+    ],
+    library_register_games: (args) => {
+      const items = (args?.items as Array<{ gameId: string; displayName: string }>) ?? [];
+      return items.map((i) => ({
+        game_id: i.gameId,
+        display_name: i.displayName,
+        install_root: "D:\\Games",
+        executable_rel: "game.exe",
+        platform_source: "steam",
+        platform_app_id: null,
+        steam_id_override: null,
+        active_branch: "main",
+        head_snapshot_id: null,
+        created_at: 1735003000,
+        updated_at: 1735003000,
+      }));
+    },
+    vault_get_workbench: (args) => makeSampleWorkbench(String(args?.gameId ?? "hollow_knight")),
+    vault_diff_snapshots: () => diff,
+    vault_restore_snapshot: (args) => ({
+      game_id: String(args?.gameId ?? ""),
+      pre_restore_snapshot_id: "snap-pre-restore-999",
+      restored_snapshot_id: String(args?.snapshotId ?? ""),
+      active_branch: "main",
+      files_written: 3,
+      files_removed: 0,
+      registries_restored: 1,
+    }),
+    vault_apply_rule: () => "rule-v2",
+    session_list_active: () => [],
+    daemon_get_status: () => daemon,
+    sync_list_remotes: () => remotes,
+    sync_get_conflict_comparison: () => conflictComp,
+    sync_resolve_conflict: () => ({
+      choice: "KeepLocalAndSupersede",
+      merged_snapshot_id: "snap-merged-1",
+      restore_report: null,
+    }),
+    settings_get: () => [{ ...settings }, manifest],
+    settings_update: (args) => {
+      Object.assign(settings, args?.settings ?? {});
+      return { ...settings };
+    },
+  };
+}

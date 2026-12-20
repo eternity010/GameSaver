@@ -1,0 +1,23 @@
+[package]
+name = "gamesaver-body-archive-ext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+gamesaver-rule-engine = { path = "../rule-engine" }
+gamesaver-sync-engine = { path = "../sync-engine" }
+globset.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+gamesaver-save-vault = { path = "../save-vault" }
+tempfile.workspace = true
+tokio.workspace = true

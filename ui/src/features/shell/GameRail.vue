@@ -1,0 +1,134 @@
+<script setup lang="ts">
+import { AlertTriangle, LayoutGrid, Search, ShieldCheck, Sparkles } from "lucide-vue-next";
+import { useLibraryStore, type LibraryFilter } from "../../stores/library";
+import { useSessionStore } from "../../stores/session";
+
+const library = useLibraryStore();
+const session = useSessionStore();
+
+function filterClass(mode: LibraryFilter) {
+  return [
+    "flex-1 rounded px-2 py-1 text-xs font-medium transition-colors cursor-pointer",
+    library.filter === mode
+      ? "bg-elevated text-white"
+      : "text-slate-400 hover:text-slate-200",
+  ];
+}
+</script>
+
+<template>
+  <aside
+    class="flex w-64 shrink-0 flex-col border-r border-slate-800/80 bg-rail"
+    aria-label="游戏库侧栏"
+  >
+    <div class="space-y-2.5 border-b border-slate-800/70 p-3">
+      <button
+        type="button"
+        class="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition cursor-pointer"
+        :class="
+          library.activeView === 'library' && !library.selectedGameId
+            ? 'bg-elevated text-white'
+            : 'text-slate-300 hover:bg-surface'
+        "
+        @click="library.selectGame(null)"
+      >
+        <span class="flex items-center gap-2">
+          <LayoutGrid :size="14" class="text-slate-400" />
+          游戏库总览
+        </span>
+        <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300">
+          {{ library.games.length }}
+        </span>
+      </button>
+
+      <div class="relative">
+        <Search :size="14" class="pointer-events-none absolute left-2.5 top-2 text-slate-500" />
+        <input
+          v-model="library.searchQuery"
+          type="text"
+          placeholder="筛选游戏..."
+          class="w-full rounded-md border border-slate-800 bg-canvas py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-brand focus:outline-none"
+        />
+      </div>
+
+      <div class="flex gap-1 rounded-md bg-canvas p-0.5">
+        <button type="button" :class="filterClass('all')" @click="library.filter = 'all'">
+          全部
+        </button>
+        <button type="button" :class="filterClass('guarded')" @click="library.filter = 'guarded'">
+          守护 {{ library.guardedCount }}
+        </button>
+        <button
+          type="button"
+          :class="filterClass('attention')"
+          @click="library.filter = 'attention'"
+        >
+          需处理 {{ library.attentionCount }}
+        </button>
+      </div>
+    </div>
+
+    <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
+      <div
+        v-if="!library.filteredGames.length"
+        class="px-3 py-8 text-center text-xs text-slate-500"
+      >
+        暂无匹配游戏
+      </div>
+
+      <button
+        v-for="item in library.filteredGames"
+        :key="item.gameId"
+        type="button"
+        class="group flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition cursor-pointer"
+        :class="
+          library.activeView === 'library' && library.selectedGameId === item.gameId
+            ? 'bg-elevated text-white ring-1 ring-blue-500/40'
+            : 'text-slate-300 hover:bg-surface'
+        "
+        @click="library.selectGame(item.gameId)"
+      >
+        <div class="min-w-0 flex-1">
+          <div class="truncate font-medium">{{ item.displayName }}</div>
+          <div class="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+            <span>{{ item.activeBranch }}</span>
+            <span v-if="session.isGameRunning(item.gameId)" class="font-semibold text-guard">
+              · 运行中
+            </span>
+          </div>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-1">
+          <span
+            v-if="session.isGameRunning(item.gameId)"
+            class="h-2 w-2 rounded-full bg-guard animate-pulse"
+            title="运行中实时守护"
+          />
+          <AlertTriangle
+            v-else-if="item.hasConflictBranch"
+            :size="14"
+            class="text-danger"
+            title="存在多端分叉冲突"
+          />
+          <Sparkles
+            v-else-if="item.pendingSuggestionCount > 0"
+            :size="14"
+            class="text-warn"
+            title="有待确认的 L3 学习规则"
+          />
+          <ShieldCheck
+            v-else-if="item.hasActiveRule"
+            :size="14"
+            class="text-guard/80"
+            title="已受存档保护"
+          />
+          <span
+            v-else
+            class="h-2 w-2 rounded-full bg-slate-600"
+            title="首次游玩将自动学习"
+          />
+        </div>
+      </button>
+    </div>
+  </aside>
+</template>

@@ -230,6 +230,67 @@ impl CasStore {
         Ok(raw)
     }
 
+    /// 读取本地 CAS 已压缩好的原始 `.zst` 字节（供 Packfile 打包零重复压缩直接搬运）
+    pub fn read_raw_compressed(&self, hash: &str) -> Result<Vec<u8>, VaultError> {
+        let path = self.object_path(hash)?;
+        if !path.is_file() {
+            return Err(VaultError::MissingCasObject(hash.to_string()));
+        }
+        Ok(fs::read(&path)?)
+    }
+
+    /// 导入远端 Packfile 中的已压缩 `.zst` 字节，强制解压校验 BLAKE3 无损后原子写入本地 CAS
+    pub fn put_raw_compressed_verified(
+        &self,
+        kind: CasObjectKind,
+        expected_hash: &str,
+        compressed: &[u8],
+    ) -> Result<StoredObjectMeta, VaultError> {
+        let raw = zstd::decode_all(compressed).map_err(|e| VaultError::CorruptedCasObject {
+            hash: expected_hash.to_string(),
+            reason: format!("远端对象 zstd 解压失败：{e}"),
+        })?;
+        let actual = blake3::hash(&raw).to_hex().to_string();
+        if actual != expected_hash {
+            return Err(VaultError::CorruptedCasObject {
+                hash: expected_hash.to_string(),
+                reason: format!("远端对象 BLAKE3 不匹配（实际 {actual}）"),
+            });
+        }
+        let target = self.object_path(expected_hash)?;
+        if target.is_file() {
+            let stored_bytes = fs::metadata(&target)?.len();
+            return Ok(StoredObjectMeta {
+                object_hash: expected_hash.to_string(),
+                kind,
+                raw_bytes: raw.len() as u64,
+                stored_bytes,
+                newly_written: false,
+            });
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = target.with_extension(format!("zst.tmp.{}", uuid::Uuid::new_v4()));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(compressed)?;
+            f.sync_all()?;
+        }
+        if target.is_file() {
+            let _ = fs::remove_file(&tmp);
+        } else {
+            fs::rename(&tmp, &target)?;
+        }
+        Ok(StoredObjectMeta {
+            object_hash: expected_hash.to_string(),
+            kind,
+            raw_bytes: raw.len() as u64,
+            stored_bytes: compressed.len() as u64,
+            newly_written: true,
+        })
+    }
+
     /// 将整文件或 FastCDC 分块文件完整重建到目标路径，并执行整文件 BLAKE3 强校验
     pub fn extract_file_verified(
         &self,

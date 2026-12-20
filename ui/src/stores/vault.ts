@@ -1,0 +1,194 @@
+import { defineStore } from "pinia";
+import { ref } from "vue";
+import {
+  vaultApplyRule,
+  vaultCommitSnapshot,
+  vaultCreateBranch,
+  vaultDiffSnapshots,
+  vaultDismissSuggestion,
+  vaultExportLudusaviYaml,
+  vaultGetWorkbench,
+  vaultListSnapshots,
+  vaultRestoreSnapshot,
+  vaultSetSteamIdOverride,
+  vaultSwitchBranch,
+  vaultVerifyAndGc,
+} from "../api/commands";
+import type {
+  BranchInfo,
+  GameRecord,
+  RuleSuggestionRecord,
+  SaveRuleDocument,
+  SnapshotDiff,
+  SnapshotSummary,
+  WorkspaceDiff,
+} from "../api/types";
+
+export const useVaultStore = defineStore("vault", () => {
+  const loadedGameId = ref<string | null>(null);
+  const loadGeneration = ref(0);
+  const loading = ref(false);
+
+  const game = ref<GameRecord | null>(null);
+  const activeRule = ref<SaveRuleDocument | null>(null);
+  const pendingSuggestions = ref<RuleSuggestionRecord[]>([]);
+  const branches = ref<BranchInfo[]>([]);
+  const snapshots = ref<SnapshotSummary[]>([]);
+  const workspaceDiff = ref<WorkspaceDiff | null>(null);
+  const busyGameIds = ref<Set<string>>(new Set());
+
+  const diffDrawerOpen = ref(false);
+  const diffResult = ref<SnapshotDiff | null>(null);
+  const diffLabel = ref("");
+
+  const suggestionSheetOpen = ref(false);
+
+  async function loadWorkbench(gameId: string) {
+    const gen = ++loadGeneration.value;
+    loading.value = true;
+    try {
+      const bundle = await vaultGetWorkbench(gameId);
+      // 竞态防串台：快速切换游戏时丢弃迟到的旧游戏响应
+      if (gen !== loadGeneration.value) return;
+      loadedGameId.value = gameId;
+      game.value = bundle.game;
+      activeRule.value = bundle.activeRule;
+      pendingSuggestions.value = bundle.pendingSuggestions;
+      branches.value = bundle.branches;
+      snapshots.value = bundle.snapshots;
+      workspaceDiff.value = bundle.workspaceDiff;
+    } finally {
+      if (gen === loadGeneration.value) {
+        loading.value = false;
+      }
+    }
+  }
+
+  async function withBusy<T>(gameId: string, fn: () => Promise<T>): Promise<T> {
+    if (busyGameIds.value.has(gameId)) {
+      throw new Error("当前游戏正在执行存档操作，请稍候");
+    }
+    const next = new Set(busyGameIds.value);
+    next.add(gameId);
+    busyGameIds.value = next;
+    try {
+      return await fn();
+    } finally {
+      const done = new Set(busyGameIds.value);
+      done.delete(gameId);
+      busyGameIds.value = done;
+    }
+  }
+
+  async function commitManual(gameId: string, note?: string, pin = false) {
+    return withBusy(gameId, async () => {
+      const snap = await vaultCommitSnapshot(gameId, { note, pin, force: false });
+      if (loadedGameId.value === gameId) {
+        await loadWorkbench(gameId);
+      }
+      return snap;
+    });
+  }
+
+  async function createBranch(gameId: string, name: string, fromSnapshotId?: string) {
+    return withBusy(gameId, async () => {
+      await vaultCreateBranch(gameId, name, fromSnapshotId);
+      if (loadedGameId.value === gameId) {
+        await loadWorkbench(gameId);
+      }
+    });
+  }
+
+  async function switchBranch(gameId: string, targetBranch: string) {
+    return withBusy(gameId, async () => {
+      const report = await vaultSwitchBranch(gameId, targetBranch);
+      if (loadedGameId.value === gameId) {
+        await loadWorkbench(gameId);
+      }
+      return report;
+    });
+  }
+
+  async function restoreSnapshot(gameId: string, snapshotId: string) {
+    return withBusy(gameId, async () => {
+      const report = await vaultRestoreSnapshot(gameId, snapshotId);
+      if (loadedGameId.value === gameId) {
+        await loadWorkbench(gameId);
+      }
+      return report;
+    });
+  }
+
+  async function openSnapshotDiff(fromId: string, toId: string, label: string) {
+    diffLabel.value = label;
+    diffResult.value = await vaultDiffSnapshots(fromId, toId);
+    diffDrawerOpen.value = true;
+  }
+
+  async function acceptSuggestion(gameId: string, suggestionId: string, ruleYaml = "") {
+    return withBusy(gameId, async () => {
+      await vaultApplyRule(gameId, ruleYaml, suggestionId);
+      suggestionSheetOpen.value = false;
+      if (loadedGameId.value === gameId) {
+        await loadWorkbench(gameId);
+      }
+    });
+  }
+
+  async function dismissSuggestion(gameId: string, suggestionId: string) {
+    await vaultDismissSuggestion(suggestionId);
+    if (loadedGameId.value === gameId) {
+      pendingSuggestions.value = pendingSuggestions.value.filter(
+        (s) => s.suggestion_id !== suggestionId,
+      );
+    }
+  }
+
+  async function setSteamIdOverride(gameId: string, steamId: string | null) {
+    await vaultSetSteamIdOverride(gameId, steamId);
+    if (loadedGameId.value === gameId) {
+      await loadWorkbench(gameId);
+    }
+  }
+
+  async function exportLudusavi(gameId: string) {
+    return vaultExportLudusaviYaml(gameId);
+  }
+
+  async function verifyAndGc(runGc: boolean, gameId?: string) {
+    return vaultVerifyAndGc(runGc, gameId);
+  }
+
+  async function reloadBranchSnapshots(gameId: string, branch: string) {
+    snapshots.value = await vaultListSnapshots(gameId, branch, 100);
+  }
+
+  return {
+    loadedGameId,
+    loadGeneration,
+    loading,
+    game,
+    activeRule,
+    pendingSuggestions,
+    branches,
+    snapshots,
+    workspaceDiff,
+    busyGameIds,
+    diffDrawerOpen,
+    diffResult,
+    diffLabel,
+    suggestionSheetOpen,
+    loadWorkbench,
+    commitManual,
+    createBranch,
+    switchBranch,
+    restoreSnapshot,
+    openSnapshotDiff,
+    acceptSuggestion,
+    dismissSuggestion,
+    setSteamIdOverride,
+    exportLudusavi,
+    verifyAndGc,
+    reloadBranchSnapshots,
+  };
+});

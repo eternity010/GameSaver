@@ -21,6 +21,7 @@ pub use registry::{
 #[cfg(windows)]
 pub use registry::WindowsRegistryBackend;
 pub use vault::{
-    BranchInfo, CommitSnapshotRequest, GameRecord, GcReport, RegisterGameRequest, RestoreReport,
-    RetentionPolicy, RuleSuggestionRecord, ScrubReport, SnapshotSummary, Vault, WorkspaceDiff,
+    BranchInfo, CommitSnapshotRequest, ConflictMergeRequest, GameRecord, GcReport,
+    RegisterGameRequest, RestoreReport, RetentionPolicy, RuleSuggestionRecord, ScrubReport,
+    SnapshotSummary, SyncRemoteRecord, Vault, WorkspaceDiff,
 };

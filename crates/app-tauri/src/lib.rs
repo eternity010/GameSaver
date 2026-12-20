@@ -1,0 +1,65 @@
+pub mod commands;
+pub mod error;
+pub mod events;
+pub mod state;
+
+use state::DesktopAppState;
+use std::path::PathBuf;
+use tauri::Manager;
+
+fn default_data_root(app: &tauri::App) -> PathBuf {
+    app.path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| PathBuf::from(".gamesaver-v2"))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let root = default_data_root(app);
+            let app_state = DesktopAppState::initialize(root)
+                .map_err(|e| std::io::Error::other(e.message))?;
+            app.manage(app_state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::library_list_games,
+            commands::library_scan_directory,
+            commands::library_probe_single,
+            commands::library_register_games,
+            commands::library_update_install_root,
+            commands::vault_get_workbench,
+            commands::vault_commit_snapshot,
+            commands::vault_list_snapshots,
+            commands::vault_diff_snapshots,
+            commands::vault_create_branch,
+            commands::vault_switch_branch,
+            commands::vault_restore_snapshot,
+            commands::vault_apply_rule,
+            commands::vault_dismiss_suggestion,
+            commands::vault_export_ludusavi_yaml,
+            commands::vault_set_steam_id_override,
+            commands::vault_verify_and_gc,
+            commands::session_launch_game,
+            commands::session_list_active,
+            commands::sync_list_remotes,
+            commands::sync_save_remote,
+            commands::sync_unlock_e2e,
+            commands::sync_inspect_game,
+            commands::sync_run_game,
+            commands::sync_get_conflict_comparison,
+            commands::sync_resolve_conflict,
+            commands::daemon_get_status,
+            commands::daemon_reconnect,
+            commands::settings_get,
+            commands::settings_update,
+            commands::body_ext_package_game,
+            commands::body_ext_list_remote,
+            commands::body_ext_install,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running GameSaver v2 Tauri application");
+}

@@ -1,0 +1,331 @@
+export interface AppErrorPayload {
+  code: string;
+  message: string;
+  recoverable: boolean;
+  detail?: string;
+}
+
+export type PlatformSource = "local" | "steam" | "epic" | "gog" | "managed_body";
+export type RuleSource = "manifest" | "engine_plugin" | "etw_learned" | "user_manual";
+export type FileScopePolicy = "explicit_files" | "include_globs" | "whole_subtree";
+export type SnapshotKind =
+  | "exit"
+  | "autosave"
+  | "manual"
+  | "pre_launch"
+  | "pre_restore"
+  | "cloud_import"
+  | "conflict_merge";
+
+export interface FileScopeRule {
+  kind: "file";
+  id: string;
+  root: string;
+  policy: FileScopePolicy;
+  include?: string[];
+  exclude?: string[];
+  max_file_bytes?: number;
+  max_file_count?: number;
+}
+
+export interface RegistryScopeRule {
+  kind: "registry";
+  id: string;
+  root: string;
+  include_values?: string[];
+  exclude_values?: string[];
+  exclude_subkeys?: string[];
+}
+
+export type ScopeRule = FileScopeRule | RegistryScopeRule;
+
+export interface SaveRuleDocument {
+  schema_version: number;
+  game_id: string;
+  source: RuleSource;
+  confidence: number;
+  steam_id_format?: "steam3" | "steam64" | "hex" | null;
+  scopes: ScopeRule[];
+  notes?: string[];
+}
+
+export interface RecognitionOutcome {
+  tier: "l0_manifest" | "l1_engine_plugin" | "unresolved";
+  confidence: number;
+  direct_activate: boolean;
+  rule: SaveRuleDocument | null;
+  candidates_for_etw: string[];
+  explanations: string[];
+}
+
+export interface GameListItem {
+  gameId: string;
+  displayName: string;
+  installRoot: string;
+  executableRel: string;
+  platformSource: string;
+  platformAppId: string | null;
+  activeBranch: string;
+  headSnapshotId: string | null;
+  hasActiveRule: boolean;
+  pendingSuggestionCount: number;
+  hasConflictBranch: boolean;
+  updatedAt: number;
+}
+
+export interface GameRecord {
+  game_id: string;
+  display_name: string;
+  install_root: string;
+  executable_rel: string;
+  platform_source: string;
+  platform_app_id: string | null;
+  steam_id_override: string | null;
+  active_branch: string;
+  head_snapshot_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ScannedGamePreview {
+  suggestedGameId: string;
+  displayName: string;
+  installRoot: string;
+  executableRel: string;
+  platformSource: PlatformSource;
+  platformAppId: string | null;
+  recognition: RecognitionOutcome;
+}
+
+export interface RegisterGameInput {
+  gameId: string;
+  displayName: string;
+  installRoot: string;
+  executableRel: string;
+  platformSource: PlatformSource;
+  platformAppId: string | null;
+  initialRule: SaveRuleDocument | null;
+}
+
+export interface RuleSuggestionRecord {
+  suggestion_id: string;
+  game_id: string;
+  session_id: string;
+  proposed_yaml: string;
+  summary_json: string;
+  status: string;
+  created_at: number;
+}
+
+export interface BranchInfo {
+  game_id: string;
+  branch_name: string;
+  tip_snapshot_id: string;
+  is_conflict: boolean;
+  is_active: boolean;
+  updated_at: number;
+}
+
+export interface SnapshotSummary {
+  snapshot_id: string;
+  game_id: string;
+  parent_id: string | null;
+  second_parent_id: string | null;
+  branch_name: string;
+  kind: SnapshotKind;
+  device_id: string;
+  note: string | null;
+  file_count: number;
+  registry_count: number;
+  logical_bytes: number;
+  stored_bytes: number;
+  pinned: boolean;
+  created_at: number;
+}
+
+export interface SnapshotDiff {
+  added_files: string[];
+  modified_files: string[];
+  removed_files: string[];
+  changed_registries: string[];
+}
+
+export interface WorkspaceDiff {
+  game_id: string;
+  head_snapshot_id: string | null;
+  has_changes: boolean;
+  diff: SnapshotDiff;
+}
+
+export interface GameWorkbenchBundle {
+  game: GameRecord;
+  activeRule: SaveRuleDocument | null;
+  pendingSuggestions: RuleSuggestionRecord[];
+  branches: BranchInfo[];
+  snapshots: SnapshotSummary[];
+  workspaceDiff: WorkspaceDiff | null;
+}
+
+export interface RestoreReport {
+  game_id: string;
+  pre_restore_snapshot_id: string;
+  restored_snapshot_id: string;
+  active_branch: string;
+  files_written: number;
+  files_removed: number;
+  registries_restored: number;
+}
+
+export interface RetentionPolicy {
+  keep_versions_per_branch: number;
+  keep_autosaves_per_game: number;
+}
+
+export interface GcReport {
+  pruned_snapshots: number;
+  removed_cas_objects: number;
+  reclaimed_bytes: number;
+}
+
+export interface ScrubReport {
+  checked_snapshots: number;
+  checked_objects: number;
+  corrupted_objects: string[];
+  missing_objects: string[];
+}
+
+export interface VerifyAndGcResult {
+  gc: GcReport | null;
+  scrub: ScrubReport;
+}
+
+export interface ActiveSessionView {
+  session_id: string;
+  game_id: string;
+  root_pid: number;
+  mode: "GuardAndAdapt" | "FullLearning";
+  started_at_ms: number;
+  last_autosave_at_ms: number | null;
+  autosave_count: number;
+}
+
+export type LaunchOutcome =
+  | {
+      kind: "started";
+      sessionId: string;
+      pid: number;
+      preLaunchSnapshot: string | null;
+    }
+  | {
+      kind: "blocked_by_cloud_conflict";
+      gameId: string;
+      conflictBranches: string[];
+    };
+
+export interface SyncRemoteSummary {
+  remoteId: string;
+  name: string;
+  driver: string;
+  e2eEnabled: boolean;
+  e2eUnlocked: boolean;
+  enabled: boolean;
+}
+
+export interface RemoteConfigInput {
+  remoteId?: string;
+  name: string;
+  driver: string;
+  config: Record<string, unknown>;
+  e2eEnabled: boolean;
+  enabled: boolean;
+}
+
+export interface UnlockE2eResult {
+  unlocked: boolean;
+  recoveryKey: string | null;
+}
+
+export interface SyncStatusReport {
+  game_id: string;
+  branch_name: string;
+  local_tip: string | null;
+  relation: unknown;
+}
+
+export interface SyncExecutionReport {
+  game_id: string;
+  branch_name: string;
+  outcome: unknown;
+}
+
+export interface ConflictComparisonView {
+  game_id: string;
+  local_branch: string;
+  conflict_branch: string;
+  common_ancestor_id: string | null;
+  local_tip_id: string;
+  remote_tip_id: string;
+  local_device_id: string;
+  remote_device_id: string;
+  local_updated_at: number;
+  remote_updated_at: number;
+  local_diff_from_base: SnapshotDiff;
+  remote_diff_from_base: SnapshotDiff;
+}
+
+export type ConflictResolutionChoice =
+  | "KeepLocalAndSupersede"
+  | "AdoptRemoteAndSupersede"
+  | { SplitIntoIndependentBranch: { new_branch_name: string } };
+
+export interface ConflictResolutionResult {
+  choice: ConflictResolutionChoice;
+  merged_snapshot_id: string | null;
+  restore_report: RestoreReport | null;
+}
+
+export interface DaemonStatusView {
+  status: "connected" | "disconnected" | "reconnecting" | "service_missing";
+  version: string | null;
+  rssBytes: number;
+  ioProvidersActive: boolean;
+  verifiedUserSid: string | null;
+}
+
+export interface AppSettings {
+  hotSnapshotEnabled: boolean;
+  hotSnapshotCooldownSec: number;
+  retentionPolicy: RetentionPolicy;
+  bodyArchiveExtensionEnabled: boolean;
+  customEnginePluginsDir: string | null;
+  deviceId: string;
+  deviceName: string;
+}
+
+export interface ManifestInfoView {
+  entryCount: number;
+  etag: string | null;
+  compiledAt: number;
+}
+
+export interface RemoteBodyManifest {
+  format_version: number;
+  game_id: string;
+  version_id: string;
+  display_name: string;
+  executable_rel: string;
+  file_count: number;
+  total_raw_bytes: number;
+  archive_bytes: number;
+  archive_blake3: string;
+  excluded_patterns: string[];
+  created_at: number;
+}
+
+export interface BodyInstallReport {
+  game_id: string;
+  version_id: string;
+  install_dir: string;
+  extracted_files: number;
+  executable_rel: string;
+}

@@ -1,0 +1,101 @@
+<script setup lang="ts">
+import { AlertTriangle, FolderSearch, GitBranch, ShieldCheck, Sparkles } from "lucide-vue-next";
+import { useLibraryStore } from "../../stores/library";
+import { useSessionStore } from "../../stores/session";
+
+const library = useLibraryStore();
+const session = useSessionStore();
+</script>
+
+<template>
+  <section class="mx-auto max-w-6xl space-y-6 p-6">
+    <div
+      class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-surface p-5"
+    >
+      <div>
+        <h1 class="text-xl font-semibold text-white">游戏库总览</h1>
+        <p class="mt-1 text-xs text-slate-400">
+          零拷贝原地纳管 Steam / Epic / GOG / 本地目录游戏，L0/L1 命中即秒级守护，未知游戏首次游玩无感学习。
+        </p>
+      </div>
+      <button
+        type="button"
+        class="flex items-center gap-2 rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 cursor-pointer"
+        @click="library.scanDialogOpen = true"
+      >
+        <FolderSearch :size="16" />
+        扫描 / 添加游戏
+      </button>
+    </div>
+
+    <div
+      v-if="!library.games.length"
+      class="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-surface/50 px-6 py-16 text-center"
+    >
+      <FolderSearch :size="36" class="text-slate-500" />
+      <h2 class="mt-3 text-base font-medium text-slate-200">还没有纳管的游戏</h2>
+      <p class="mt-1 max-w-md text-xs text-slate-400">
+        点击「扫描 / 添加游戏」指向你的 Steam 库或本地游戏文件夹，零复制即可立即开启存档版本保护。
+      </p>
+    </div>
+
+    <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <article
+        v-for="game in library.filteredGames"
+        :key="game.gameId"
+        class="group flex flex-col justify-between rounded-xl border border-slate-800/90 bg-surface p-4 transition hover:border-blue-500/50 hover:bg-elevated/60 cursor-pointer"
+        @click="library.selectGame(game.gameId)"
+      >
+        <div>
+          <div class="flex items-start justify-between gap-2">
+            <h3 class="truncate text-sm font-semibold text-white group-hover:text-blue-200">
+              {{ game.displayName }}
+            </h3>
+            <span
+              class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-400"
+            >
+              {{ game.platformSource }}
+            </span>
+          </div>
+          <p class="mt-1 truncate text-[11px] text-slate-500">{{ game.installRoot }}</p>
+        </div>
+
+        <div class="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs">
+          <span class="flex items-center gap-1 text-slate-400">
+            <GitBranch :size="12" />
+            {{ game.activeBranch }}
+          </span>
+
+          <span
+            v-if="session.isGameRunning(game.gameId)"
+            class="font-medium text-guard"
+          >
+            ● 运行中守护
+          </span>
+          <span
+            v-else-if="game.hasConflictBranch"
+            class="flex items-center gap-1 font-medium text-danger"
+          >
+            <AlertTriangle :size="13" />
+            分叉冲突
+          </span>
+          <span
+            v-else-if="game.pendingSuggestionCount > 0"
+            class="flex items-center gap-1 font-medium text-warn"
+          >
+            <Sparkles :size="13" />
+            待确认规则
+          </span>
+          <span
+            v-else-if="game.hasActiveRule"
+            class="flex items-center gap-1 text-guard/90"
+          >
+            <ShieldCheck :size="13" />
+            已保护
+          </span>
+          <span v-else class="text-slate-400">首玩自动学习</span>
+        </div>
+      </article>
+    </div>
+  </section>
+</template>

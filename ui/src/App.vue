@@ -1,0 +1,107 @@
+<script setup lang="ts">
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { onMounted, onUnmounted } from "vue";
+import { APP_EVENTS, onAppEvent } from "./api/events";
+import BodyArchivePage from "./features/body-ext/BodyArchivePage.vue";
+import AddOrScanDialog from "./features/onboarding/AddOrScanDialog.vue";
+import LibraryOverview from "./features/onboarding/LibraryOverview.vue";
+import SettingsPage from "./features/settings/SettingsPage.vue";
+import DaemonStatusBar from "./features/shell/DaemonStatusBar.vue";
+import GameRail from "./features/shell/GameRail.vue";
+import ToastHost from "./features/shell/ToastHost.vue";
+import TopBar from "./features/shell/TopBar.vue";
+import SyncCenterPage from "./features/sync/SyncCenterPage.vue";
+import GameWorkbench from "./features/workbench/GameWorkbench.vue";
+import { useLibraryStore } from "./stores/library";
+import { useSessionStore } from "./stores/session";
+import { useSettingsStore } from "./stores/settings";
+import { useSyncStore } from "./stores/sync";
+import { useToastStore } from "./stores/toast";
+import { useVaultStore } from "./stores/vault";
+
+const library = useLibraryStore();
+const session = useSessionStore();
+const vault = useVaultStore();
+const sync = useSyncStore();
+const settings = useSettingsStore();
+const toast = useToastStore();
+
+const unlisteners: UnlistenFn[] = [];
+
+onMounted(async () => {
+  await Promise.all([
+    library.loadGames().catch(() => {}),
+    session.refresh().catch(() => {}),
+    sync.loadRemotes().catch(() => {}),
+    settings.load().catch(() => {}),
+  ]);
+
+  unlisteners.push(
+    await onAppEvent(APP_EVENTS.DAEMON_STATUS_CHANGED, (p) => session.applyDaemonStatus(p)),
+    await onAppEvent(APP_EVENTS.SESSION_STARTED, (p) => session.applySessionStarted(p)),
+    await onAppEvent(APP_EVENTS.SESSION_HOT_SNAPSHOT, (p) => {
+      session.applyHotSnapshot(p);
+      if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
+    }),
+    await onAppEvent(APP_EVENTS.SESSION_EXITED, (p) => {
+      session.applySessionExited(p);
+      void library.loadGames();
+      if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
+    }),
+    await onAppEvent(APP_EVENTS.RULE_SUGGESTION_READY, (p) => {
+      library.bumpSuggestion(p.gameId);
+      toast.push(`发现新的 L3 存档路径建议（置信度 ${p.confidence}%）`, "info");
+      if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
+    }),
+    await onAppEvent(APP_EVENTS.VAULT_WORKSPACE_CHANGED, (p) => {
+      void library.loadGames();
+      if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
+    }),
+    await onAppEvent(APP_EVENTS.SYNC_TRANSFER_PROGRESS, () => {}),
+    await onAppEvent(APP_EVENTS.SYNC_CONFLICT_DETECTED, (p) => {
+      library.markConflict(p.gameId, true);
+      toast.push(`检测到云端存档冲突分支：${p.conflictBranch}`, "warn");
+      if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
+    }),
+    await onAppEvent(APP_EVENTS.SYNC_COMPLETED, (p) => {
+      void library.loadGames();
+      if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
+    }),
+  );
+});
+
+onUnmounted(() => {
+  while (unlisteners.length) {
+    const fn = unlisteners.pop();
+    fn?.();
+  }
+});
+</script>
+
+<template>
+  <div class="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-slate-100">
+    <TopBar />
+
+    <div class="flex min-h-0 flex-1 overflow-hidden">
+      <GameRail v-if="library.activeView === 'library'" />
+
+      <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <template v-if="library.activeView === 'library'">
+          <GameWorkbench v-if="library.selectedGameId" />
+          <LibraryOverview v-else />
+        </template>
+        <SyncCenterPage v-else-if="library.activeView === 'sync'" />
+        <BodyArchivePage
+          v-else-if="
+            library.activeView === 'body_ext' && settings.settings.bodyArchiveExtensionEnabled
+          "
+        />
+        <SettingsPage v-else />
+      </main>
+    </div>
+
+    <DaemonStatusBar />
+    <AddOrScanDialog />
+    <ToastHost />
+  </div>
+</template>
