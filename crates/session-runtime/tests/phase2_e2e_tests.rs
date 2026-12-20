@@ -535,3 +535,82 @@ fn real_windows_named_pipe_sddl_sid_verification_and_etw_replay_loopback() {
         .expect("server exited cleanly");
     assert!(verified_sid.starts_with("S-1-5-"));
 }
+
+#[cfg(windows)]
+#[test]
+fn named_pipe_manual_reconnect_cancels_reader_and_reconnects_without_pipe_busy() {
+    use gamesaver_daemon::{serve_named_pipe_loop, DaemonServerConfig};
+    use gamesaver_ipc_proto::{read_frame, write_frame};
+    use gamesaver_session_runtime::DaemonPipeClient;
+    use std::time::Instant;
+
+    let pipe_name = format!(r"\\.\pipe\GameSaverNext.ReconnectTest.{}", uuid::Uuid::new_v4());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_shutdown = shutdown.clone();
+    let srv_pipe = pipe_name.clone();
+
+    let server_handle = thread::spawn(move || {
+        let cfg = DaemonServerConfig {
+            pipe_name: srv_pipe,
+            tick_interval: Duration::from_millis(20),
+            ..DaemonServerConfig::default()
+        };
+        serve_named_pipe_loop(
+            cfg,
+            || Box::new(ReplayEventSource::new(Vec::new())),
+            srv_shutdown,
+        )
+    });
+
+    // 1. 首次连接并模拟 daemon_bridge 的读写拆分离线程模型
+    let mut c1 = None;
+    for _ in 0..40 {
+        if let Ok(c) = DaemonPipeClient::connect(&pipe_name, "2.0.0-test") {
+            c1 = Some(c);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let (mut reader1, mut writer1) = c1.expect("first connect").into_split();
+    let reader_thread = thread::spawn(move || {
+        // 持续阻塞等待读取，模拟真实桥接读线程
+        while read_frame::<_, DaemonToAgent>(&mut reader1).is_ok() {}
+    });
+
+    // 确保读线程已进入阻塞 ReadFile
+    write_frame(&mut writer1, &AgentToDaemon::Heartbeat { seq: 1 }).unwrap();
+    thread::sleep(Duration::from_millis(80));
+
+    // 2. 执行修复后的安全断连序列：cancel_pending_io + drop(writer) + join(reader)
+    writer1.cancel_pending_io();
+    drop(writer1);
+    reader_thread.join().expect("reader thread must exit cleanly after cancel_pending_io");
+
+    // 3. 立即发起第二次重连：绝不得陷入 ERROR_PIPE_BUSY 死锁
+    let mut c2 = None;
+    for _ in 0..40 {
+        if let Ok(c) = DaemonPipeClient::connect(&pipe_name, "2.0.0-test") {
+            c2 = Some(c);
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let mut c2 = c2.expect("second reconnect must succeed without ERROR_PIPE_BUSY");
+    c2.send(&AgentToDaemon::Heartbeat { seq: 2 }).unwrap();
+    let ack = c2.read_event().unwrap();
+    assert!(matches!(ack, DaemonToAgent::HeartbeatAck { seq: 2, .. }));
+
+    // 4. 关闭第二客户端并置 shutdown，验证空闲 ConnectNamedPipe 能在 1.5s 内响应停服
+    drop(c2);
+    thread::sleep(Duration::from_millis(50));
+    let stop_started = Instant::now();
+    shutdown.store(true, Ordering::SeqCst);
+    server_handle
+        .join()
+        .expect("server loop joined")
+        .expect("server loop exited cleanly");
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(2),
+        "daemon service stop must wake up promptly from ConnectNamedPipe"
+    );
+}

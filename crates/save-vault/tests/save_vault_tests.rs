@@ -652,3 +652,47 @@ fn restore_rolls_back_already_written_files_when_later_file_is_exclusively_locke
         b"z-v2-live"
     );
 }
+
+#[test]
+fn delete_sync_remote_cascades_sync_refs_cleanly() {
+    use gamesaver_save_vault::SyncRemoteRecord;
+
+    let tmp = TempDir::new().unwrap();
+    let resolver = make_resolver(&tmp);
+    let vault = Vault::open_with_registry(
+        tmp.path().join("vault"),
+        resolver,
+        Box::new(InMemoryRegistryBackend::new()),
+    )
+    .unwrap();
+
+    let game_dir = tmp.path().join("Games/DemoGame");
+    fs::create_dir_all(&game_dir).unwrap();
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "demo-game".into(),
+            display_name: "Demo Game".into(),
+            install_root: game_dir,
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "r1".into(),
+            name: "Baidu".into(),
+            driver: "baidu".into(),
+            config_encrypted: vec![1, 2, 3],
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+    vault
+        .upsert_sync_ref("r1", "baidu", false, "demo-game", "main", Some("snap-1"))
+        .unwrap();
+    assert_eq!(vault.list_sync_remotes().unwrap().len(), 1);
+
+    vault.delete_sync_remote("r1").unwrap();
+    assert!(vault.list_sync_remotes().unwrap().is_empty());
+}

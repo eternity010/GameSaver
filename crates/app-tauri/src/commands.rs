@@ -291,7 +291,7 @@ fn infer_root_and_exe_rel(exe_path: &std::path::Path) -> Result<(PathBuf, PathBu
     Ok((parent.to_path_buf(), PathBuf::from(file_name)))
 }
 
-fn probe_single_path(
+pub fn probe_single_path(
     state: &DesktopAppState,
     path: &std::path::Path,
 ) -> Result<ScannedGamePreview, AppErrorPayload> {
@@ -377,6 +377,13 @@ pub fn library_probe_single(
 pub fn library_probe_paths(
     state: State<'_, DesktopAppState>,
     paths: Vec<String>,
+) -> Result<Vec<ScannedGamePreview>, AppErrorPayload> {
+    probe_paths_inner(&state, &paths)
+}
+
+pub fn probe_paths_inner(
+    state: &DesktopAppState,
+    paths: &[String],
 ) -> Result<Vec<ScannedGamePreview>, AppErrorPayload> {
     use std::collections::HashSet;
 

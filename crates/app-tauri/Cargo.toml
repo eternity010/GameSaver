@@ -28,4 +28,6 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+gamesaver-sync-engine = { path = "../sync-engine" }
 regex.workspace = true
+tempfile.workspace = true
