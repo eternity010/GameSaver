@@ -1,0 +1,30 @@
+id: engine-kirikiri
+display_name: KiriKiri / KAG
+priority: 76
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "*.xp3"
+    - "data.xp3"
+    - "savedata/*.kdt"
+extractors:
+  - type: regex_file
+    source_glob: "*.cf"
+    pattern: "datapath\\s*=\\s*\"?\\$\\(exepath\\)[/\\\\]([^\"\\r\\n]+)\"?"
+    group: 1
+    output: cf_save_subdir
+candidate_scopes:
+  - kind: file
+    id: kirikiri-cf-datapath
+    root: "<gameRoot>/${cf_save_subdir}"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"
+  - kind: file
+    id: kirikiri-default-savedata
+    root: "<gameRoot>/savedata"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"

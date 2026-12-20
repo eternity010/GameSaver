@@ -1,0 +1,325 @@
+use crate::security::{current_process_rss_bytes, DaemonError};
+use crossbeam_channel::{bounded, never, select, tick};
+use gamesaver_etw_sensor::{
+    AggregatorConfig, EtwEventSource, NtPathMapper, RawKernelEvent, TelemetryAggregator,
+};
+use gamesaver_ipc_proto::{
+    read_frame, write_frame, ActiveProviders, AgentToDaemon, DaemonToAgent, IpcError,
+    IPC_PROTOCOL_VERSION, PIPE_NAME,
+};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone)]
+pub struct DaemonServerConfig {
+    pub pipe_name: String,
+    pub aggregator: AggregatorConfig,
+    pub tick_interval: Duration,
+}
+
+impl Default for DaemonServerConfig {
+    fn default() -> Self {
+        Self {
+            pipe_name: PIPE_NAME.to_string(),
+            aggregator: AggregatorConfig::default(),
+            tick_interval: Duration::from_millis(100),
+        }
+    }
+}
+
+/// 协议会话主循环：可运行于真实 Windows Named Pipe，也可直接跑在内存双工流/测试管道上。
+pub fn run_client_session<R, W>(
+    mut reader: R,
+    mut writer: W,
+    verified_user_sid: String,
+    mapper: NtPathMapper,
+    etw_source: &mut dyn EtwEventSource,
+    config: &DaemonServerConfig,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), DaemonError>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
+    // 1. 首帧握手（校验协议版本）
+    let hello: AgentToDaemon = read_frame(&mut reader)?;
+    match hello {
+        AgentToDaemon::Hello {
+            protocol_version, ..
+        } => {
+            if protocol_version != IPC_PROTOCOL_VERSION {
+                return Err(DaemonError::Ipc(IpcError::UnsupportedProtocolVersion {
+                    got: protocol_version,
+                    expected: IPC_PROTOCOL_VERSION,
+                }));
+            }
+        }
+        _ => {
+            return Err(DaemonError::ClientAuth(
+                "首帧必须为 AgentToDaemon::Hello".to_string(),
+            ));
+        }
+    }
+
+    let (raw_tx, mut raw_rx) = bounded::<RawKernelEvent>(config.aggregator.max_buffered_events);
+    etw_source.start(raw_tx)?;
+
+    write_frame(
+        &mut writer,
+        &DaemonToAgent::Welcome {
+            daemon_version: DAEMON_VERSION.to_string(),
+            etw_providers_active: ActiveProviders {
+                process: true,
+                file: false,
+                registry: false,
+            },
+            verified_user_sid: verified_user_sid.clone(),
+        },
+    )?;
+
+    let (cmd_tx, cmd_rx) = bounded::<Result<AgentToDaemon, IpcError>>(256);
+    let reader_shutdown = shutdown.clone();
+    let _reader_thread = thread::spawn(move || {
+        while !reader_shutdown.load(Ordering::Relaxed) {
+            let msg = read_frame::<_, AgentToDaemon>(&mut reader);
+            let is_err = msg.is_err();
+            if cmd_tx.send(msg).is_err() || is_err {
+                break;
+            }
+        }
+    });
+
+    let mut aggregator = TelemetryAggregator::new(verified_user_sid, mapper, config.aggregator.clone());
+    let mut io_providers_on = false;
+    let ticker = tick(config.tick_interval);
+
+    let loop_result: Result<(), DaemonError> = (|| {
+        while !shutdown.load(Ordering::Relaxed) {
+            select! {
+                recv(cmd_rx) -> msg => {
+                    match msg {
+                        Ok(Ok(cmd)) => {
+                            let outgoing = handle_agent_command(&mut aggregator, cmd, now_unix_ms());
+                            for m in outgoing {
+                                write_frame(&mut writer, &m)?;
+                            }
+                        }
+                        Ok(Err(IpcError::Disconnected)) | Err(_) => break,
+                        Ok(Err(e)) => return Err(DaemonError::Ipc(e)),
+                    }
+                }
+                recv(raw_rx) -> ev => {
+                    match ev {
+                        Ok(raw) => {
+                            let outgoing = aggregator.ingest(raw);
+                            for m in outgoing {
+                                write_frame(&mut writer, &m)?;
+                            }
+                        }
+                        Err(_) => {
+                            // 事件源关闭后切换为 never()，彻底避免 select! 空转
+                            raw_rx = never();
+                        }
+                    }
+                }
+                recv(ticker) -> _ => {
+                    let outgoing = aggregator.tick(now_unix_ms());
+                    for m in outgoing {
+                        write_frame(&mut writer, &m)?;
+                    }
+                }
+            }
+
+            let want_io = aggregator.should_io_providers_be_enabled();
+            if want_io != io_providers_on {
+                let _ = etw_source.set_io_providers_enabled(want_io);
+                io_providers_on = want_io;
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = etw_source.stop();
+    loop_result
+}
+
+fn handle_agent_command(
+    aggregator: &mut TelemetryAggregator,
+    cmd: AgentToDaemon,
+    now_ms: i64,
+) -> Vec<DaemonToAgent> {
+    match cmd {
+        AgentToDaemon::Hello { .. } => Vec::new(),
+        AgentToDaemon::UpdateWatchlist { entries, .. } => {
+            aggregator.update_watchlist(entries);
+            Vec::new()
+        }
+        AgentToDaemon::AttachGameSession {
+            game_id,
+            root_pid,
+            mode,
+        } => aggregator.attach_game_session(&game_id, root_pid, mode, now_ms),
+        AgentToDaemon::FlushAndStopLearning { session_id } => {
+            aggregator.flush_and_stop_session(&session_id, now_ms)
+        }
+        AgentToDaemon::Heartbeat { seq } => vec![DaemonToAgent::HeartbeatAck {
+            seq,
+            rss_bytes: current_process_rss_bytes(),
+            active_sessions: aggregator.active_session_count(),
+        }],
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+pub mod windows_pipe {
+    use super::{run_client_session, DaemonServerConfig};
+    use crate::security::{
+        verify_pipe_client_sid, DaemonError, OwnedSecurityDescriptor, PIPE_DACL_SDDL,
+    };
+    use gamesaver_etw_sensor::{EtwEventSource, NtPathMapper};
+    use gamesaver_ipc_proto::OwnedOverlappedPipe;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+
+    /// 创建单个受 SDDL 保护且开启 `FILE_FLAG_OVERLAPPED` 全双工异步 IO 的 Named Pipe 实例。
+    pub fn serve_single_named_pipe(
+        config: &DaemonServerConfig,
+        etw_source: &mut dyn EtwEventSource,
+        mapper: NtPathMapper,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<String, DaemonError> {
+        let sd = OwnedSecurityDescriptor::from_sddl(PIPE_DACL_SDDL)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.as_ptr(),
+            bInheritHandle: 0,
+        };
+        let wide_name: Vec<u16> = config
+            .pipe_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                &sa,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(DaemonError::Pipe(format!(
+                "CreateNamedPipeW({}) 失败：{}",
+                config.pipe_name,
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // 重叠模式等待客户端接入
+        let connect_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if connect_event.is_null() {
+            unsafe { CloseHandle(handle) };
+            return Err(DaemonError::Pipe("CreateEventW 失败".to_string()));
+        }
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = connect_event;
+        let connected = unsafe { ConnectNamedPipe(handle, &mut ov) };
+        let connect_ok = if connected != 0 {
+            true
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_CONNECTED {
+                true
+            } else if err == ERROR_IO_PENDING {
+                let mut dummy: u32 = 0;
+                unsafe { GetOverlappedResult(handle, &ov, &mut dummy, 1) != 0 }
+            } else {
+                false
+            }
+        };
+        unsafe { CloseHandle(connect_event) };
+
+        if !connect_ok {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseHandle(handle) };
+            return Err(DaemonError::Pipe(format!("ConnectNamedPipe 失败：{err}")));
+        }
+
+        if shutdown.load(Ordering::Relaxed) {
+            unsafe {
+                DisconnectNamedPipe(handle);
+                CloseHandle(handle);
+            }
+            return Ok(String::new());
+        }
+
+        // 强制服务端实测客户端真实进程 SID
+        let identity = match unsafe { verify_pipe_client_sid(handle) } {
+            Ok(id) => id,
+            Err(e) => {
+                unsafe {
+                    DisconnectNamedPipe(handle);
+                    CloseHandle(handle);
+                }
+                return Err(e);
+            }
+        };
+
+        let verified_sid = identity.user_sid.clone();
+        let pipe = unsafe { OwnedOverlappedPipe::from_raw_handle(handle) };
+        let (reader, writer) = pipe.split();
+
+        let res = run_client_session(
+            reader,
+            writer,
+            verified_sid.clone(),
+            mapper,
+            etw_source,
+            config,
+            shutdown,
+        );
+        res.map(|_| verified_sid)
+    }
+
+    pub fn serve_named_pipe_loop(
+        config: DaemonServerConfig,
+        mut make_source: impl FnMut() -> Box<dyn EtwEventSource>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<(), DaemonError> {
+        while !shutdown.load(Ordering::Relaxed) {
+            let mut source = make_source();
+            let mapper = NtPathMapper::detect_host();
+            let _ = serve_single_named_pipe(&config, source.as_mut(), mapper, shutdown.clone());
+        }
+        Ok(())
+    }
+}

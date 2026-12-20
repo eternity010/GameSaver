@@ -8,9 +8,13 @@
 - `main`：冻结在稳定的 **v1.0.48**（`12ec7f0`，887 条测试全绿），重建期间作为日常稳定保底版本；待 `v2` 完整验收后再合回 `main`。
 - `archive/v1` 与标签 `v1.0.48-archive`：v1 最终基线的永久远端归档锚点，随时可通过 `git show archive/v1:<path>` 查阅历史实现或定点提取复用组件（如百度网盘底层协议与视觉样式）。
 
-## 架构设计基线
+## 架构设计基线与子系统规格
 
-完整设计文档见：[docs/next-gen-save-architecture.md](docs/next-gen-save-architecture.md)
+- 总体架构基线：[docs/next-gen-save-architecture.md](docs/next-gen-save-architecture.md)
+- Phase 1 规格（`rule-engine` & `save-vault`）：[docs/specs/phase1-rule-and-vault-spec.md](docs/specs/phase1-rule-and-vault-spec.md)
+- Phase 2 规格（`ipc-proto`、`etw-sensor`、`daemon`、L3 打分与 `session-runtime`）：[docs/specs/phase2-daemon-etw-scoring-spec.md](docs/specs/phase2-daemon-etw-scoring-spec.md)
+- Phase 3 规格（`sync-engine` 多后端、Packfile、E2E 加密与 DAG 冲突）：[docs/specs/phase3-sync-packfile-crypto-spec.md](docs/specs/phase3-sync-packfile-crypto-spec.md)
+- Phase 4 规格（Vue 3 + Pinia + Tailwind v4 + Reka UI 前端架构、原型与 IPC 契约）：[docs/specs/phase4-frontend-ui-spec.md](docs/specs/phase4-frontend-ui-spec.md)
 
 - **权限模型**：三段式 C/S 权限分离（只读遥测 Windows Service + ACL Named Pipe + 普通权限桌面端/代理）
 - **识别引擎**：L0 Ludusavi 知识库 → L1 声明式 YAML 引擎插件 → L2 纯内存三合一实时 ETW（Process / File / Registry）→ L3 纯确定性多维行为打分

@@ -1,0 +1,537 @@
+use gamesaver_etw_sensor::{AggregatorConfig, NtPathMapper, RawKernelEvent, ReplayEventSource};
+use gamesaver_ipc_proto::{
+    AgentToDaemon, DaemonToAgent, FileSemanticOp, NormalizedFileEvent, SessionCaptureMode,
+};
+use gamesaver_rule_engine::{
+    DefaultPathResolver, FileScopePolicy, FileScopeRule, MachinePathContext, PathVar,
+    PlatformSource, RuleSource, SaveRuleDocument, ScopeRule, RULE_SCHEMA_VERSION,
+};
+use gamesaver_save_vault::{
+    InMemoryRegistryBackend, RegisterGameRequest, RetentionPolicy, SnapshotKind, Vault,
+};
+use gamesaver_session_runtime::{
+    ExitRetryConfig, HotSnapshotConfig, LaunchOptions, LaunchOutcome, SessionError,
+    SessionNotification, SessionOrchestrator,
+};
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn test_resolver(tmp: &TempDir) -> Arc<DefaultPathResolver> {
+    let ctx = MachinePathContext::default()
+        .with_root(PathVar::WinAppData, tmp.path().join("AppData/Roaming"))
+        .with_root(PathVar::WinLocalAppData, tmp.path().join("AppData/Local"))
+        .with_root(
+            PathVar::WinLocalAppDataLow,
+            tmp.path().join("AppData/LocalLow"),
+        );
+    Arc::new(DefaultPathResolver::new(ctx))
+}
+
+fn simple_file_rule(game_id: &str) -> SaveRuleDocument {
+    SaveRuleDocument {
+        schema_version: RULE_SCHEMA_VERSION,
+        game_id: game_id.to_string(),
+        source: RuleSource::UserManual,
+        confidence: 100,
+        steam_id_format: None,
+        scopes: vec![ScopeRule::File(FileScopeRule {
+            id: "main".to_string(),
+            root: "<gameRoot>/saves".to_string(),
+            policy: FileScopePolicy::WholeSubtree,
+            include: Vec::new(),
+            exclude: vec!["**/*.log".to_string()],
+            max_file_bytes: 64 * 1024 * 1024,
+            max_file_count: 1000,
+        })],
+        notes: Vec::new(),
+    }
+}
+
+#[test]
+fn hot_snapshot_debounces_skips_locked_and_folds_autosaves_on_exit() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/HotSnapGame");
+    fs::create_dir_all(game_dir.join("saves")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver.clone(),
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "hot-game".into(),
+            display_name: "Hot Game".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule("hot-game", simple_file_rule("hot-game"))
+        .unwrap();
+
+    let mut orch = SessionOrchestrator::new(
+        vault.clone(),
+        resolver,
+        "pc-home",
+        HotSnapshotConfig {
+            enabled: true,
+            debounce_ms: 5_000,
+            max_debounce_ms: 60_000,
+            cooldown_ms: 10_000,
+        },
+        ExitRetryConfig {
+            retry_delays_ms: vec![20, 40],
+            retention_policy: RetentionPolicy {
+                keep_versions_per_branch: 10,
+                keep_autosaves_per_game: 1,
+            },
+        },
+    );
+
+    let t0 = 1_700_000_000_000i64;
+    orch.handle_daemon_event(
+        DaemonToAgent::GameSessionStarted {
+            session_id: "s-hot".into(),
+            game_id: "hot-game".into(),
+            root_pid: 4000,
+            image_path: game_dir.join("Game.exe").to_string_lossy().into_owned(),
+            started_at_ms: t0,
+            mode: SessionCaptureMode::GuardAndAdapt,
+        },
+        t0,
+    )
+    .unwrap();
+
+    // 1. 存档写入 -> 3s 时尚未过 5s 防抖窗口（不提交），6s 时自动落 autosave #1
+    let save_file = game_dir.join("saves/slot1.sav");
+    fs::write(&save_file, b"progress-auto-1").unwrap();
+    orch.handle_daemon_event(
+        DaemonToAgent::FileActivityBatch {
+            session_id: "s-hot".into(),
+            events: vec![NormalizedFileEvent {
+                ts_ms: t0 + 1_000,
+                pid: 4000,
+                dos_path: save_file.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 15,
+                was_read_before_write: true,
+            }],
+        },
+        t0 + 1_000,
+    )
+    .unwrap();
+
+    assert!(orch.poll_hot_snapshots(t0 + 4_000).unwrap().is_empty());
+    let n1 = orch.poll_hot_snapshots(t0 + 6_500).unwrap();
+    assert!(matches!(
+        n1.first(),
+        Some(SessionNotification::HotSnapshotCommitted { snapshot, .. })
+            if snapshot.kind == SnapshotKind::Autosave
+    ));
+
+    // 2. 过冷却期后再写一次 -> 落 autosave #2
+    fs::write(&save_file, b"progress-auto-2").unwrap();
+    orch.handle_daemon_event(
+        DaemonToAgent::FileActivityBatch {
+            session_id: "s-hot".into(),
+            events: vec![NormalizedFileEvent {
+                ts_ms: t0 + 20_000,
+                pid: 4000,
+                dos_path: save_file.to_string_lossy().into_owned(),
+                op: FileSemanticOp::ModifyInPlace,
+                write_bytes: 15,
+                was_read_before_write: false,
+            }],
+        },
+        t0 + 20_000,
+    )
+    .unwrap();
+    let n2 = orch.poll_hot_snapshots(t0 + 26_000).unwrap();
+    assert!(matches!(
+        n2.first(),
+        Some(SessionNotification::HotSnapshotCommitted { .. })
+    ));
+
+    // 3. Windows 独占锁场景：游戏中被游戏独占锁死时静默跳过，绝不报错
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&save_file)
+            .unwrap();
+        orch.handle_daemon_event(
+            DaemonToAgent::FileActivityBatch {
+                session_id: "s-hot".into(),
+                events: vec![NormalizedFileEvent {
+                    ts_ms: t0 + 40_000,
+                    pid: 4000,
+                    dos_path: save_file.to_string_lossy().into_owned(),
+                    op: FileSemanticOp::ModifyInPlace,
+                    write_bytes: 15,
+                    was_read_before_write: false,
+                }],
+            },
+            t0 + 40_000,
+        )
+        .unwrap();
+        let skipped = orch.poll_hot_snapshots(t0 + 46_000).unwrap();
+        assert!(matches!(
+            skipped.first(),
+            Some(SessionNotification::HotSnapshotSkippedLocked { .. })
+        ));
+        drop(lock);
+    }
+
+    // 4. 退出提交：产生 exit 快照，并将多余 autosave 折叠至策略上限（1 条）
+    fs::write(&save_file, b"progress-final-exit").unwrap();
+    let exit_notes = orch
+        .handle_daemon_event(
+            DaemonToAgent::GameSessionExited {
+                session_id: "s-hot".into(),
+                game_id: "hot-game".into(),
+                ended_at_ms: t0 + 60_000,
+                total_file_events: 3,
+                total_registry_events: 0,
+                had_telemetry_gap: false,
+            },
+            t0 + 60_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        exit_notes.first(),
+        Some(SessionNotification::ExitSnapshotCommitted {
+            snapshot: Some(s),
+            pruned_autosaves,
+            ..
+        }) if s.kind == SnapshotKind::Exit && *pruned_autosaves >= 1
+    ));
+}
+
+#[test]
+fn full_learning_session_runs_l3_scoring_and_persists_acceptable_rule_suggestion() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/UnknownIndie");
+    let save_dir = tmp.path().join("AppData/Roaming/UnknownStudio/UnknownIndie/Saves");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(game_dir.join("Unknown.exe"), b"MZ").unwrap();
+    let save_file = save_dir.join("save01.sav");
+    fs::write(&save_file, br#"{"stage":2,"coins":50}"#).unwrap();
+
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver.clone(),
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "unknown-indie".into(),
+            display_name: "Unknown Indie".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Unknown.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    let mut orch = SessionOrchestrator::new(
+        vault.clone(),
+        resolver,
+        "pc-home",
+        HotSnapshotConfig::default(),
+        ExitRetryConfig::default(),
+    );
+    // 确认无规则游戏进入 Watchlist 时自动分配 FullLearning 模式
+    let wl = orch.build_watchlist().unwrap();
+    assert_eq!(wl[0].default_mode, SessionCaptureMode::FullLearning);
+
+    let t0 = 1_700_000_000_000i64;
+    orch.handle_daemon_event(
+        DaemonToAgent::GameSessionStarted {
+            session_id: "s-learn".into(),
+            game_id: "unknown-indie".into(),
+            root_pid: 5000,
+            image_path: game_dir.join("Unknown.exe").to_string_lossy().into_owned(),
+            started_at_ms: t0,
+            mode: SessionCaptureMode::FullLearning,
+        },
+        t0,
+    )
+    .unwrap();
+    orch.handle_daemon_event(
+        DaemonToAgent::FileActivityBatch {
+            session_id: "s-learn".into(),
+            events: vec![NormalizedFileEvent {
+                ts_ms: t0 + 70_000,
+                pid: 5000,
+                dos_path: save_file.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 256,
+                was_read_before_write: true,
+            }],
+        },
+        t0 + 70_000,
+    )
+    .unwrap();
+    let notes = orch
+        .handle_daemon_event(
+            DaemonToAgent::GameSessionExited {
+                session_id: "s-learn".into(),
+                game_id: "unknown-indie".into(),
+                ended_at_ms: t0 + 75_000,
+                total_file_events: 1,
+                total_registry_events: 0,
+                had_telemetry_gap: false,
+            },
+            t0 + 75_000,
+        )
+        .unwrap();
+
+    let suggestion_id = match notes.first() {
+        Some(SessionNotification::RuleSuggestionReady {
+            suggestion_id,
+            confidence,
+            scope_count,
+            ..
+        }) => {
+            assert!(*confidence >= 80);
+            assert_eq!(*scope_count, 1);
+            suggestion_id.clone()
+        }
+        other => panic!("expected RuleSuggestionReady, got {other:?}"),
+    };
+
+    // 用户一键采纳建议 -> 立刻成为生效规则并可正常提交快照
+    vault.accept_rule_suggestion(&suggestion_id).unwrap();
+    let active = vault.get_active_rule("unknown-indie").unwrap();
+    assert_eq!(active.scopes.len(), 1);
+    assert!(vault
+        .list_rule_suggestions(Some("unknown-indie"), true)
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn exit_commit_retries_transient_lock_and_reports_restart_manager_on_persistent_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/LockRetry");
+    fs::create_dir_all(game_dir.join("saves")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+    let save_file = game_dir.join("saves/slot.sav");
+    fs::write(&save_file, b"v1-locked-briefly").unwrap();
+
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver.clone(),
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "lock-retry".into(),
+            display_name: "Lock Retry".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule("lock-retry", simple_file_rule("lock-retry"))
+        .unwrap();
+
+    let mut orch = SessionOrchestrator::new(
+        vault.clone(),
+        resolver,
+        "pc-home",
+        HotSnapshotConfig::default(),
+        ExitRetryConfig {
+            retry_delays_ms: vec![40, 80, 120, 160],
+            retention_policy: RetentionPolicy::default(),
+        },
+    );
+
+    // 1. 瞬态锁：后台线程持有独占锁 90ms 后释放 -> 退出提交应自动重试成功！
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&save_file)
+        .unwrap();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(90));
+        drop(lock);
+    });
+
+    let t0 = 1_700_000_000_000i64;
+    orch.handle_daemon_event(
+        DaemonToAgent::GameSessionStarted {
+            session_id: "s-lock-1".into(),
+            game_id: "lock-retry".into(),
+            root_pid: 6000,
+            image_path: game_dir.join("Game.exe").to_string_lossy().into_owned(),
+            started_at_ms: t0,
+            mode: SessionCaptureMode::GuardAndAdapt,
+        },
+        t0,
+    )
+    .unwrap();
+    let res = orch
+        .handle_daemon_event(
+            DaemonToAgent::GameSessionExited {
+                session_id: "s-lock-1".into(),
+                game_id: "lock-retry".into(),
+                ended_at_ms: t0 + 30_000,
+                total_file_events: 1,
+                total_registry_events: 0,
+                had_telemetry_gap: false,
+            },
+            t0 + 30_000,
+        )
+        .unwrap();
+    releaser.join().unwrap();
+    assert!(matches!(
+        res.first(),
+        Some(SessionNotification::ExitSnapshotCommitted { snapshot: Some(_), .. })
+    ));
+
+    // 2. 持久锁：超出重试上限 -> 返回 FilesPersistentlyLocked 并携带 Restart Manager 诊断信息
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&save_file)
+        .unwrap();
+    orch.handle_daemon_event(
+        DaemonToAgent::GameSessionStarted {
+            session_id: "s-lock-2".into(),
+            game_id: "lock-retry".into(),
+            root_pid: 6001,
+            image_path: game_dir.join("Game.exe").to_string_lossy().into_owned(),
+            started_at_ms: t0 + 40_000,
+            mode: SessionCaptureMode::GuardAndAdapt,
+        },
+        t0 + 40_000,
+    )
+    .unwrap();
+    let err = orch.handle_daemon_event(
+        DaemonToAgent::GameSessionExited {
+            session_id: "s-lock-2".into(),
+            game_id: "lock-retry".into(),
+            ended_at_ms: t0 + 70_000,
+            total_file_events: 1,
+            total_registry_events: 0,
+            had_telemetry_gap: false,
+        },
+        t0 + 70_000,
+    );
+    assert!(matches!(err, Err(SessionError::FilesPersistentlyLocked { .. })));
+
+    // 3. 启动前云冲突拦截校验
+    let blocked = orch
+        .launch_game(
+            "lock-retry",
+            LaunchOptions {
+                extra_args: vec![],
+                pending_conflict_branches: vec!["conflict/rog-ally-20261220".into()],
+                bypass_conflict_check: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(blocked, LaunchOutcome::BlockedByCloudConflict { .. }));
+}
+
+#[cfg(windows)]
+#[test]
+fn real_windows_named_pipe_sddl_sid_verification_and_etw_replay_loopback() {
+    use gamesaver_daemon::{serve_single_named_pipe, DaemonServerConfig};
+    use gamesaver_session_runtime::DaemonPipeClient;
+
+    let pipe_name = format!(r"\\.\pipe\GameSaverNext.Test.{}", uuid::Uuid::new_v4());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_shutdown = shutdown.clone();
+    let srv_pipe = pipe_name.clone();
+
+    let server_handle = thread::spawn(move || {
+        let cfg = DaemonServerConfig {
+            pipe_name: srv_pipe,
+            aggregator: AggregatorConfig {
+                batch_flush_interval_ms: 20,
+                normal_exit_flush_ms: 50,
+                ..AggregatorConfig::default()
+            },
+            tick_interval: Duration::from_millis(20),
+        };
+        let mut source = ReplayEventSource::new(vec![RawKernelEvent::ProcessStart {
+            ts_ms: 1_700_000_000_000,
+            pid: 8888,
+            ppid: 100,
+            session_id: 1,
+            image_nt_path: r"\Device\HarddiskVolume4\Games\PipeTest\Game.exe".into(),
+        }]);
+        let mapper = NtPathMapper::from_pairs([(r"\Device\HarddiskVolume4", "D:")]);
+        serve_single_named_pipe(&cfg, &mut source, mapper, srv_shutdown)
+    });
+
+    // 等待服务端建好 Named Pipe 实例
+    let mut client = None;
+    for _ in 0..40 {
+        match DaemonPipeClient::connect(&pipe_name, "2.0.0-test") {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(_) => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let mut client = client.expect("connect to real SDDL Windows Named Pipe");
+
+    // 服务端必须通过 GetNamedPipeClientProcessId + TokenUser 实测出真实 Windows SID (S-1-5-...)
+    assert!(
+        client.verified_user_sid.starts_with("S-1-5-"),
+        "unexpected verified SID: {}",
+        client.verified_user_sid
+    );
+
+    // 验证心跳与 RSS 上报
+    client.send(&AgentToDaemon::Heartbeat { seq: 42 }).unwrap();
+    let ack = client.read_event().unwrap();
+    assert!(matches!(
+        ack,
+        DaemonToAgent::HeartbeatAck { seq: 42, rss_bytes, .. } if rss_bytes > 0
+    ));
+
+    // 断开客户端 -> 服务端优雅收口
+    shutdown.store(true, Ordering::SeqCst);
+    drop(client);
+    let verified_sid = server_handle
+        .join()
+        .expect("server thread joined")
+        .expect("server exited cleanly");
+    assert!(verified_sid.starts_with("S-1-5-"));
+}

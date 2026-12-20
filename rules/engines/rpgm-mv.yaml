@@ -1,0 +1,27 @@
+id: engine-rpgm-mv
+display_name: RPG Maker MV
+priority: 80
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "www/js/rpg_core.js"
+    - "js/rpg_core.js"
+candidate_scopes:
+  - kind: file
+    id: rpgm-mv-www-save
+    root: "<gameRoot>/www/save"
+    policy: include_globs
+    include:
+      - "*.rpgsave"
+    exclude:
+      - "**/*.bak"
+      - "**/*.tmp"
+  - kind: file
+    id: rpgm-mv-root-save
+    root: "<gameRoot>/save"
+    policy: include_globs
+    include:
+      - "*.rpgsave"
+    exclude:
+      - "**/*.bak"
+      - "**/*.tmp"

@@ -1,0 +1,31 @@
+id: engine-godot
+display_name: Godot
+priority: 75
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "project.godot"
+    - "override.cfg"
+    - "*.pck"
+extractors:
+  - type: godot_project_config
+    source_glob: "project.godot"
+    name_var: app_name
+    custom_dir_var: custom_user_dir
+candidate_scopes:
+  - kind: file
+    id: godot-custom-dir
+    root: "<winAppData>/${custom_user_dir}"
+    policy: whole_subtree
+    exclude:
+      - "**/logs/**"
+      - "**/shader_cache/**"
+      - "**/*.log"
+  - kind: file
+    id: godot-appdata
+    root: "<winAppData>/Godot/app_userdata/${app_name}"
+    policy: whole_subtree
+    exclude:
+      - "**/logs/**"
+      - "**/shader_cache/**"
+      - "**/*.log"

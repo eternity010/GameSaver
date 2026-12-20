@@ -1,0 +1,235 @@
+use gamesaver_ipc_proto::{
+    FileSemanticOp, NormalizedFileEvent, NormalizedRegistryEvent, RegistrySemanticOp,
+};
+use gamesaver_rule_engine::{
+    score_learning_session, CandidateVerdict, DefaultPathResolver, FileScopePolicy,
+    LearningTraceSession, MachinePathContext, PathVar, ScopeRule, SteamIdConfig,
+};
+use std::fs;
+use tempfile::TempDir;
+
+fn test_resolver(tmp: &TempDir) -> DefaultPathResolver {
+    let ctx = MachinePathContext::default()
+        .with_root(PathVar::WinAppData, tmp.path().join("AppData/Roaming"))
+        .with_root(PathVar::WinLocalAppData, tmp.path().join("AppData/Local"))
+        .with_root(
+            PathVar::WinLocalAppDataLow,
+            tmp.path().join("AppData/LocalLow"),
+        )
+        .with_root(PathVar::WinDocuments, tmp.path().join("Documents"))
+        .with_root(PathVar::SteamUserData, tmp.path().join("Steam/userdata"))
+        .with_steam_ids(SteamIdConfig {
+            primary_steam3_id: Some("12345678".to_string()),
+            primary_steam64_id: Some("76561197972611406".to_string()),
+            emulator_fallback_ids: vec![],
+        });
+    DefaultPathResolver::new(ctx)
+}
+
+#[test]
+fn l3_scoring_separates_boot_noise_shaders_logs_from_real_saves_and_registry() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_root = tmp.path().join("Games/MysteryRPG");
+    let save_dir = tmp.path().join("AppData/Roaming/MysteryStudio/MysteryRPG/Saves");
+    let shader_dir = tmp.path().join("AppData/Local/MysteryStudio/MysteryRPG/ShaderCache");
+    let log_dir = tmp.path().join("AppData/Roaming/MysteryStudio/MysteryRPG");
+    fs::create_dir_all(&game_root).unwrap();
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::create_dir_all(&shader_dir).unwrap();
+    fs::create_dir_all(&log_dir).unwrap();
+
+    // 真实文件落盘，测试 512B 魔数探针与 0 字节否决
+    let real_save = save_dir.join("slot01.sav");
+    fs::write(&real_save, br#"{"chapter":4,"hp":120,"inventory":["sword"]}"#).unwrap();
+
+    let dxbc_shader = log_dir.join("pipeline_cache.bin");
+    fs::write(&dxbc_shader, b"DXBC\x01\x02\x03\x04shader-bytecode").unwrap();
+
+    let empty_lock = save_dir.join("empty.dat");
+    fs::write(&empty_lock, b"").unwrap();
+
+    let debug_txt = log_dir.join("debug_output.txt");
+    fs::write(&debug_txt, b"[INFO] boot ok\n").unwrap();
+
+    let boot_only_cfg = log_dir.join("settings.ini");
+    fs::write(&boot_only_cfg, b"vsync=1\n").unwrap();
+
+    let t0 = 1_700_000_000_000i64;
+    // 会话总长 180 秒 -> t_warm = t0 + 45s
+    let t_end = t0 + 180_000;
+
+    let session = LearningTraceSession {
+        game_id: "mystery-rpg".to_string(),
+        install_root: game_root,
+        started_at_ms: t0,
+        ended_at_ms: t_end,
+        prior_hint_roots: vec!["<winAppData>/MysteryStudio/MysteryRPG".to_string()],
+        file_events: vec![
+            // 启动噪音：ShaderCache 目录、DXBC 魔数、0 字节空文件、debug_output.txt、仅启动期 settings.ini
+            NormalizedFileEvent {
+                ts_ms: t0 + 2_000,
+                pid: 100,
+                dos_path: shader_dir.join("pso.cache").to_string_lossy().into_owned(),
+                op: FileSemanticOp::CreateAndWrite,
+                write_bytes: 512_000,
+                was_read_before_write: false,
+            },
+            NormalizedFileEvent {
+                ts_ms: t0 + 5_000,
+                pid: 100,
+                dos_path: dxbc_shader.to_string_lossy().into_owned(),
+                op: FileSemanticOp::CreateAndWrite,
+                write_bytes: 4096,
+                was_read_before_write: false,
+            },
+            NormalizedFileEvent {
+                ts_ms: t0 + 6_000,
+                pid: 100,
+                dos_path: empty_lock.to_string_lossy().into_owned(),
+                op: FileSemanticOp::CreateAndWrite,
+                write_bytes: 0,
+                was_read_before_write: false,
+            },
+            NormalizedFileEvent {
+                ts_ms: t0 + 8_000,
+                pid: 100,
+                dos_path: debug_txt.to_string_lossy().into_owned(),
+                op: FileSemanticOp::ModifyInPlace,
+                write_bytes: 256,
+                was_read_before_write: false,
+            },
+            NormalizedFileEvent {
+                ts_ms: t0 + 10_000,
+                pid: 100,
+                dos_path: boot_only_cfg.to_string_lossy().into_owned(),
+                op: FileSemanticOp::CreateAndWrite,
+                write_bytes: 64,
+                was_read_before_write: false,
+            },
+            // 真正存档：稳定期 2 次间隔 > 15s 的原子替换保存 + 退出前 3s 自动落盘
+            NormalizedFileEvent {
+                ts_ms: t0 + 70_000,
+                pid: 100,
+                dos_path: real_save.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 1024,
+                was_read_before_write: true,
+            },
+            NormalizedFileEvent {
+                ts_ms: t_end - 3_000,
+                pid: 100,
+                dos_path: real_save.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 1088,
+                was_read_before_write: true,
+            },
+        ],
+        registry_events: vec![
+            // 纯分辨率键（应降级 ConfigOnly）
+            NormalizedRegistryEvent {
+                ts_ms: t0 + 3_000,
+                pid: 100,
+                template_key_path: "<hkcu>\\Software\\MysteryStudio\\DisplayOnly".to_string(),
+                value_name: "Screenmanager Resolution Width".to_string(),
+                value_type: 4,
+                data_len: 4,
+                op: RegistrySemanticOp::SetValue,
+            },
+            // 游戏进度注册表键（应确认为 ConfirmedSave）
+            NormalizedRegistryEvent {
+                ts_ms: t0 + 90_000,
+                pid: 100,
+                template_key_path: "<hkcu>\\Software\\MysteryStudio\\MysteryRPG".to_string(),
+                value_name: "UnlockedChapters".to_string(),
+                value_type: 4,
+                data_len: 4,
+                op: RegistrySemanticOp::SetValue,
+            },
+        ],
+    };
+
+    let proposal = score_learning_session(&session, &resolver);
+    assert!(proposal.overall_confidence >= 85);
+    assert!(proposal.filtered_noise_count >= 4);
+    assert!(proposal.shared_root_downgrades.is_empty());
+
+    // 精确验证只生成了 1 个专属文件范围 + 1 个进度注册表范围
+    assert_eq!(proposal.suggested_rule.scopes.len(), 2);
+    assert!(proposal.suggested_rule.scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f)
+            if f.root == "<winAppData>/MysteryStudio/MysteryRPG/Saves"
+            && f.policy == FileScopePolicy::WholeSubtree
+    )));
+    assert!(proposal.suggested_rule.scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::Registry(r) if r.root == "<hkcu>\\Software\\MysteryStudio\\MysteryRPG"
+    )));
+
+    // 验证纯分辨率注册表被归类为 ConfigOnly
+    let disp = proposal
+        .registry_evaluations
+        .iter()
+        .find(|r| r.template_key_path.ends_with("DisplayOnly"))
+        .unwrap();
+    assert_eq!(disp.verdict, CandidateVerdict::ConfigOnly);
+}
+
+#[test]
+fn shared_root_guard_forces_explicit_files_for_scattered_top_level_saves() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_root = tmp.path().join("Games/FlatIndie");
+    let my_games = tmp.path().join("Documents/My Games");
+    fs::create_dir_all(&game_root).unwrap();
+    fs::create_dir_all(&my_games).unwrap();
+
+    let scattered_root_save = game_root.join("save01.sav");
+    let scattered_my_games_save = my_games.join("flat_progress.sav");
+    fs::write(&scattered_root_save, b"{\"level\":3}").unwrap();
+    fs::write(&scattered_my_games_save, b"{\"score\":999}").unwrap();
+
+    let t0 = 1_700_000_000_000i64;
+    let session = LearningTraceSession {
+        game_id: "flat-indie".to_string(),
+        install_root: game_root,
+        started_at_ms: t0,
+        ended_at_ms: t0 + 120_000,
+        prior_hint_roots: vec![],
+        file_events: vec![
+            NormalizedFileEvent {
+                ts_ms: t0 + 60_000,
+                pid: 200,
+                dos_path: scattered_root_save.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 128,
+                was_read_before_write: true,
+            },
+            NormalizedFileEvent {
+                ts_ms: t0 + 80_000,
+                pid: 200,
+                dos_path: scattered_my_games_save.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 128,
+                was_read_before_write: true,
+            },
+        ],
+        registry_events: vec![],
+    };
+
+    let proposal = score_learning_session(&session, &resolver);
+    assert_eq!(proposal.shared_root_downgrades.len(), 2);
+    assert!(proposal.overall_confidence <= 84);
+
+    // 两个共享根都必须被强制降级为 ExplicitFiles，绝不能 WholeSubtree 递归整个游戏根或 My Games
+    for scope in &proposal.suggested_rule.scopes {
+        match scope {
+            ScopeRule::File(f) => {
+                assert_eq!(f.policy, FileScopePolicy::ExplicitFiles);
+                assert_eq!(f.include.len(), 1);
+            }
+            _ => panic!("unexpected registry scope"),
+        }
+    }
+}

@@ -1,0 +1,39 @@
+id: engine-unity
+display_name: Unity
+priority: 75
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "*_Data/globalgamemanagers"
+    - "*_Data/data.unity3d"
+    - "UnityPlayer.dll"
+extractors:
+  - type: unity_global_game_managers
+    source_glob: "*_Data/globalgamemanagers"
+    company_var: company_name
+    product_var: product_name
+candidate_scopes:
+  - kind: file
+    id: unity-locallow
+    root: "<winLocalAppDataLow>/${company_name}/${product_name}"
+    policy: whole_subtree
+    exclude:
+      - "**/Unity/**"
+      - "**/il2cpp/**"
+      - "**/Crashpad/**"
+      - "**/Analytics/**"
+      - "**/Logs/**"
+      - "**/Player.log"
+      - "**/Player-prev.log"
+      - "**/output_log.txt"
+      - "**/*.log"
+      - "**/*.dmp"
+  - kind: registry
+    id: unity-player-prefs
+    root: "<hkcu>\\Software\\${company_name}\\${product_name}"
+    exclude_values:
+      - "Screenmanager *"
+      - "UnitySelectMonitor*"
+      - "unity.cloud_userid*"
+      - "unity.player_session_*"
+      - "UnityGraphicsQuality*"

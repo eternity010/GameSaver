@@ -33,6 +33,7 @@
 | **ADR-005** | 运行中保护与迁移 | **退出主提交 + ETW 驱动游戏中无锁静默热快照（`autosave`）+ 跨机/跨账号 `<steamId>` 变量重映射** | 防长局闪退丢进度；无 VSS 重度复杂度；换机/换号/正版与模拟层无缝互通 |
 | **ADR-006** | 云同步与冲突模型 | **Apache OpenDAL 多云后端 + 百度网盘适配器 + Packfile 块级增量 + 可选客户端 E2E 加密 + Git 式 DAG 分叉冲突模型** | 块级省流且抗网盘高频限速/风控；多机并发永不静默覆写，自动保留分叉分支 |
 | **ADR-007** | 本体与存档关系 | **彻底解耦**：默认零拷贝引用原路径秒级纳管；便携游戏本体打包与云游戏库降级为独立可选扩展模块 | 接入 50 GB 游戏耗时从分钟级降至毫秒级，不与 Steam/Epic 安装目录冲突 |
+| **ADR-008** | 前端技术栈与信息架构 | **Tauri 2 + Vue 3 + TypeScript + Pinia + Tailwind CSS v4 + Reka UI**：延续 Steam/Playnite 式暗色游戏库视觉气质，彻底推倒重做信息架构（零阻断秒接入 + 多周目分支时间线 + 实时守护脉动 + Git 双分支冲突卡 + 可选本体插件页） | 无头原语（Portal/碰撞检测）根治弹层裁切与样式串扰；Pinia 彻底消灭巨型单文件状态同步负担 |
 
 ---
 
@@ -545,4 +546,10 @@ pub trait RemoteStorage: Send + Sync {
 | **Phase 1：无头核心引擎（Core & Vault）** | `rule-engine`（L0 Ludusavi Manifest + L1 声明式引擎插件）+ `save-vault`（SQLite WAL + Hybrid CAS + 注册表快照 + 多分支原子恢复） | CLI 可零拷贝扫描本机 Steam/本地游戏，1 秒命中已知游戏规则，完成文件 + 注册表快照、多分支切换与原子回滚 |
 | **Phase 2：内核遥测与智能学习（Daemon & ETW）** | `etw-sensor` + `gamesaver-daemon`（Windows Service + ACL Named Pipe）+ L3 纯确定性行为打分 + 游戏中无锁热快照 | 普通权限客户端实现脱离平台自动感知游戏起止；未知游戏首次游玩后自动剥离启动噪音并产出 Ludusavi 兼容规则；运行中 5s 防抖热备生效 |
 | **Phase 3：多云同步与冲突治理（Sync & E2E）** | `sync-engine`（OpenDAL + 百度适配器 + Packfile 增量 + E2E 加密 + DAG 分叉冲突 + `<steamId>` 重映射） | 跨两台测试机/双目录完成块级增量同步、加密落盘验证、离线双机分叉保留双分支与一键抉择 |
-| **Phase 4：桌面客户端与可选本体扩展（App & Ext）** | 普通权限 Tauri 桌面 UI（时间线/分支视图/增量规则卡片）+ NSIS 服务安装器 + `body-archive-ext` 可选本体模块 | 完整安装包一次注册 Service，零 UAC 弹窗日常使用；可选开启便携游戏本体打包上云 |
+| **Phase 4：桌面客户端与可选本体扩展（App & Ext）** | 普通权限 Tauri 2 + Vue 3 + Pinia + Tailwind v4 + Reka UI 桌面端（多周目时间线/分支 Diff/实时守护/零阻断规则确认卡/Git 冲突对比卡）+ NSIS 服务安装器 + `body-archive-ext` 可选本体模块 | 完整安装包一次注册 Service，零 UAC 弹窗日常使用；可选开启便携游戏本体打包上云 |
+
+### 9.1 配套子系统接口规格文档
+- [Phase 1 规格：rule-engine & save-vault](./specs/phase1-rule-and-vault-spec.md)
+- [Phase 2 规格：ipc-proto、etw-sensor、daemon、L3 打分与 session-runtime](./specs/phase2-daemon-etw-scoring-spec.md)
+- [Phase 3 规格：sync-engine（多后端、Packfile、E2E 加密与 DAG 冲突）](./specs/phase3-sync-packfile-crypto-spec.md)
+- [Phase 4 规格：桌面前端架构、交互原型与前后端 IPC 契约](./specs/phase4-frontend-ui-spec.md)

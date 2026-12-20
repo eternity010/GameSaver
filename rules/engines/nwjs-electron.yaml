@@ -1,0 +1,47 @@
+id: engine-nwjs-electron
+display_name: NW.js / Electron
+priority: 65
+direct_activate_if_exists: true
+detect:
+  all_glob:
+    - "package.json"
+  any_glob:
+    - "nw.dll"
+    - "nw_elf.dll"
+    - "resources/app.asar"
+    - "resources/app/package.json"
+extractors:
+  - type: json_pointer
+    source_glob: "package.json"
+    pointer: "/name"
+    output: pkg_name
+candidate_scopes:
+  - kind: file
+    id: nwjs-localappdata
+    root: "<winLocalAppData>/${pkg_name}/User Data/Default"
+    policy: include_globs
+    include:
+      - "Local Storage/**"
+      - "IndexedDB/**"
+    exclude:
+      - "**/GPUCache/**"
+      - "**/Code Cache/**"
+      - "**/Cache/**"
+      - "**/Crashpad/**"
+      - "**/*.log"
+  - kind: file
+    id: electron-appdata
+    root: "<winAppData>/${pkg_name}"
+    policy: include_globs
+    include:
+      - "Local Storage/**"
+      - "IndexedDB/**"
+      - "save/**"
+      - "saves/**"
+    exclude:
+      - "**/GPUCache/**"
+      - "**/Code Cache/**"
+      - "**/DawnCache/**"
+      - "**/Cache/**"
+      - "**/Crashpad/**"
+      - "**/*.log"

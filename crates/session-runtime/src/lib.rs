@@ -1,0 +1,16 @@
+pub mod error;
+pub mod lock_check;
+pub mod orchestrator;
+#[cfg(windows)]
+pub mod pipe_client;
+
+pub use error::SessionError;
+pub use lock_check::{
+    find_locking_processes, probe_file_readable_non_exclusive, FileLockProbe, LockingProcessInfo,
+};
+pub use orchestrator::{
+    ActiveSessionView, ExitRetryConfig, HotSnapshotConfig, LaunchOptions, LaunchOutcome,
+    SessionNotification, SessionOrchestrator,
+};
+#[cfg(windows)]
+pub use pipe_client::DaemonPipeClient;

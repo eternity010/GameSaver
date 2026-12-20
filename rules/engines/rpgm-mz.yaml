@@ -1,0 +1,19 @@
+id: engine-rpgm-mz
+display_name: RPG Maker MZ
+priority: 82
+direct_activate_if_exists: true
+detect:
+  all_glob:
+    - "js/rmmz_core.js"
+candidate_scopes:
+  - kind: file
+    id: rpgm-mz-saves
+    root: "<gameRoot>/save"
+    policy: include_globs
+    include:
+      - "*.rmmzsave"
+      - "global.rmmzsave"
+      - "config.rmmzsave"
+    exclude:
+      - "**/*.bak"
+      - "**/*.tmp"

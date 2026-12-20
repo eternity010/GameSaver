@@ -1,0 +1,23 @@
+[package]
+name = "gamesaver-session-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gamesaver-ipc-proto = { path = "../ipc-proto" }
+gamesaver-rule-engine = { path = "../rule-engine" }
+gamesaver-save-vault = { path = "../save-vault" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+gamesaver-daemon = { path = "../daemon" }
+gamesaver-etw-sensor = { path = "../etw-sensor" }
+tempfile.workspace = true

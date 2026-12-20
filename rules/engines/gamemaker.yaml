@@ -1,0 +1,20 @@
+id: engine-gamemaker
+display_name: GameMaker
+priority: 72
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "data.win"
+    - "game.unx"
+extractors:
+  - type: dir_name
+    output: game_dir_name
+candidate_scopes:
+  - kind: file
+    id: gamemaker-localappdata
+    root: "<winLocalAppData>/${game_dir_name}"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.dmp"
+      - "**/*.tmp"

@@ -1,0 +1,27 @@
+id: engine-renpy
+display_name: Ren'Py
+priority: 80
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "renpy/__init__.py"
+    - "renpy/common/**"
+extractors:
+  - type: dir_name
+    output: game_dir_name
+candidate_scopes:
+  - kind: file
+    id: renpy-local-saves
+    root: "<gameRoot>/game/saves"
+    policy: whole_subtree
+    exclude:
+      - "**/navigation.json"
+      - "**/*.log"
+      - "**/*.tmp"
+  - kind: file
+    id: renpy-appdata-saves
+    root: "<winAppData>/RenPy/${game_dir_name}"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"

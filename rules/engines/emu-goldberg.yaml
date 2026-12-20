@@ -1,0 +1,38 @@
+id: emu-goldberg
+display_name: Goldberg Steam Emulator
+priority: 92
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "steam_settings/steam_appid.txt"
+    - "steam_settings/force_account_name.txt"
+    - "steam_settings/local_save.txt"
+extractors:
+  - type: text_trim
+    source_glob: "steam_settings/steam_appid.txt"
+    output: app_id
+  - type: text_trim
+    source_glob: "steam_settings/local_save.txt"
+    output: local_save_rel
+candidate_scopes:
+  - kind: file
+    id: goldberg-local-save
+    root: "<gameRoot>/${local_save_rel}"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"
+  - kind: file
+    id: goldberg-gse-saves
+    root: "<winAppData>/GSE Saves/${app_id}/remote"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"
+  - kind: file
+    id: goldberg-legacy-saves
+    root: "<winAppData>/Goldberg SteamEmu Saves/${app_id}/remote"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"

@@ -1,0 +1,16 @@
+[package]
+name = "gamesaver-etw-sensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+gamesaver-ipc-proto = { path = "../ipc-proto" }
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ferrisetw.workspace = true
+windows-sys.workspace = true

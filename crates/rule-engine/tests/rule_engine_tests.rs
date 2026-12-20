@@ -1,0 +1,497 @@
+use gamesaver_rule_engine::{
+    discover_games_in_dir, match_manifest, CompiledManifestIndex, DefaultPathResolver,
+    EnginePluginRegistry, FetchedManifest, FileManifestRepository, GameProbeInput, LudusaviCodec,
+    MachinePathContext, ManifestFetcher, ManifestMatchQuery, ManifestRefreshStatus, PathResolver,
+    PathVar, PlatformSource, RecognitionEngine, RecognitionTier, RuleEngineError, ScopeRule,
+    SteamIdConfig,
+};
+use std::fs;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn test_resolver(root: &TempDir) -> Arc<DefaultPathResolver> {
+    let ctx = MachinePathContext::default()
+        .with_root(PathVar::WinAppData, root.path().join("AppData/Roaming"))
+        .with_root(PathVar::WinLocalAppData, root.path().join("AppData/Local"))
+        .with_root(
+            PathVar::WinLocalAppDataLow,
+            root.path().join("AppData/LocalLow"),
+        )
+        .with_root(PathVar::WinDocuments, root.path().join("Documents"))
+        .with_root(
+            PathVar::WinPublicDocuments,
+            root.path().join("Public/Documents"),
+        )
+        .with_root(PathVar::WinSavedGames, root.path().join("SavedGames"))
+        .with_root(PathVar::WinProgramData, root.path().join("ProgramData"))
+        .with_root(PathVar::SteamUserData, root.path().join("Steam/userdata"))
+        .with_steam_ids(SteamIdConfig {
+            primary_steam3_id: Some("12345678".to_string()),
+            primary_steam64_id: Some("76561197972611406".to_string()),
+            emulator_fallback_ids: vec!["76561197960287930".to_string()],
+        });
+    Arc::new(DefaultPathResolver::new(ctx))
+}
+
+#[test]
+fn path_resolver_expands_variables_canonicalizes_and_enforces_safety_guards() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_root = tmp.path().join("Games/EldenRing");
+    fs::create_dir_all(&game_root).unwrap();
+
+    // 1. <steamId> 默认按 primary_steam64_id 展开，override 优先级更高
+    let resolved = resolver
+        .resolve_file_template("<winAppData>/EldenRing/<steamId>", &game_root, None)
+        .unwrap();
+    assert_eq!(
+        resolved.resolved_steam_id.as_deref(),
+        Some("76561197972611406")
+    );
+    assert!(resolved
+        .canonical_root
+        .ends_with("AppData/Roaming/EldenRing/76561197972611406"));
+
+    let overridden = resolver
+        .resolve_file_template(
+            "<winAppData>/EldenRing/<steamId>",
+            &game_root,
+            Some("76561197960287930"),
+        )
+        .unwrap();
+    assert_eq!(
+        overridden.resolved_steam_id.as_deref(),
+        Some("76561197960287930")
+    );
+
+    // 2. 反向归一化：最长前缀优先（LocalLow 不被 Local 抢占）且自动抽象 SteamUserData 下数字账号目录
+    let low_dir = tmp.path().join("AppData/LocalLow/Team Cherry/Hollow Knight");
+    let tpl_low = resolver.canonicalize_to_template(&low_dir, &game_root);
+    assert_eq!(
+        tpl_low.template,
+        "<winLocalAppDataLow>/Team Cherry/Hollow Knight"
+    );
+
+    let steam_ud = tmp.path().join("Steam/userdata/98765432/367520/remote");
+    let tpl_ud = resolver.canonicalize_to_template(&steam_ud, &game_root);
+    assert_eq!(tpl_ud.template, "<steamUserData>/<steamId>/367520/remote");
+    assert_eq!(tpl_ud.detected_steam_id.as_deref(), Some("98765432"));
+
+    // 3. 路径遍历与注册表安全护栏
+    assert!(matches!(
+        resolver.resolve_file_template("<gameRoot>/../../Windows/System32", &game_root, None),
+        Err(RuleEngineError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        resolver.resolve_registry_template("HKEY_LOCAL_MACHINE\\Software\\Vendor\\Game"),
+        Err(RuleEngineError::UnsafeRegistryPath { .. })
+    ));
+    assert!(matches!(
+        resolver.resolve_registry_template("<hkcu>\\Software"),
+        Err(RuleEngineError::UnsafeRegistryPath { .. })
+    ));
+    assert!(matches!(
+        resolver.resolve_registry_template("<hkcu>\\Software\\Microsoft\\Windows\\CurrentVersion"),
+        Err(RuleEngineError::UnsafeRegistryPath { .. })
+    ));
+    let valid_reg = resolver
+        .resolve_registry_template("<hkcu>\\Software\\Team Cherry\\Hollow Knight")
+        .unwrap();
+    assert_eq!(valid_reg.subkey, "Software\\Team Cherry\\Hollow Knight");
+}
+
+#[test]
+fn l0_manifest_binary_roundtrip_etag_refresh_and_disambiguation() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+
+    // 1. 内置种子编译 -> binary 往返
+    let seed = CompiledManifestIndex::from_embedded_seed().unwrap();
+    assert!(seed.entry_count() >= 8);
+    let bin = seed.to_binary_bytes().unwrap();
+    let decoded = CompiledManifestIndex::from_binary_bytes(&bin).unwrap();
+    assert_eq!(decoded.entry_count(), seed.entry_count());
+
+    // 2. Steam AppID 精确命中 + Ludusavi YAML 双向导出
+    let game_dir = tmp.path().join("Games/HollowKnight");
+    fs::create_dir_all(&game_dir).unwrap();
+    let hit = match_manifest(
+        &decoded,
+        resolver.as_ref(),
+        &ManifestMatchQuery {
+            game_id: "hollow-knight",
+            install_root: &game_dir,
+            steam_app_id: Some(367520),
+            gog_id: None,
+            candidate_titles: vec![],
+        },
+    )
+    .unwrap()
+    .expect("Hollow Knight should match by Steam AppID");
+    assert_eq!(hit.confidence, 95);
+    assert!(hit
+        .rule
+        .scopes
+        .iter()
+        .any(|s| matches!(s, ScopeRule::File(_))));
+    assert!(hit
+        .rule
+        .scopes
+        .iter()
+        .any(|s| matches!(s, ScopeRule::Registry(_))));
+
+    let exported = LudusaviCodec::to_ludusavi_yaml("Hollow Knight", &hit.rule).unwrap();
+    assert!(exported.contains("<winLocalAppDataLow>/Team Cherry/Hollow Knight"));
+    assert!(exported.contains("HKEY_CURRENT_USER/Software/Team Cherry/Hollow Knight"));
+
+    // 3. ETag 增量更新仓库验证
+    struct MockFetcher {
+        yaml: String,
+    }
+    impl ManifestFetcher for MockFetcher {
+        fn fetch_if_modified(
+            &self,
+            _url: &str,
+            etag: Option<&str>,
+        ) -> Result<FetchedManifest, RuleEngineError> {
+            if etag == Some("etag-v2") {
+                Ok(FetchedManifest::NotModified)
+            } else {
+                Ok(FetchedManifest::Updated {
+                    yaml: self.yaml.clone(),
+                    etag: Some("etag-v2".to_string()),
+                })
+            }
+        }
+    }
+
+    let custom_yaml = r#"
+"Brand New Indie":
+  steam:
+    id: 999888
+  files:
+    "<winAppData>/BrandNewIndie/Saves":
+      tags: [save]
+      when: [{ os: windows }]
+"#;
+    let repo = FileManifestRepository::new(tmp.path().join("cache/manifest.bin"));
+    let fetcher = MockFetcher {
+        yaml: custom_yaml.to_string(),
+    };
+    let st1 = repo
+        .refresh_from_fetcher(&fetcher, "https://example.test/manifest.yaml")
+        .unwrap();
+    assert!(matches!(
+        st1,
+        ManifestRefreshStatus::Updated { entry_count: 1, .. }
+    ));
+    let st2 = repo
+        .refresh_from_fetcher(&fetcher, "https://example.test/manifest.yaml")
+        .unwrap();
+    assert_eq!(st2, ManifestRefreshStatus::UpToDate);
+}
+
+#[test]
+fn l1_yaml_plugins_extract_unity_rpgm_goldberg_and_support_override_dir() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let engine = RecognitionEngine::with_defaults(resolver.clone()).unwrap();
+    assert!(engine.plugins().plugins().len() >= 11);
+
+    // 1. Unity 二进制 globalgamemanagers 提参 -> LocalLow + PlayerPrefs 注册表
+    let unity_dir = tmp.path().join("Games/MyUnityRPG");
+    fs::create_dir_all(unity_dir.join("MyUnityRPG_Data")).unwrap();
+    fs::write(unity_dir.join("MyUnityRPG.exe"), vec![0u8; 4096]).unwrap();
+    let mut ggm = Vec::new();
+    ggm.extend_from_slice(b"header-pad\0\0PlayerSettings\0");
+    // aligned string "PixelForge" (len=10, pad=2)
+    ggm.extend_from_slice(&(10u32.to_le_bytes()));
+    ggm.extend_from_slice(b"PixelForge\0\0");
+    // aligned string "StarQuest" (len=9, pad=3)
+    ggm.extend_from_slice(&(9u32.to_le_bytes()));
+    ggm.extend_from_slice(b"StarQuest\0\0\0");
+    fs::write(unity_dir.join("MyUnityRPG_Data/globalgamemanagers"), &ggm).unwrap();
+    let unity_save_dir = tmp.path().join("AppData/LocalLow/PixelForge/StarQuest");
+    fs::create_dir_all(&unity_save_dir).unwrap();
+
+    let unity_out = engine
+        .probe(&GameProbeInput {
+            game_id: "star-quest".to_string(),
+            install_root: unity_dir,
+            executable_rel: "MyUnityRPG.exe".into(),
+            display_name: Some("StarQuest".to_string()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert_eq!(unity_out.tier, RecognitionTier::L1EnginePlugin);
+    assert!(unity_out.direct_activate);
+    let rule = unity_out.rule.unwrap();
+    assert!(rule.scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winLocalAppDataLow>/PixelForge/StarQuest"
+    )));
+    assert!(rule.scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::Registry(r) if r.root == "<hkcu>\\Software\\PixelForge\\StarQuest"
+    )));
+
+    // 2. RPG Maker MZ 自动命中 <gameRoot>/save/*.rmmzsave
+    let rpgm_dir = tmp.path().join("Games/DungeonMZ");
+    fs::create_dir_all(rpgm_dir.join("js")).unwrap();
+    fs::create_dir_all(rpgm_dir.join("save")).unwrap();
+    fs::write(rpgm_dir.join("Game.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(rpgm_dir.join("js/rmmz_core.js"), b"// rmmz").unwrap();
+    let rpgm_out = engine
+        .probe(&GameProbeInput {
+            game_id: "dungeon-mz".to_string(),
+            install_root: rpgm_dir,
+            executable_rel: "Game.exe".into(),
+            display_name: Some("DungeonMZ".to_string()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert_eq!(rpgm_out.tier, RecognitionTier::L1EnginePlugin);
+    assert!(rpgm_out.direct_activate);
+
+    // 3. Goldberg Steam 模拟层提取 AppID 并定位 GSE Saves
+    let gb_dir = tmp.path().join("Games/UnknownGoldberg");
+    fs::create_dir_all(gb_dir.join("steam_settings")).unwrap();
+    fs::write(gb_dir.join("Play.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(gb_dir.join("steam_settings/steam_appid.txt"), b"7771234\r\n").unwrap();
+    fs::create_dir_all(tmp.path().join("AppData/Roaming/GSE Saves/7771234/remote")).unwrap();
+
+    let gb_out = engine
+        .probe(&GameProbeInput {
+            game_id: "unknown-goldberg".to_string(),
+            install_root: gb_dir,
+            executable_rel: "Play.exe".into(),
+            display_name: Some("UnknownGoldberg".to_string()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert_eq!(gb_out.tier, RecognitionTier::L1EnginePlugin);
+    let gb_rule = gb_out.rule.unwrap();
+    assert!(gb_rule.scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winAppData>/GSE Saves/7771234/remote"
+    )));
+
+    // 4. 外部 YAML 插件覆盖目录可热扩展新引擎
+    let override_dir = tmp.path().join("custom-engines");
+    fs::create_dir_all(&override_dir).unwrap();
+    fs::write(
+        override_dir.join("custom-vn.yaml"),
+        r#"
+id: engine-custom-vn
+display_name: Custom VN Engine
+priority: 99
+direct_activate_if_exists: true
+detect:
+  all_glob: ["custom_vn.arc"]
+candidate_scopes:
+  - kind: file
+    id: custom-vn-saves
+    root: "<gameRoot>/vn_saves"
+    policy: whole_subtree
+"#,
+    )
+    .unwrap();
+    let custom_reg = EnginePluginRegistry::load_with_override_dir(Some(&override_dir)).unwrap();
+    let vn_dir = tmp.path().join("Games/NovelX");
+    fs::create_dir_all(vn_dir.join("vn_saves")).unwrap();
+    fs::write(vn_dir.join("NovelX.exe"), vec![0u8; 2048]).unwrap();
+    fs::write(vn_dir.join("custom_vn.arc"), b"ARC").unwrap();
+    let custom_hit = custom_reg
+        .match_directory("novel-x", &vn_dir, "NovelX.exe".as_ref(), resolver.as_ref())
+        .unwrap()
+        .expect("custom YAML plugin should match");
+    assert_eq!(custom_hit.plugin_id, "engine-custom-vn");
+}
+
+#[test]
+fn zero_copy_discovery_reads_steam_acf_and_filters_crash_handlers() {
+    let tmp = TempDir::new().unwrap();
+    let steamapps = tmp.path().join("SteamLibrary/steamapps");
+    let game_dir = steamapps.join("common/Hollow Knight");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("UnityCrashHandler64.exe"), vec![0u8; 512]).unwrap();
+    fs::write(game_dir.join("unins000.exe"), vec![0u8; 512]).unwrap();
+    fs::write(game_dir.join("hollow_knight.exe"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+    fs::write(
+        steamapps.join("appmanifest_367520.acf"),
+        r#"
+"AppState"
+{
+    "appid"         "367520"
+    "name"          "Hollow Knight"
+    "installdir"    "Hollow Knight"
+}
+"#,
+    )
+    .unwrap();
+
+    let games = discover_games_in_dir(tmp.path().join("SteamLibrary").as_path()).unwrap();
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].display_name, "Hollow Knight");
+    assert_eq!(games[0].platform_source, PlatformSource::Steam);
+    assert_eq!(games[0].platform_app_id.as_deref(), Some("367520"));
+    assert_eq!(games[0].executable_rel.to_string_lossy(), "hollow_knight.exe");
+}
+
+#[test]
+fn l0_disambiguates_duplicate_titles_only_when_disk_presence_is_unique() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let yaml = r#"
+"Echoes":
+  files:
+    "<winAppData>/StudioA/Echoes":
+      tags: [save]
+      when: [{ os: windows }]
+"Echoes!":
+  files:
+    "<winAppData>/StudioB/Echoes":
+      tags: [save]
+      when: [{ os: windows }]
+"#;
+    let index = CompiledManifestIndex::compile_from_ludusavi_yaml(yaml, None).unwrap();
+    let game_dir = tmp.path().join("Games/Echoes");
+    fs::create_dir_all(&game_dir).unwrap();
+
+    // 两条词条归一化标题相同且磁盘均不存在 -> 严禁盲选，返回 None
+    let ambiguous = match_manifest(
+        &index,
+        resolver.as_ref(),
+        &ManifestMatchQuery {
+            game_id: "echoes",
+            install_root: &game_dir,
+            steam_app_id: None,
+            gog_id: None,
+            candidate_titles: vec!["Echoes".to_string()],
+        },
+    )
+    .unwrap();
+    assert!(ambiguous.is_none());
+
+    // 仅 StudioB 在磁盘上真实存在 -> 精确消歧
+    fs::create_dir_all(tmp.path().join("AppData/Roaming/StudioB/Echoes")).unwrap();
+    let disambiguated = match_manifest(
+        &index,
+        resolver.as_ref(),
+        &ManifestMatchQuery {
+            game_id: "echoes",
+            install_root: &game_dir,
+            steam_app_id: None,
+            gog_id: None,
+            candidate_titles: vec!["Echoes".to_string()],
+        },
+    )
+    .unwrap()
+    .expect("should disambiguate to StudioB");
+    assert_eq!(disambiguated.confidence, 88);
+    assert_eq!(disambiguated.matched_title, "Echoes!");
+}
+
+#[test]
+fn l1_extractors_cover_kirikiri_godot_rune_and_nwjs() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let engine = RecognitionEngine::with_defaults(resolver).unwrap();
+
+    // KiriKiri *.cf regex extractor
+    let kk_dir = tmp.path().join("Games/KiriVN");
+    fs::create_dir_all(kk_dir.join("my_saves")).unwrap();
+    fs::write(kk_dir.join("KiriVN.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(kk_dir.join("data.xp3"), b"XP3").unwrap();
+    fs::write(
+        kk_dir.join("KiriVN.cf"),
+        b"datapath=\"$(exepath)/my_saves\"\r\n",
+    )
+    .unwrap();
+    let kk = engine
+        .probe(&GameProbeInput {
+            game_id: "kiri-vn".into(),
+            install_root: kk_dir,
+            executable_rel: "KiriVN.exe".into(),
+            display_name: Some("KiriVN".into()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert_eq!(kk.tier, RecognitionTier::L1EnginePlugin);
+    assert!(kk.rule.unwrap().scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<gameRoot>/my_saves"
+    )));
+
+    // Godot project.godot custom_user_dir extractor
+    let godot_dir = tmp.path().join("Games/GodotIndie");
+    fs::create_dir_all(&godot_dir).unwrap();
+    fs::write(godot_dir.join("GodotIndie.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(
+        godot_dir.join("project.godot"),
+        "[application]\nconfig/name=\"MoonBlade\"\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name=\"MoonStudio/MoonBlade\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(tmp.path().join("AppData/Roaming/MoonStudio/MoonBlade")).unwrap();
+    let gd = engine
+        .probe(&GameProbeInput {
+            game_id: "godot-indie".into(),
+            install_root: godot_dir,
+            executable_rel: "GodotIndie.exe".into(),
+            display_name: Some("MoonBlade".into()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert!(gd.rule.unwrap().scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winAppData>/MoonStudio/MoonBlade"
+    )));
+
+    // RUNE/CODEX steam_emu.ini extractor
+    let rune_dir = tmp.path().join("Games/RuneGame");
+    fs::create_dir_all(&rune_dir).unwrap();
+    fs::write(rune_dir.join("RuneGame.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(rune_dir.join("rune.ini"), "[Settings]\nAppId=554433\n").unwrap();
+    fs::create_dir_all(tmp.path().join("Public/Documents/Steam/RUNE/554433/remote")).unwrap();
+    let rn = engine
+        .probe(&GameProbeInput {
+            game_id: "rune-game".into(),
+            install_root: rune_dir,
+            executable_rel: "RuneGame.exe".into(),
+            display_name: Some("RuneGame".into()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert!(rn.rule.unwrap().scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winPublicDocuments>/Steam/RUNE/554433/remote"
+    )));
+
+    // NW.js package.json json_pointer extractor
+    let nw_dir = tmp.path().join("Games/NwRPG");
+    fs::create_dir_all(&nw_dir).unwrap();
+    fs::write(nw_dir.join("NwRPG.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(nw_dir.join("nw.dll"), b"NW").unwrap();
+    fs::write(nw_dir.join("package.json"), r#"{"name": "nw-chronicle"}"#).unwrap();
+    fs::create_dir_all(tmp.path().join("AppData/Local/nw-chronicle/User Data/Default")).unwrap();
+    let nw = engine
+        .probe(&GameProbeInput {
+            game_id: "nw-rpg".into(),
+            install_root: nw_dir,
+            executable_rel: "NwRPG.exe".into(),
+            display_name: Some("NwRPG".into()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert!(nw.rule.unwrap().scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winLocalAppData>/nw-chronicle/User Data/Default"
+    )));
+}

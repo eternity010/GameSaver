@@ -1,0 +1,46 @@
+id: emu-rune-codex
+display_name: RUNE / CODEX / TENOKE / OnlineFix Steam Emu
+priority: 90
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "steam_emu.ini"
+    - "rune.ini"
+    - "tenoke.ini"
+    - "OnlineFix.ini"
+extractors:
+  - type: ini_key
+    source_glob: "steam_emu.ini"
+    key: AppId
+    output: app_id
+  - type: ini_key
+    source_glob: "rune.ini"
+    key: AppId
+    output: app_id
+  - type: ini_key
+    source_glob: "tenoke.ini"
+    key: id
+    output: app_id
+  - type: ini_key
+    source_glob: "OnlineFix.ini"
+    key: RealAppId
+    output: app_id
+candidate_scopes:
+  - kind: file
+    id: public-docs-steam-codex
+    root: "<winPublicDocuments>/Steam/CODEX/${app_id}/remote"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+  - kind: file
+    id: public-docs-steam-rune
+    root: "<winPublicDocuments>/Steam/RUNE/${app_id}/remote"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+  - kind: file
+    id: public-docs-onlinefix
+    root: "<winPublicDocuments>/OnlineFix/${app_id}/Saves"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"

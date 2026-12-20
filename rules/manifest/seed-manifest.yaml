@@ -1,0 +1,108 @@
+# Curated seed subset in exact Ludusavi manifest.yaml format.
+# Full upstream manifest (20,000+ games) can be imported at runtime via ManifestRepository.
+"Hollow Knight":
+  steam:
+    id: 367520
+  gog:
+    id: 1308320804
+  files:
+    "<winLocalAppDataLow>/Team Cherry/Hollow Knight/*.dat":
+      tags:
+        - save
+      when:
+        - os: windows
+    "<winLocalAppDataLow>/Team Cherry/Hollow Knight/*.dat.bak*":
+      tags:
+        - save
+      when:
+        - os: windows
+  registry:
+    "HKEY_CURRENT_USER/Software/Team Cherry/Hollow Knight":
+      tags:
+        - config
+      when:
+        - os: windows
+
+"ELDEN RING":
+  steam:
+    id: 1245620
+  files:
+    "<winAppData>/EldenRing/<storeUserId>/*.sl2":
+      tags:
+        - save
+      when:
+        - os: windows
+    "<winAppData>/EldenRing/<storeUserId>/*.sl2.bak":
+      tags:
+        - save
+      when:
+        - os: windows
+
+"Celeste":
+  steam:
+    id: 504230
+  files:
+    "<base>/Saves":
+      tags:
+        - save
+      when:
+        - os: windows
+
+"Hades":
+  steam:
+    id: 1145360
+  files:
+    "<winDocuments>/Saved Games/Hades":
+      tags:
+        - save
+      when:
+        - os: windows
+
+"Stardew Valley":
+  steam:
+    id: 413150
+  gog:
+    id: 1453375253
+  files:
+    "<winAppData>/StardewValley/Saves":
+      tags:
+        - save
+      when:
+        - os: windows
+
+"Slay the Spire":
+  steam:
+    id: 646570
+  files:
+    "<base>/preferences":
+      tags:
+        - save
+      when:
+        - os: windows
+    "<base>/saves":
+      tags:
+        - save
+      when:
+        - os: windows
+
+"Sekiro: Shadows Die Twice":
+  steam:
+    id: 814380
+  files:
+    "<winAppData>/Sekiro/<storeUserId>":
+      tags:
+        - save
+      when:
+        - os: windows
+
+"Cyberpunk 2077":
+  steam:
+    id: 1091500
+  gog:
+    id: 1423049311
+  files:
+    "<home>/Saved Games/CD Projekt Red/Cyberpunk 2077":
+      tags:
+        - save
+      when:
+        - os: windows

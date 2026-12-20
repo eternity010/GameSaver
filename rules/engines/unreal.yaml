@@ -1,0 +1,27 @@
+id: engine-unreal
+display_name: Unreal Engine
+priority: 75
+direct_activate_if_exists: true
+detect:
+  any_glob:
+    - "Engine/Binaries/Win64/**"
+    - "*/Binaries/Win64/*-Win64-Shipping.exe"
+    - "*/Content/Paks/*.pak"
+extractors:
+  - type: dir_name
+    output: game_dir_name
+candidate_scopes:
+  - kind: file
+    id: ue-portable-saves
+    root: "<gameRoot>/${game_dir_name}/Saved/SaveGames"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"
+  - kind: file
+    id: ue-local-saves
+    root: "<winLocalAppData>/${game_dir_name}/Saved/SaveGames"
+    policy: whole_subtree
+    exclude:
+      - "**/*.log"
+      - "**/*.tmp"

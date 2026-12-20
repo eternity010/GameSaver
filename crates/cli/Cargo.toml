@@ -1,0 +1,19 @@
+[package]
+name = "gamesaver-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gamesaver-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+gamesaver-rule-engine = { path = "../rule-engine" }
+gamesaver-save-vault = { path = "../save-vault" }
+serde_json.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
