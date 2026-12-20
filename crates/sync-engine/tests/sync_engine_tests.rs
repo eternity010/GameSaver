@@ -524,6 +524,7 @@ async fn baidu_netdisk_adapter_real_http_mock_handles_31034_rate_limit_and_encry
             pan_api_base: base_url.clone(),
             pcs_api_base: base_url.clone(),
             rate_limit_retry_ms: vec![10, 20, 40],
+            ..BaiduAdapterConfig::default()
         })
         .unwrap(),
     );
@@ -534,6 +535,7 @@ async fn baidu_netdisk_adapter_real_http_mock_handles_31034_rate_limit_and_encry
             pan_api_base: base_url.clone(),
             pcs_api_base: base_url,
             rate_limit_retry_ms: vec![10, 20, 40],
+            ..BaiduAdapterConfig::default()
         })
         .unwrap(),
     );
@@ -906,4 +908,103 @@ fn extract_multipart_file_bytes(headers: &HashMap<String, String>, body: &[u8]) 
         .map(|p| part_header_end + p)
         .unwrap_or(body.len());
     body[part_header_end..end].to_vec()
+}
+
+#[tokio::test]
+async fn baidu_oauth_code_exchange_and_auto_refresh_on_expired_token() {
+    use gamesaver_sync_engine::{
+        build_baidu_authorize_url, exchange_baidu_oauth_code, DEFAULT_BAIDU_REDIRECT_URI,
+    };
+
+    let auth_url = build_baidu_authorize_url("ak-demo", DEFAULT_BAIDU_REDIRECT_URI).unwrap();
+    assert!(auth_url.contains("client_id=ak-demo"));
+    assert!(auth_url.contains("scope=basic%2Cnetdisk"));
+    assert!(auth_url.contains("49173"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_bg = refresh_hits.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rh = refresh_hits_bg.clone();
+            tokio::spawn(async move {
+                let Some((_method, raw_path, _headers, _body)) = read_http_request(&mut sock).await
+                else {
+                    return;
+                };
+                let (path, qs) = raw_path.split_once('?').unwrap_or((raw_path.as_str(), ""));
+                let q = parse_kv_pairs(qs);
+                let json = if path == "/oauth/2.0/token" {
+                    match q.get("grant_type").map(String::as_str) {
+                        Some("authorization_code") => serde_json::json!({
+                            "access_token": "expired-token-1",
+                            "refresh_token": "refresh-tok-1",
+                            "expires_in": 2592000
+                        }),
+                        Some("refresh_token") => {
+                            rh.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({
+                                "access_token": "fresh-token-2",
+                                "refresh_token": "refresh-tok-2",
+                                "expires_in": 2592000
+                            })
+                        }
+                        _ => serde_json::json!({ "error": "invalid_grant" }),
+                    }
+                } else if path == "/rest/2.0/xpan/file" {
+                    if q.get("access_token").map(String::as_str) == Some("expired-token-1") {
+                        serde_json::json!({ "errno": -6 })
+                    } else {
+                        serde_json::json!({ "errno": 0, "list": [] })
+                    }
+                } else {
+                    serde_json::json!({ "errno": -7 })
+                };
+                let body = serde_json::to_vec(&json).unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let tok = exchange_baidu_oauth_code(
+        &format!("{base}/oauth/2.0"),
+        "ak-demo",
+        "sk-demo",
+        "code-xyz",
+        DEFAULT_BAIDU_REDIRECT_URI,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tok.access_token, "expired-token-1");
+    assert_eq!(tok.refresh_token.as_deref(), Some("refresh-tok-1"));
+
+    let baidu = BaiduNetdiskStorage::new(BaiduAdapterConfig {
+        access_token: tok.access_token,
+        remote_root: "/apps/GameSaver/v2".into(),
+        app_key: Some("ak-demo".into()),
+        secret_key: Some("sk-demo".into()),
+        refresh_token: tok.refresh_token,
+        oauth_api_base: format!("{base}/oauth/2.0"),
+        pan_api_base: base.clone(),
+        pcs_api_base: base,
+        rate_limit_retry_ms: vec![10],
+        ..BaiduAdapterConfig::default()
+    })
+    .unwrap();
+
+    // 首次请求返回 errno=-6，适配器应自动走 refresh_token 续期并无感重试成功
+    let entries = baidu.list("").await.unwrap();
+    assert!(entries.is_empty());
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
 }

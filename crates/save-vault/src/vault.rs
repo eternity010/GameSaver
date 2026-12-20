@@ -898,6 +898,18 @@ impl Vault {
         Ok(rows)
     }
 
+    pub fn delete_sync_remote(&self, remote_id: &str) -> Result<(), VaultError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sync_refs WHERE remote_id = ?1", params![remote_id])?;
+        tx.execute(
+            "DELETE FROM sync_remotes WHERE remote_id = ?1",
+            params![remote_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_sync_ref(
         &self,
         remote_id: &str,

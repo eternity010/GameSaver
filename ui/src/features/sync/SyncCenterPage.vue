@@ -1,32 +1,46 @@
 <script setup lang="ts">
-import { Cloud, KeyRound, Lock, LockOpen, Plus, ShieldCheck } from "lucide-vue-next";
-import { ref } from "vue";
+import { KeyRound, Plus } from "lucide-vue-next";
+import { ref, watch } from "vue";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage } from "../../utils/format";
+import BaiduOAuthFields, { type BaiduAuthState } from "./BaiduOAuthFields.vue";
+import RemoteListSection from "./RemoteListSection.vue";
 
 const sync = useSyncStore();
 const toast = useToastStore();
 
-type DriverChoice = "webdav" | "s3" | "fs" | "baidu";
-const driver = ref<DriverChoice>("webdav");
+type DriverChoice = "baidu" | "webdav" | "s3" | "fs";
+const driver = ref<DriverChoice>("baidu");
 const name = ref("");
-const e2eEnabled = ref(true);
+const e2eEnabled = ref(false);
 
 const endpoint = ref("");
-const root = ref("/GameSaverV2");
+const root = ref("/apps/GameSaver/v2");
 const username = ref("");
 const password = ref("");
 const bucket = ref("");
 const region = ref("auto");
 const accessKeyId = ref("");
 const secretAccessKey = ref("");
-const accessToken = ref("");
+const baiduAuth = ref<BaiduAuthState>({
+  appKey: "",
+  secretKey: "",
+  redirectUri: "http://127.0.0.1:49173/baidu/oauth/callback",
+  accessToken: "",
+  refreshToken: null,
+  expiresAtUnix: null,
+});
+
+watch(driver, (next) => {
+  if (next === "baidu" && root.value === "/GameSaverV2") {
+    root.value = "/apps/GameSaver/v2";
+  } else if (next !== "baidu" && root.value === "/apps/GameSaver/v2") {
+    root.value = "/GameSaverV2";
+  }
+});
 
 const saving = ref(false);
-const unlockTargetId = ref<string | null>(null);
-const unlockPassphrase = ref("");
-const unlocking = ref(false);
 
 function buildConfig(): Record<string, unknown> {
   if (driver.value === "fs") {
@@ -64,8 +78,12 @@ function buildConfig(): Record<string, unknown> {
   return {
     kind: "baidu",
     params: {
-      access_token: accessToken.value.trim(),
+      access_token: baiduAuth.value.accessToken.trim(),
       remote_root: root.value.trim() || "/apps/GameSaver/v2",
+      app_key: baiduAuth.value.appKey.trim() || null,
+      secret_key: baiduAuth.value.secretKey.trim() || null,
+      refresh_token: baiduAuth.value.refreshToken,
+      expires_at_unix: baiduAuth.value.expiresAtUnix,
     },
   };
 }
@@ -73,6 +91,10 @@ function buildConfig(): Record<string, unknown> {
 async function handleSaveRemote() {
   if (!name.value.trim()) {
     toast.push("请填写远端名称", "warn");
+    return;
+  }
+  if (driver.value === "baidu" && !baiduAuth.value.accessToken.trim()) {
+    toast.push("请先点击「一键打开浏览器授权百度网盘」获取访问令牌", "warn");
     return;
   }
   saving.value = true;
@@ -84,35 +106,22 @@ async function handleSaveRemote() {
       e2eEnabled: e2eEnabled.value,
       enabled: true,
     });
-    toast.push("远端配置已通过 Windows DPAPI 加密保存", "success");
+    toast.push("远端配置已通过 Windows DPAPI 安全保存", "success");
     name.value = "";
     password.value = "";
     secretAccessKey.value = "";
-    accessToken.value = "";
+    baiduAuth.value = {
+      appKey: "",
+      secretKey: "",
+      redirectUri: "http://127.0.0.1:49173/baidu/oauth/callback",
+      accessToken: "",
+      refreshToken: null,
+      expiresAtUnix: null,
+    };
   } catch (err) {
     toast.push(`保存远端失败：${extractErrorMessage(err)}`, "error");
   } finally {
     saving.value = false;
-  }
-}
-
-async function handleUnlock(remoteId: string) {
-  if (!unlockPassphrase.value) return;
-  unlocking.value = true;
-  try {
-    const res = await sync.unlockE2e(remoteId, unlockPassphrase.value);
-    unlockPassphrase.value = "";
-    unlockTargetId.value = null;
-    toast.push(
-      res.recoveryKey
-        ? "已初始化零知识加密远端，请务必离线抄录下方 32 字节恢复密钥！"
-        : "零知识加密远端已解锁",
-      "success",
-    );
-  } catch (err) {
-    toast.push(`解锁失败：${extractErrorMessage(err)}`, "error");
-  } finally {
-    unlocking.value = false;
   }
 }
 </script>
@@ -121,9 +130,9 @@ async function handleUnlock(remoteId: string) {
   <section class="flex-1 overflow-y-auto p-6">
     <div class="mx-auto max-w-5xl space-y-6">
       <div>
-        <h1 class="text-xl font-semibold text-white">多云同步与零知识加密中心</h1>
+        <h1 class="text-xl font-semibold text-white">云同步中心</h1>
         <p class="mt-1 text-xs text-slate-400">
-          支持 Apache OpenDAL（WebDAV / S3 / R2 / OSS / 本地 NAS）与百度网盘 4 MiB 分片适配器；端到端加密在本地完成 ChaCha20-Poly1305 封包，云端永不可见明文。
+          支持百度网盘（4 MiB 分片 + 自动续期）与 WebDAV / S3 / R2 / 本地 NAS；默认免口令明文直连，也支持按需开启零知识端到端加密。
         </p>
       </div>
 
@@ -153,91 +162,8 @@ async function handleUnlock(remoteId: string) {
         </div>
       </div>
 
-      <!-- 已配置远端列表 -->
-      <div class="space-y-3">
-        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          已配置的云端远端 ({{ sync.remotes.length }})
-        </h2>
-
-        <div
-          v-if="!sync.remotes.length"
-          class="rounded-xl border border-dashed border-slate-800 bg-surface/60 p-8 text-center text-xs text-slate-500"
-        >
-          尚未配置云同步远端，可在下方快速添加 WebDAV / S3 / 本地 NAS / 百度网盘。
-        </div>
-
-        <div v-else class="grid grid-cols-1 gap-3 md:grid-cols-2">
-          <div
-            v-for="r in sync.remotes"
-            :key="r.remoteId"
-            :class="[
-              'rounded-xl border p-4 text-xs transition',
-              sync.selectedRemoteId === r.remoteId
-                ? 'border-brand/70 bg-surface'
-                : 'border-slate-800 bg-surface/70',
-            ]"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                class="flex items-center gap-2 text-left font-semibold text-white cursor-pointer"
-                @click="sync.selectedRemoteId = r.remoteId"
-              >
-                <Cloud :size="15" class="text-live" />
-                {{ r.name }}
-              </button>
-              <span class="rounded bg-elevated px-2 py-0.5 text-[10px] uppercase text-slate-300">
-                {{ r.driver }}
-              </span>
-            </div>
-
-            <div class="mt-3 flex items-center justify-between">
-              <span
-                v-if="r.e2eEnabled && !r.e2eUnlocked"
-                class="inline-flex items-center gap-1 text-warn"
-              >
-                <Lock :size="12" />
-                E2E 锁定（需输入口令解锁）
-              </span>
-              <span v-else-if="r.e2eEnabled" class="inline-flex items-center gap-1 text-guard">
-                <ShieldCheck :size="12" />
-                E2E 端到端加密已解锁
-              </span>
-              <span v-else class="inline-flex items-center gap-1 text-slate-400">
-                <LockOpen :size="12" />
-                明文传输模式
-              </span>
-
-              <button
-                v-if="r.e2eEnabled && !r.e2eUnlocked"
-                type="button"
-                class="rounded-md bg-warn px-2.5 py-1 font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer"
-                @click="unlockTargetId = r.remoteId"
-              >
-                输入口令解锁
-              </button>
-            </div>
-
-            <div v-if="unlockTargetId === r.remoteId" class="mt-3 flex gap-2">
-              <input
-                v-model="unlockPassphrase"
-                type="password"
-                placeholder="输入同步口令 (Argon2id)"
-                class="flex-1 rounded-md border border-slate-700 bg-canvas px-2.5 py-1.5 text-xs text-white focus:border-brand focus:outline-none"
-                @keyup.enter="handleUnlock(r.remoteId)"
-              />
-              <button
-                type="button"
-                :disabled="unlocking"
-                class="rounded-md bg-brand px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
-                @click="handleUnlock(r.remoteId)"
-              >
-                解锁
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
+      <!-- 已配置远端管理区（删除 / 测试连接 / 重置云端标记 / 设为默认） -->
+      <RemoteListSection />
 
       <!-- 添加新远端 -->
       <div class="rounded-xl border border-slate-800 bg-surface p-5">
@@ -251,8 +177,9 @@ async function handleUnlock(remoteId: string) {
             <span class="text-slate-400">远端名称</span>
             <input
               v-model="name"
+              data-testid="remote-name-input"
               type="text"
-              placeholder="例如：家庭 NAS WebDAV / Cloudflare R2"
+              placeholder="例如：我的百度网盘 / 家庭 NAS"
               class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-2 text-white focus:border-brand focus:outline-none"
             />
           </label>
@@ -263,10 +190,10 @@ async function handleUnlock(remoteId: string) {
               v-model="driver"
               class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-2 text-white focus:border-brand focus:outline-none"
             >
+              <option value="baidu">百度网盘 (4 MiB 分片适配器)</option>
               <option value="webdav">WebDAV (坚果云 / Nextcloud / NAS)</option>
               <option value="s3">S3 兼容对象存储 (R2 / MinIO / OSS)</option>
               <option value="fs">本地文件夹 / SMB 共享盘</option>
-              <option value="baidu">百度网盘 (4 MiB 分片适配器)</option>
             </select>
           </label>
 
@@ -285,7 +212,7 @@ async function handleUnlock(remoteId: string) {
             <input
               v-model="root"
               type="text"
-              placeholder="/GameSaverV2 或 D:\NAS\GameSaver"
+              placeholder="/apps/GameSaver/v2 或 D:\NAS\GameSaver"
               class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-2 font-mono text-white focus:border-brand focus:outline-none"
             />
           </label>
@@ -344,20 +271,13 @@ async function handleUnlock(remoteId: string) {
             </label>
           </template>
 
-          <label v-if="driver === 'baidu'" class="space-y-1 md:col-span-2">
-            <span class="text-slate-400">百度网盘 OAuth Access Token</span>
-            <input
-              v-model="accessToken"
-              type="password"
-              class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-2 font-mono text-white focus:border-brand focus:outline-none"
-            />
-          </label>
+          <BaiduOAuthFields v-if="driver === 'baidu'" v-model="baiduAuth" />
         </div>
 
         <div class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 pt-4">
           <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
             <input v-model="e2eEnabled" type="checkbox" class="h-4 w-4 accent-blue-500" />
-            启用零知识端到端加密（Argon2id + ChaCha20-Poly1305，推荐开启）
+            启用零知识端到端加密（可选：云端内容全密文，同步前需输入口令解锁）
           </label>
 
           <button
@@ -366,7 +286,7 @@ async function handleUnlock(remoteId: string) {
             class="rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
             @click="handleSaveRemote"
           >
-            {{ saving ? "加密保存中..." : "加密保存远端" }}
+            {{ saving ? "保存中..." : "保存远端配置" }}
           </button>
         </div>
       </div>

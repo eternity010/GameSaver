@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   DialogClose,
   DialogContent,
@@ -12,8 +13,18 @@ import {
   TabsRoot,
   TabsTrigger,
 } from "reka-ui";
-import { Check, FolderSearch, Loader2, ShieldCheck, Sparkles, X } from "lucide-vue-next";
-import { ref } from "vue";
+import {
+  Check,
+  FileCode,
+  FileDown,
+  FolderOpen,
+  FolderSearch,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from "lucide-vue-next";
+import { ref, watch } from "vue";
 import type { RegisterGameInput, ScannedGamePreview } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
 import { useToastStore } from "../../stores/toast";
@@ -22,6 +33,7 @@ import { extractErrorMessage } from "../../utils/format";
 const library = useLibraryStore();
 const toast = useToastStore();
 
+const activeTab = ref<"scan" | "single">("single");
 const scanPath = ref("");
 const singlePath = ref("");
 const scanning = ref(false);
@@ -29,12 +41,45 @@ const registering = ref(false);
 const results = ref<ScannedGamePreview[]>([]);
 const selectedIds = ref<Set<string>>(new Set());
 
+function applyResults(found: ScannedGamePreview[]) {
+  results.value = found;
+  selectedIds.value = new Set(found.map((r) => r.suggestedGameId));
+}
+
+async function probeDroppedPaths(paths: string[]) {
+  if (!paths.length) return;
+  activeTab.value = "single";
+  if (paths.length === 1) {
+    singlePath.value = paths[0];
+  }
+  scanning.value = true;
+  try {
+    const found = await library.probePaths(paths);
+    applyResults(found);
+    toast.push(`已通过拖放识别到 ${found.length} 款游戏`, "success");
+  } catch (err) {
+    toast.push(`拖放识别失败：${extractErrorMessage(err)}`, "error");
+  } finally {
+    scanning.value = false;
+  }
+}
+
+watch(
+  () => [library.scanDialogOpen, library.pendingDroppedPaths.length] as const,
+  ([isOpen, count]) => {
+    if (isOpen && count > 0) {
+      const paths = library.consumeDroppedPaths();
+      void probeDroppedPaths(paths);
+    }
+  },
+  { immediate: true },
+);
+
 async function runBatchScan() {
   if (!scanPath.value.trim()) return;
   scanning.value = true;
   try {
-    results.value = await library.scanDirectory(scanPath.value.trim());
-    selectedIds.value = new Set(results.value.map((r) => r.suggestedGameId));
+    applyResults(await library.scanDirectory(scanPath.value.trim()));
   } catch (err) {
     toast.push(`扫描失败：${extractErrorMessage(err)}`, "error");
   } finally {
@@ -47,12 +92,54 @@ async function runSingleProbe() {
   scanning.value = true;
   try {
     const preview = await library.probeSingle(singlePath.value.trim());
-    results.value = [preview];
-    selectedIds.value = new Set([preview.suggestedGameId]);
+    applyResults([preview]);
   } catch (err) {
     toast.push(`识别失败：${extractErrorMessage(err)}`, "error");
   } finally {
     scanning.value = false;
+  }
+}
+
+async function pickScanDir() {
+  try {
+    const picked = await open({ directory: true, multiple: false, title: "选择游戏库 / 合集根目录" });
+    if (typeof picked === "string" && picked) {
+      scanPath.value = picked;
+      await runBatchScan();
+    }
+  } catch (err) {
+    toast.push(`打开目录选择器失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function pickSingleExe() {
+  try {
+    const picked = await open({
+      directory: false,
+      multiple: true,
+      title: "选择游戏启动程序 (.exe)",
+      filters: [{ name: "游戏可执行文件", extensions: ["exe"] }],
+    });
+    if (Array.isArray(picked) && picked.length) {
+      await probeDroppedPaths(picked);
+    } else if (typeof picked === "string" && picked) {
+      singlePath.value = picked;
+      await runSingleProbe();
+    }
+  } catch (err) {
+    toast.push(`打开文件选择器失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function pickSingleDir() {
+  try {
+    const picked = await open({ directory: true, multiple: false, title: "选择单个游戏目录" });
+    if (typeof picked === "string" && picked) {
+      singlePath.value = picked;
+      await runSingleProbe();
+    }
+  } catch (err) {
+    toast.push(`打开目录选择器失败：${extractErrorMessage(err)}`, "error");
   }
 }
 
@@ -94,7 +181,7 @@ async function submitRegister() {
     <DialogPortal>
       <DialogOverlay class="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs" />
       <DialogContent
-        class="fixed left-1/2 top-1/2 z-50 flex max-h-[82vh] w-full max-w-2xl -translate-x-1/2 -translate-y-1/2 flex-col rounded-xl border border-slate-700/80 bg-surface shadow-2xl focus:outline-none"
+        class="fixed left-1/2 top-1/2 z-50 flex max-h-[84vh] w-full max-w-2xl -translate-x-1/2 -translate-y-1/2 flex-col rounded-xl border border-slate-700/80 bg-surface shadow-2xl focus:outline-none"
       >
         <div class="flex items-center justify-between border-b border-slate-800 px-5 py-4">
           <div>
@@ -102,7 +189,7 @@ async function submitRegister() {
               零拷贝添加 / 扫描游戏
             </DialogTitle>
             <DialogDescription class="mt-0.5 text-xs text-slate-400">
-              原地索引不复制本体；L0 知识库 / L1 引擎命中即直接受保护，未知游戏首次游玩自动学习。
+              原地索引不复制本体；支持直接拖入 .exe 启动文件或文件夹，L0/L1 命中即直接受保护。
             </DialogDescription>
           </div>
           <DialogClose
@@ -113,21 +200,72 @@ async function submitRegister() {
           </DialogClose>
         </div>
 
-        <TabsRoot default-value="scan" class="flex flex-1 flex-col overflow-hidden p-5">
+        <TabsRoot v-model="activeTab" class="flex flex-1 flex-col overflow-hidden p-5">
           <TabsList class="mb-4 flex gap-1 rounded-lg bg-canvas p-1">
+            <TabsTrigger
+              value="single"
+              class="flex-1 rounded-md px-3 py-1.5 text-xs font-medium text-slate-400 data-[state=active]:bg-elevated data-[state=active]:text-white cursor-pointer"
+            >
+              拖放 / 选择启动文件或单游戏目录
+            </TabsTrigger>
             <TabsTrigger
               value="scan"
               class="flex-1 rounded-md px-3 py-1.5 text-xs font-medium text-slate-400 data-[state=active]:bg-elevated data-[state=active]:text-white cursor-pointer"
             >
               一键扫描游戏库 / 合集目录
             </TabsTrigger>
-            <TabsTrigger
-              value="single"
-              class="flex-1 rounded-md px-3 py-1.5 text-xs font-medium text-slate-400 data-[state=active]:bg-elevated data-[state=active]:text-white cursor-pointer"
-            >
-              单个游戏目录或主程序
-            </TabsTrigger>
           </TabsList>
+
+          <TabsContent value="single" class="space-y-3">
+            <!-- 醒目拖放提示区 + 原生选择按钮 -->
+            <div
+              class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-slate-700 bg-canvas/70 px-4 py-3 text-xs"
+            >
+              <div class="flex items-center gap-2.5 text-slate-300">
+                <FileDown :size="16" class="shrink-0 text-brand" />
+                <span>可直接从资源管理器把游戏 <code class="text-white">.exe</code> 或目录拖入窗口任意位置</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  :disabled="scanning"
+                  class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
+                  @click="pickSingleExe"
+                >
+                  <FileCode :size="12" class="text-live" />
+                  选择 .exe
+                </button>
+                <button
+                  type="button"
+                  :disabled="scanning"
+                  class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
+                  @click="pickSingleDir"
+                >
+                  <FolderOpen :size="12" class="text-amber-300" />
+                  选择目录
+                </button>
+              </div>
+            </div>
+
+            <div class="flex gap-2">
+              <input
+                v-model="singlePath"
+                type="text"
+                placeholder="或粘贴单个游戏目录 / .exe 路径，如 E:\Steam\steamapps\common\Probably Stolen\Probably Stolen.exe"
+                class="flex-1 rounded-lg border border-slate-700 bg-canvas px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-brand focus:outline-none"
+                @keyup.enter="runSingleProbe"
+              />
+              <button
+                type="button"
+                :disabled="scanning"
+                class="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+                @click="runSingleProbe"
+              >
+                <Loader2 v-if="scanning" :size="14" class="animate-spin" />
+                探查
+              </button>
+            </div>
+          </TabsContent>
 
           <TabsContent value="scan" class="space-y-3">
             <div class="flex gap-2">
@@ -141,33 +279,21 @@ async function submitRegister() {
               <button
                 type="button"
                 :disabled="scanning"
+                class="flex items-center gap-1 rounded-lg border border-slate-700 bg-elevated px-3 py-2 text-xs text-slate-200 hover:bg-slate-700 cursor-pointer"
+                @click="pickScanDir"
+              >
+                <FolderOpen :size="14" />
+                浏览
+              </button>
+              <button
+                type="button"
+                :disabled="scanning"
                 class="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
                 @click="runBatchScan"
               >
                 <Loader2 v-if="scanning" :size="14" class="animate-spin" />
                 <FolderSearch v-else :size="14" />
                 扫描
-              </button>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="single" class="space-y-3">
-            <div class="flex gap-2">
-              <input
-                v-model="singlePath"
-                type="text"
-                placeholder="输入单个游戏目录或 .exe 路径，如 D:\Games\HollowKnight\hollow_knight.exe"
-                class="flex-1 rounded-lg border border-slate-700 bg-canvas px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-brand focus:outline-none"
-                @keyup.enter="runSingleProbe"
-              />
-              <button
-                type="button"
-                :disabled="scanning"
-                class="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
-                @click="runSingleProbe"
-              >
-                <Loader2 v-if="scanning" :size="14" class="animate-spin" />
-                探查
               </button>
             </div>
           </TabsContent>

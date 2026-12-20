@@ -62,6 +62,14 @@ describe("GameSaver v2 Frontend Real-DOM Integration", () => {
     await addBtn!.trigger("click");
     await flushPromises();
 
+    // 切到「一键扫描游戏库 / 合集目录」标签页（Reka TabsTrigger 响应 mousedown/focus）
+    const scanTab = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("一键扫描游戏库"),
+    );
+    scanTab?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    scanTab?.click();
+    await flushPromises();
+
     const input = document.body.querySelector<HTMLInputElement>(
       'input[placeholder*="SteamLibrary"]',
     );
@@ -279,6 +287,101 @@ describe("GameSaver v2 Frontend Real-DOM Integration", () => {
 
     // 开启后顶部导航动态出现「本体云库」
     expect(wrapper.text()).toContain("本体云库");
+    wrapper.unmount();
+  });
+
+  it("supports Baidu Netdisk one-click OAuth flow, remote test/reset, and remote deletion", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).setView("sync");
+    await flushPromises();
+
+    // 默认优先展示百度网盘且默认不勾选端到端加密（免口令明文直连）
+    const nameInput = wrapper.find('[data-testid="remote-name-input"]');
+    await nameInput.setValue("我的百度网盘");
+
+    await wrapper.find('[data-testid="baidu-app-key"]').setValue("my-app-key");
+    await wrapper.find('[data-testid="baidu-secret-key"]').setValue("my-secret-key");
+    const redirectVal = (
+      wrapper.find('[data-testid="baidu-redirect-uri"]').element as HTMLInputElement
+    ).value;
+    expect(redirectVal).toBe("http://127.0.0.1:49173/baidu/oauth/callback");
+
+    await wrapper.find('[data-testid="baidu-oauth-btn"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="baidu-auth-ready"]').text()).toContain("自动续期");
+    const authCall = mockCtrl.invocations.find((i) => i.cmd === "sync_baidu_oauth_authorize");
+    expect(authCall?.args).toEqual({
+      appKey: "my-app-key",
+      secretKey: "my-secret-key",
+      redirectUri: "http://127.0.0.1:49173/baidu/oauth/callback",
+    });
+
+    const saveBtn = wrapper.findAll("button").find((b) => b.text().includes("保存远端配置"));
+    expect(saveBtn).toBeTruthy();
+    await saveBtn!.trigger("click");
+    await flushPromises();
+
+    const saveCall = mockCtrl.invocations.find((i) => i.cmd === "sync_save_remote");
+    expect(saveCall).toBeTruthy();
+    const saveInput = saveCall?.args?.input as {
+      e2eEnabled: boolean;
+      config: { kind: string; params: Record<string, unknown> };
+    };
+    expect(saveInput.e2eEnabled).toBe(false);
+    expect(saveInput.config.kind).toBe("baidu");
+    expect(saveInput.config.params.access_token).toBe("bd-access-token-ok");
+    expect(saveInput.config.params.refresh_token).toBe("bd-refresh-token-ok");
+    expect(saveInput.config.params.remote_root).toBe("/apps/GameSaver/v2");
+
+    // 测试已配置远端的连通性检测 -> 模式冲突提示 -> 重置云端标记 & 删除远端
+    await wrapper.find('[data-testid="test-remote-remote-1"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("云端目录已有加密仓库标记");
+
+    await wrapper.find('[data-testid="reset-repo-remote-1"]').trigger("click");
+    await flushPromises();
+    document.body
+      .querySelector<HTMLButtonElement>('[data-testid="remote-confirm-proceed-btn"]')!
+      .click();
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_reset_remote_repo")).toBe(true);
+
+    await wrapper.find('[data-testid="delete-remote-remote-1"]').trigger("click");
+    await flushPromises();
+    document.body
+      .querySelector<HTMLButtonElement>('[data-testid="remote-confirm-proceed-btn"]')!
+      .click();
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_delete_remote")).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("opens AddOrScanDialog and probes dropped .exe launch files via library_probe_paths", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).openDialogWithDroppedPaths([
+      "E:\\Steam\\steamapps\\common\\Probably Stolen\\Probably Stolen.exe",
+    ]);
+    await flushPromises();
+
+    const probeCall = mockCtrl.invocations.find((i) => i.cmd === "library_probe_paths");
+    expect(probeCall?.args).toEqual({
+      paths: ["E:\\Steam\\steamapps\\common\\Probably Stolen\\Probably Stolen.exe"],
+    });
+    expect(document.body.textContent).toContain("Probably Stolen");
+    expect(document.body.textContent).toContain("L1 引擎直通");
     wrapper.unmount();
   });
 });

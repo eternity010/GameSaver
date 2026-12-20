@@ -1,18 +1,22 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import {
+  syncDeleteRemote,
   syncGetConflictComparison,
   syncInspectGame,
   syncListRemotes,
+  syncResetRemoteRepo,
   syncResolveConflict,
   syncRunGame,
   syncSaveRemote,
+  syncTestRemote,
   syncUnlockE2e,
 } from "../api/commands";
 import type {
   ConflictComparisonView,
   ConflictResolutionChoice,
   RemoteConfigInput,
+  RemoteHealthView,
   SyncRemoteSummary,
   SyncStatusReport,
 } from "../api/types";
@@ -33,6 +37,7 @@ export const useSyncStore = defineStore("sync", () => {
   const conflictTarget = ref<ConflictModalTarget | null>(null);
   const conflictComparison = ref<ConflictComparisonView | null>(null);
   const lastRecoveryKey = ref<string | null>(null);
+  const healthByRemote = ref<Record<string, RemoteHealthView>>({});
 
   const primaryRemote = computed(
     () =>
@@ -43,6 +48,12 @@ export const useSyncStore = defineStore("sync", () => {
 
   async function loadRemotes() {
     remotes.value = await syncListRemotes();
+    if (
+      selectedRemoteId.value &&
+      !remotes.value.some((r) => r.remoteId === selectedRemoteId.value)
+    ) {
+      selectedRemoteId.value = null;
+    }
     if (!selectedRemoteId.value && remotes.value.length > 0) {
       selectedRemoteId.value = remotes.value[0].remoteId;
     }
@@ -53,6 +64,26 @@ export const useSyncStore = defineStore("sync", () => {
     await loadRemotes();
     selectedRemoteId.value = saved.remoteId;
     return saved;
+  }
+
+  async function deleteRemote(remoteId: string) {
+    await syncDeleteRemote(remoteId);
+    const nextHealth = { ...healthByRemote.value };
+    delete nextHealth[remoteId];
+    healthByRemote.value = nextHealth;
+    await loadRemotes();
+  }
+
+  async function testRemote(remoteId: string) {
+    const res = await syncTestRemote(remoteId);
+    healthByRemote.value = { ...healthByRemote.value, [remoteId]: res };
+    return res;
+  }
+
+  async function resetRemoteRepo(remoteId: string) {
+    await syncResetRemoteRepo(remoteId);
+    await loadRemotes();
+    return testRemote(remoteId);
   }
 
   async function unlockE2e(remoteId: string, passphrase: string) {
@@ -123,8 +154,12 @@ export const useSyncStore = defineStore("sync", () => {
     conflictTarget,
     conflictComparison,
     lastRecoveryKey,
+    healthByRemote,
     loadRemotes,
     saveRemote,
+    deleteRemote,
+    testRemote,
+    resetRemoteRepo,
     unlockE2e,
     inspectGame,
     runSync,

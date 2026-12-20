@@ -1,4 +1,6 @@
+use crate::daemon_bridge::DaemonBridgeCommand;
 use crate::error::AppErrorPayload;
+use gamesaver_ipc_proto::AgentToDaemon;
 use gamesaver_rule_engine::{DefaultPathResolver, PathResolver, RecognitionEngine};
 use gamesaver_save_vault::{RetentionPolicy, SyncRemoteRecord, Vault};
 use gamesaver_session_runtime::{ExitRetryConfig, HotSnapshotConfig, SessionOrchestrator};
@@ -10,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +90,7 @@ pub struct DesktopAppState {
     pub orchestrator: Mutex<SessionOrchestrator>,
     pub settings: Mutex<AppSettings>,
     pub daemon_status: Mutex<DaemonStatusView>,
+    pub daemon_tx: Mutex<Option<Sender<DaemonBridgeCommand>>>,
     pub active_remotes: Mutex<HashMap<String, ActiveRemoteClient>>,
 }
 
@@ -135,8 +139,27 @@ impl DesktopAppState {
             orchestrator: Mutex::new(orchestrator),
             settings: Mutex::new(settings),
             daemon_status: Mutex::new(DaemonStatusView::default()),
+            daemon_tx: Mutex::new(None),
             active_remotes: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn set_daemon_sender(&self, tx: Sender<DaemonBridgeCommand>) {
+        *self.daemon_tx.lock().unwrap() = Some(tx);
+    }
+
+    pub fn send_daemon_command(&self, cmd: DaemonBridgeCommand) {
+        if let Some(tx) = self.daemon_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub fn send_daemon_message(&self, msg: AgentToDaemon) {
+        self.send_daemon_command(DaemonBridgeCommand::SendMessage(msg));
+    }
+
+    pub fn sync_daemon_watchlist(&self) {
+        self.send_daemon_command(DaemonBridgeCommand::SyncWatchlist);
     }
 
     pub fn save_settings(&self, updated: AppSettings) -> Result<AppSettings, AppErrorPayload> {

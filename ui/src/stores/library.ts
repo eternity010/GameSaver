@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import {
   libraryListGames,
+  libraryProbePaths,
   libraryProbeSingle,
   libraryRegisterGames,
   libraryScanDirectory,
@@ -20,6 +21,7 @@ export const useLibraryStore = defineStore("library", () => {
   const filter = ref<LibraryFilter>("all");
   const loading = ref(false);
   const scanDialogOpen = ref(false);
+  const pendingDroppedPaths = ref<string[]>([]);
 
   const attentionCount = computed(
     () =>
@@ -77,6 +79,23 @@ export const useLibraryStore = defineStore("library", () => {
     return libraryProbeSingle(target);
   }
 
+  async function probePaths(paths: string[]): Promise<ScannedGamePreview[]> {
+    return libraryProbePaths(paths);
+  }
+
+  function openDialogWithDroppedPaths(paths: string[]) {
+    const valid = paths.map((p) => p.trim()).filter(Boolean);
+    if (!valid.length) return;
+    pendingDroppedPaths.value = valid;
+    scanDialogOpen.value = true;
+  }
+
+  function consumeDroppedPaths(): string[] {
+    const items = pendingDroppedPaths.value;
+    pendingDroppedPaths.value = [];
+    return items;
+  }
+
   async function registerGamesBatch(items: RegisterGameInput[]) {
     const created = await libraryRegisterGames(items);
     await loadGames();
@@ -109,6 +128,7 @@ export const useLibraryStore = defineStore("library", () => {
     filter,
     loading,
     scanDialogOpen,
+    pendingDroppedPaths,
     attentionCount,
     guardedCount,
     filteredGames,
@@ -118,6 +138,9 @@ export const useLibraryStore = defineStore("library", () => {
     setView,
     scanDirectory,
     probeSingle,
+    probePaths,
+    openDialogWithDroppedPaths,
+    consumeDroppedPaths,
     registerGamesBatch,
     rebindInstallRoot,
     markConflict,

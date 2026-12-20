@@ -1,10 +1,12 @@
 pub mod commands;
+pub mod daemon_bridge;
 pub mod error;
 pub mod events;
 pub mod state;
 
 use state::DesktopAppState;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use tauri::Manager;
 
 fn default_data_root(app: &tauri::App) -> PathBuf {
@@ -22,13 +24,17 @@ pub fn run() {
             let root = default_data_root(app);
             let app_state = DesktopAppState::initialize(root)
                 .map_err(|e| std::io::Error::other(e.message))?;
+            let (tx, rx) = mpsc::channel();
+            app_state.set_daemon_sender(tx);
             app.manage(app_state);
+            daemon_bridge::spawn_daemon_bridge(app.handle().clone(), rx);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::library_list_games,
             commands::library_scan_directory,
             commands::library_probe_single,
+            commands::library_probe_paths,
             commands::library_register_games,
             commands::library_update_install_root,
             commands::vault_get_workbench,
@@ -47,6 +53,11 @@ pub fn run() {
             commands::session_list_active,
             commands::sync_list_remotes,
             commands::sync_save_remote,
+            commands::sync_delete_remote,
+            commands::sync_test_remote,
+            commands::sync_reset_remote_repo,
+            commands::sync_baidu_oauth_authorize,
+            commands::sync_baidu_oauth_exchange_code,
             commands::sync_unlock_e2e,
             commands::sync_inspect_game,
             commands::sync_run_game,

@@ -1,3 +1,4 @@
+use crate::daemon_bridge::DaemonBridgeCommand;
 use crate::error::AppErrorPayload;
 use crate::events::{
     emit_event, EVENT_DAEMON_STATUS_CHANGED, EVENT_SYNC_COMPLETED, EVENT_SYNC_CONFLICT_DETECTED,
@@ -16,9 +17,11 @@ use gamesaver_save_vault::{
 };
 use gamesaver_session_runtime::{ActiveSessionView, LaunchOptions, LaunchOutcome};
 use gamesaver_sync_engine::{
-    init_or_open_remote_repo, ConflictComparisonView, ConflictResolutionChoice,
-    ConflictResolutionResult, KdfParams, SyncCoordinator, SyncExecutionOutcome,
-    SyncExecutionReport, SyncStatusReport, VaultBodyExclusionProvider,
+    build_baidu_authorize_url, exchange_baidu_oauth_code, init_or_open_remote_repo,
+    BaiduOAuthToken, ConflictComparisonView, ConflictResolutionChoice, ConflictResolutionResult,
+    KdfParams, RepoMetadata, SyncCoordinator, SyncExecutionOutcome, SyncExecutionReport,
+    SyncStatusReport, VaultBodyExclusionProvider, DEFAULT_BAIDU_OAUTH_BASE,
+    DEFAULT_BAIDU_REDIRECT_URI,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -204,38 +207,142 @@ pub fn library_scan_directory(
     Ok(previews)
 }
 
-#[tauri::command]
-pub fn library_probe_single(
-    state: State<'_, DesktopAppState>,
-    target: String,
-) -> Result<ScannedGamePreview, AppErrorPayload> {
-    let path = PathBuf::from(target.trim());
-    let (install_root, exe_rel, discovered) = if path.is_file() {
-        let root = path
+fn infer_steam_metadata_for_game_dir(install_root: &std::path::Path) -> Option<(String, String)> {
+    let dir_name = install_root.file_name()?.to_str()?;
+    let common_dir = install_root.parent()?;
+    if !common_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("common"))
+    {
+        return None;
+    }
+    let steamapps_dir = common_dir.parent()?;
+    if !steamapps_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))
+    {
+        return None;
+    }
+    let entries = std::fs::read_dir(steamapps_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !(fname.starts_with("appmanifest_") && fname.ends_with(".acf")) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let mut appid = None;
+        let mut name = None;
+        let mut installdir = None;
+        for line in content.lines() {
+            let mut parts = line.split('"');
+            let _ = parts.next();
+            let key = parts.next();
+            let _ = parts.next();
+            let val = parts.next();
+            if let (Some(k), Some(v)) = (key, val) {
+                match k {
+                    "appid" => appid = Some(v.to_string()),
+                    "name" => name = Some(v.to_string()),
+                    "installdir" => installdir = Some(v.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        if installdir
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(dir_name))
+        {
+            if let Some(id) = appid {
+                return Some((id, name.unwrap_or_else(|| dir_name.to_string())));
+            }
+        }
+    }
+    None
+}
+
+fn infer_root_and_exe_rel(exe_path: &std::path::Path) -> Result<(PathBuf, PathBuf), AppErrorPayload> {
+    let parent = exe_path
+        .parent()
+        .ok_or_else(|| AppErrorPayload::validation("无法解析可执行文件所在目录"))?;
+    let file_name = exe_path
+        .file_name()
+        .ok_or_else(|| AppErrorPayload::validation("无效可执行文件名"))?;
+
+    // 兼容 Unreal / 多层子目录结构：<GameRoot>/Binaries/Win64/Game-Win64-Shipping.exe
+    let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if (parent_name.eq_ignore_ascii_case("Win64") || parent_name.eq_ignore_ascii_case("Win32"))
+        && parent
             .parent()
-            .ok_or_else(|| AppErrorPayload::validation("无法解析可执行文件所在目录"))?
-            .to_path_buf();
-        let rel = PathBuf::from(
-            path.file_name()
-                .ok_or_else(|| AppErrorPayload::validation("无效可执行文件名"))?,
-        );
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Binaries"))
+    {
+        if let Some(game_root) = parent.parent().and_then(|p| p.parent()) {
+            if let Ok(rel) = exe_path.strip_prefix(game_root) {
+                return Ok((game_root.to_path_buf(), rel.to_path_buf()));
+            }
+        }
+    }
+    Ok((parent.to_path_buf(), PathBuf::from(file_name)))
+}
+
+fn probe_single_path(
+    state: &DesktopAppState,
+    path: &std::path::Path,
+) -> Result<ScannedGamePreview, AppErrorPayload> {
+    let (install_root, exe_rel, discovered) = if path.is_file() {
+        let is_exe = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Err(AppErrorPayload::validation(format!(
+                "请拖入或选择游戏 .exe 启动文件或游戏目录（不支持 {}）",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("该文件")
+            )));
+        }
+        let (root, rel) = infer_root_and_exe_rel(path)?;
         let disc = inspect_single_game_dir(&root, None, None)?;
         (root, rel, disc)
-    } else {
-        let disc = inspect_single_game_dir(&path, None, None)?
+    } else if path.is_dir() {
+        let disc = inspect_single_game_dir(path, None, None)?
             .ok_or_else(|| AppErrorPayload::validation("目录中未找到游戏可执行文件"))?;
         (disc.install_root.clone(), disc.executable_rel.clone(), Some(disc))
+    } else {
+        return Err(AppErrorPayload::validation(format!(
+            "路径不存在：{}",
+            path.display()
+        )));
     };
 
-    let display_name = discovered
+    let steam_meta = infer_steam_metadata_for_game_dir(&install_root);
+    let display_name = steam_meta
         .as_ref()
-        .map(|d| d.display_name.clone())
+        .map(|(_, name)| name.clone())
+        .or_else(|| discovered.as_ref().map(|d| d.display_name.clone()))
+        .or_else(|| {
+            install_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+        })
         .unwrap_or_else(|| "Unknown Game".to_string());
-    let platform_source = discovered
-        .as_ref()
-        .map(|d| d.platform_source)
-        .unwrap_or(PlatformSource::Local);
-    let platform_app_id = discovered.and_then(|d| d.platform_app_id);
+    let platform_source = if steam_meta.is_some() {
+        PlatformSource::Steam
+    } else {
+        discovered
+            .as_ref()
+            .map(|d| d.platform_source)
+            .unwrap_or(PlatformSource::Local)
+    };
+    let platform_app_id = steam_meta
+        .map(|(id, _)| id)
+        .or_else(|| discovered.and_then(|d| d.platform_app_id));
     let suggested_game_id = derive_slug(&display_name);
 
     let recognition = state.engine.probe(&GameProbeInput {
@@ -259,6 +366,104 @@ pub fn library_probe_single(
 }
 
 #[tauri::command]
+pub fn library_probe_single(
+    state: State<'_, DesktopAppState>,
+    target: String,
+) -> Result<ScannedGamePreview, AppErrorPayload> {
+    probe_single_path(&state, &PathBuf::from(target.trim()))
+}
+
+#[tauri::command]
+pub fn library_probe_paths(
+    state: State<'_, DesktopAppState>,
+    paths: Vec<String>,
+) -> Result<Vec<ScannedGamePreview>, AppErrorPayload> {
+    use std::collections::HashSet;
+
+    let mut previews = Vec::new();
+    let mut seen = HashSet::<(String, String)>::new();
+    let mut last_err: Option<AppErrorPayload> = None;
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_file() {
+            match probe_single_path(&state, &path) {
+                Ok(p) => {
+                    let key = (
+                        p.install_root.to_ascii_lowercase(),
+                        p.executable_rel.to_ascii_lowercase(),
+                    );
+                    if seen.insert(key) {
+                        previews.push(p);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        } else if path.is_dir() {
+            // 先按单游戏目录探查；若非单游戏目录则按游戏库/合集目录批量扫描
+            if let Ok(p) = probe_single_path(&state, &path) {
+                let key = (
+                    p.install_root.to_ascii_lowercase(),
+                    p.executable_rel.to_ascii_lowercase(),
+                );
+                if seen.insert(key) {
+                    previews.push(p);
+                }
+                continue;
+            }
+            match discover_games_in_dir(&path) {
+                Ok(discovered) => {
+                    for g in discovered {
+                        let suggested_game_id = derive_slug(&g.display_name);
+                        let Ok(recognition) = state.engine.probe(&GameProbeInput {
+                            game_id: suggested_game_id.clone(),
+                            install_root: g.install_root.clone(),
+                            executable_rel: g.executable_rel.clone(),
+                            display_name: Some(g.display_name.clone()),
+                            platform_source: g.platform_source,
+                            platform_app_id: g.platform_app_id.clone(),
+                        }) else {
+                            continue;
+                        };
+                        let preview = ScannedGamePreview {
+                            suggested_game_id,
+                            display_name: g.display_name,
+                            install_root: g.install_root.to_string_lossy().into_owned(),
+                            executable_rel: g.executable_rel.to_string_lossy().replace('\\', "/"),
+                            platform_source: g.platform_source,
+                            platform_app_id: g.platform_app_id,
+                            recognition,
+                        };
+                        let key = (
+                            preview.install_root.to_ascii_lowercase(),
+                            preview.executable_rel.to_ascii_lowercase(),
+                        );
+                        if seen.insert(key) {
+                            previews.push(preview);
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e.into()),
+            }
+        }
+    }
+
+    if previews.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        return Err(AppErrorPayload::validation(
+            "未在拖入的路径中识别到游戏启动程序（请拖入 .exe 或游戏目录）",
+        ));
+    }
+    Ok(previews)
+}
+
+#[tauri::command]
 pub fn library_register_games(
     state: State<'_, DesktopAppState>,
     items: Vec<RegisterGameInput>,
@@ -278,6 +483,7 @@ pub fn library_register_games(
         }
         records.push(record);
     }
+    state.sync_daemon_watchlist();
     Ok(records)
 }
 
@@ -290,6 +496,7 @@ pub fn library_update_install_root(
     state
         .vault
         .update_game_install_root(&game_id, &PathBuf::from(new_root.trim()))?;
+    state.sync_daemon_watchlist();
     Ok(())
 }
 
@@ -438,19 +645,23 @@ pub fn vault_apply_rule(
     rule_yaml: String,
     suggestion_id: Option<String>,
 ) -> Result<String, AppErrorPayload> {
-    if let Some(sid) = suggestion_id {
+    let rid = if let Some(sid) = suggestion_id {
         if rule_yaml.trim().is_empty() {
-            return Ok(state.vault.accept_rule_suggestion(&sid)?);
+            state.vault.accept_rule_suggestion(&sid)?
+        } else {
+            let doc: SaveRuleDocument = serde_yaml::from_str(&rule_yaml)
+                .map_err(|e| AppErrorPayload::validation(format!("规则 YAML 无效：{e}")))?;
+            let id = state.vault.set_active_rule(&game_id, doc)?;
+            let _ = state.vault.dismiss_rule_suggestion(&sid);
+            id
         }
+    } else {
         let doc: SaveRuleDocument = serde_yaml::from_str(&rule_yaml)
             .map_err(|e| AppErrorPayload::validation(format!("规则 YAML 无效：{e}")))?;
-        let rid = state.vault.set_active_rule(&game_id, doc)?;
-        let _ = state.vault.dismiss_rule_suggestion(&sid);
-        return Ok(rid);
-    }
-    let doc: SaveRuleDocument = serde_yaml::from_str(&rule_yaml)
-        .map_err(|e| AppErrorPayload::validation(format!("规则 YAML 无效：{e}")))?;
-    Ok(state.vault.set_active_rule(&game_id, doc)?)
+        state.vault.set_active_rule(&game_id, doc)?
+    };
+    state.sync_daemon_watchlist();
+    Ok(rid)
 }
 
 #[tauri::command]
@@ -534,13 +745,16 @@ pub fn session_launch_game(
             session_id,
             pid,
             pre_launch_snapshot,
-            ..
-        } => Ok(serde_json::json!({
-            "kind": "started",
-            "sessionId": session_id,
-            "pid": pid,
-            "preLaunchSnapshot": pre_launch_snapshot,
-        })),
+            attach_command,
+        } => {
+            state.send_daemon_message(attach_command);
+            Ok(serde_json::json!({
+                "kind": "started",
+                "sessionId": session_id,
+                "pid": pid,
+                "preLaunchSnapshot": pre_launch_snapshot,
+            }))
+        }
         LaunchOutcome::BlockedByCloudConflict {
             game_id,
             conflict_branches,
@@ -618,6 +832,264 @@ pub fn sync_save_remote(
         e2e_unlocked: !input.e2e_enabled,
         enabled: input.enabled,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHealthView {
+    pub reachable: bool,
+    pub repo_initialized: bool,
+    pub repo_e2e_enabled: Option<bool>,
+    pub mode_mismatch: bool,
+    pub entry_count: usize,
+    pub message: String,
+}
+
+#[tauri::command]
+pub fn sync_delete_remote(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+) -> Result<(), AppErrorPayload> {
+    state.vault.delete_sync_remote(&remote_id)?;
+    state.active_remotes.lock().unwrap().remove(&remote_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_test_remote(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+) -> Result<RemoteHealthView, AppErrorPayload> {
+    let rec = state
+        .vault
+        .list_sync_remotes()?
+        .into_iter()
+        .find(|r| r.remote_id == remote_id)
+        .ok_or_else(|| AppErrorPayload::validation(format!("远端 `{remote_id}` 不存在")))?;
+    let storage = state.build_storage_from_record(&rec)?;
+    let entries = storage.list("").await?;
+    let repo_path = "gamesaver-v2/repo.json";
+    if storage.head(repo_path).await?.is_some() {
+        let raw = storage.read(repo_path).await?;
+        let meta: RepoMetadata = serde_json::from_slice(&raw)
+            .map_err(|e| AppErrorPayload::internal(format!("远端 repo.json 解析失败：{e}")))?;
+        let mismatch = meta.e2e_enabled != rec.e2e_enabled;
+        let msg = if mismatch {
+            if meta.e2e_enabled {
+                "连接正常，但云端目录已有加密仓库标记 (repo.json)，与当前明文模式冲突；可点击「重置云端标记」切换为明文"
+            } else {
+                "连接正常，但云端目录已有明文仓库标记 (repo.json)，与当前加密模式冲突"
+            }
+        } else if meta.e2e_enabled {
+            "连接正常，云端 E2E 加密仓库已就绪"
+        } else {
+            "连接正常，云端明文仓库已就绪"
+        };
+        return Ok(RemoteHealthView {
+            reachable: true,
+            repo_initialized: true,
+            repo_e2e_enabled: Some(meta.e2e_enabled),
+            mode_mismatch: mismatch,
+            entry_count: entries.len(),
+            message: msg.to_string(),
+        });
+    }
+    Ok(RemoteHealthView {
+        reachable: true,
+        repo_initialized: false,
+        repo_e2e_enabled: None,
+        mode_mismatch: false,
+        entry_count: entries.len(),
+        message: "连接正常，远端目录尚未初始化仓库（首次同步时将自动创建）".to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn sync_reset_remote_repo(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+) -> Result<(), AppErrorPayload> {
+    let rec = state
+        .vault
+        .list_sync_remotes()?
+        .into_iter()
+        .find(|r| r.remote_id == remote_id)
+        .ok_or_else(|| AppErrorPayload::validation(format!("远端 `{remote_id}` 不存在")))?;
+    let storage = state.build_storage_from_record(&rec)?;
+    storage.delete("gamesaver-v2/repo.json").await?;
+    state.active_remotes.lock().unwrap().remove(&remote_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_baidu_oauth_authorize(
+    app: AppHandle,
+    app_key: String,
+    secret_key: String,
+    redirect_uri: Option<String>,
+) -> Result<BaiduOAuthToken, AppErrorPayload> {
+    use tauri_plugin_opener::OpenerExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ak = app_key.trim().to_string();
+    let sk = secret_key.trim().to_string();
+    if ak.is_empty() || sk.is_empty() {
+        return Err(AppErrorPayload::validation("百度 AppKey 和 SecretKey 不能为空"));
+    }
+    let redirect = redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BAIDU_REDIRECT_URI)
+        .to_string();
+
+    let (bind_addr, expected_path) = parse_loopback_redirect(&redirect)?;
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|e| {
+            AppErrorPayload::new(
+                "OAUTH_PORT_BUSY",
+                format!("无法监听本地回调地址 {bind_addr}（{e}），请关闭占用端口的程序或改用 oob 手动授权码"),
+                true,
+                None,
+            )
+        })?;
+
+    let auth_url = build_baidu_authorize_url(&ak, &redirect)?;
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| AppErrorPayload::internal(format!("打开系统浏览器失败：{e}")))?;
+
+    let code = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let (mut sock, _) = listener
+                .accept()
+                .await
+                .map_err(|e| AppErrorPayload::internal(format!("监听 OAuth 回调失败：{e}")))?;
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let target = first_line.split_whitespace().nth(1).unwrap_or("");
+            let (path, qs) = target.split_once('?').unwrap_or((target, ""));
+            if path != expected_path {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                continue;
+            }
+
+            let mut code_opt: Option<String> = None;
+            let mut err_opt: Option<String> = None;
+            for pair in qs.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "code" {
+                        code_opt = Some(percent_decode(v));
+                    } else if k == "error" || k == "error_description" {
+                        err_opt = Some(percent_decode(v));
+                    }
+                }
+            }
+
+            let html = if code_opt.is_some() {
+                "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>GameSaver 授权成功</title><body style=\"background:#0b1018;color:#e2e8f0;font-family:'Microsoft YaHei UI',sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\"><div style=\"background:#141d2b;border:1px solid #334155;border-radius:12px;padding:28px 36px;text-align:center\"><h2 style=\"color:#22c55e;margin:0 0 8px\">百度网盘授权成功</h2><p style=\"color:#94a3b8;font-size:14px;margin:0\">您可以关闭此页面，返回 GameSaver 完成加密保存。</p></div></body></html>"
+            } else {
+                "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>GameSaver 授权未完成</title><body style=\"background:#0b1018;color:#e2e8f0;font-family:'Microsoft YaHei UI',sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\"><div style=\"background:#141d2b;border:1px solid #f43f5e;border-radius:12px;padding:28px 36px;text-align:center\"><h2 style=\"color:#f43f5e;margin:0 0 8px\">百度网盘授权失败</h2><p style=\"color:#94a3b8;font-size:14px;margin:0\">请返回 GameSaver 查看错误详情并重试。</p></div></body></html>"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+
+            if let Some(c) = code_opt.filter(|s| !s.trim().is_empty()) {
+                return Ok(c);
+            }
+            return Err(AppErrorPayload::validation(format!(
+                "百度授权未返回授权码：{}",
+                err_opt.unwrap_or_else(|| "用户取消或回调参数缺失".to_string())
+            )));
+        }
+    })
+    .await
+    .map_err(|_| AppErrorPayload::new("OAUTH_TIMEOUT", "等待浏览器授权回调超时（180 秒）", true, None))??;
+
+    Ok(exchange_baidu_oauth_code(DEFAULT_BAIDU_OAUTH_BASE, &ak, &sk, &code, &redirect).await?)
+}
+
+#[tauri::command]
+pub async fn sync_baidu_oauth_exchange_code(
+    app_key: String,
+    secret_key: String,
+    code: String,
+    redirect_uri: Option<String>,
+) -> Result<BaiduOAuthToken, AppErrorPayload> {
+    let redirect = redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("oob");
+    Ok(exchange_baidu_oauth_code(
+        DEFAULT_BAIDU_OAUTH_BASE,
+        &app_key,
+        &secret_key,
+        &code,
+        redirect,
+    )
+    .await?)
+}
+
+fn parse_loopback_redirect(redirect_uri: &str) -> Result<(String, String), AppErrorPayload> {
+    let rest = redirect_uri
+        .strip_prefix("http://")
+        .ok_or_else(|| {
+            AppErrorPayload::validation(
+                "一键浏览器回调地址必须以 http://127.0.0.1:<端口>/... 开头；若使用 oob 请使用手动换码",
+            )
+        })?;
+    let (host_port, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = host_port
+        .split_once(':')
+        .ok_or_else(|| AppErrorPayload::validation("回调地址缺少端口号（例如 http://127.0.0.1:49173/baidu/oauth/callback）"))?;
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return Err(AppErrorPayload::validation("本地回调地址仅允许 127.0.0.1 或 localhost"));
+    }
+    let _port_num: u16 = port
+        .parse()
+        .map_err(|_| AppErrorPayload::validation("回调地址端口号无效"))?;
+    Ok((format!("127.0.0.1:{port}"), path_part.to_string()))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[tauri::command]
@@ -795,33 +1267,14 @@ pub fn daemon_reconnect(
     app: AppHandle,
     state: State<'_, DesktopAppState>,
 ) -> Result<DaemonStatusView, AppErrorPayload> {
-    #[cfg(windows)]
-    {
-        let status = match gamesaver_session_runtime::DaemonPipeClient::connect_default(
-            env!("CARGO_PKG_VERSION"),
-        ) {
-            Ok(client) => DaemonStatusView {
-                status: "connected".to_string(),
-                version: Some(client.daemon_version),
-                rss_bytes: 0,
-                io_providers_active: client.providers.file || client.providers.registry,
-                verified_user_sid: Some(client.verified_user_sid),
-            },
-            Err(_) => DaemonStatusView {
-                status: "service_missing".to_string(),
-                ..DaemonStatusView::default()
-            },
-        };
-        *state.daemon_status.lock().unwrap() = status.clone();
-        emit_event(&app, EVENT_DAEMON_STATUS_CHANGED, status.clone());
-        Ok(status)
-    }
-    #[cfg(not(windows))]
-    {
-        let status = DaemonStatusView::default();
-        emit_event(&app, EVENT_DAEMON_STATUS_CHANGED, status.clone());
-        Ok(status)
-    }
+    let reconnecting = DaemonStatusView {
+        status: "reconnecting".to_string(),
+        ..DaemonStatusView::default()
+    };
+    *state.daemon_status.lock().unwrap() = reconnecting.clone();
+    emit_event(&app, EVENT_DAEMON_STATUS_CHANGED, reconnecting.clone());
+    state.send_daemon_command(DaemonBridgeCommand::ReconnectNow);
+    Ok(reconnecting)
 }
 
 #[tauri::command]

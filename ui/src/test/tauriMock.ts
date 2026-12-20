@@ -395,6 +395,30 @@ function createDefaultHandlers(): Record<
 
   return {
     library_list_games: () => [...SAMPLE_GAMES],
+    library_probe_paths: () => [
+      {
+        suggestedGameId: "probably_stolen",
+        displayName: "Probably Stolen",
+        installRoot: "E:\\Steam\\steamapps\\common\\Probably Stolen",
+        executableRel: "Probably Stolen.exe",
+        platformSource: "steam",
+        platformAppId: "3123450",
+        recognition: {
+          tier: "l1_engine_plugin",
+          confidence: 90,
+          direct_activate: true,
+          rule: {
+            schema_version: 1,
+            game_id: "probably_stolen",
+            source: "engine_plugin",
+            confidence: 90,
+            scopes: [],
+          },
+          candidates_for_etw: [],
+          explanations: ["Unity 引擎直通"],
+        },
+      },
+    ],
     library_scan_directory: () => [
       {
         suggestedGameId: "celeste",
@@ -450,6 +474,33 @@ function createDefaultHandlers(): Record<
     session_list_active: () => [],
     daemon_get_status: () => daemon,
     sync_list_remotes: () => remotes,
+    sync_save_remote: (args) => {
+      const input = args?.input as { name: string; driver: string; e2eEnabled: boolean; enabled: boolean };
+      return {
+        remoteId: "remote-baidu-1",
+        name: input?.name ?? "百度网盘",
+        driver: input?.driver ?? "baidu",
+        e2eEnabled: input?.e2eEnabled ?? false,
+        e2eUnlocked: !(input?.e2eEnabled ?? false),
+        enabled: input?.enabled ?? true,
+      };
+    },
+    sync_delete_remote: () => undefined,
+    sync_test_remote: () => ({
+      reachable: true,
+      repoInitialized: true,
+      repoE2eEnabled: true,
+      modeMismatch: true,
+      entryCount: 1,
+      message: "连接正常，但云端目录已有加密仓库标记 (repo.json)",
+    }),
+    sync_reset_remote_repo: () => undefined,
+    sync_baidu_oauth_authorize: () => ({
+      accessToken: "bd-access-token-ok",
+      refreshToken: "bd-refresh-token-ok",
+      expiresIn: 2592000,
+      expiresAtUnix: 1737592000,
+    }),
     sync_get_conflict_comparison: () => conflictComp,
     sync_resolve_conflict: () => ({
       choice: "KeepLocalAndSupersede",

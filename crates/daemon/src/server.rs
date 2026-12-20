@@ -195,6 +195,7 @@ pub mod windows_pipe {
     use std::sync::Arc;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
@@ -202,8 +203,8 @@ pub mod windows_pipe {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::CreateEventW;
-    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     /// 创建单个受 SDDL 保护且开启 `FILE_FLAG_OVERLAPPED` 全双工异步 IO 的 Named Pipe 实例。
     pub fn serve_single_named_pipe(
@@ -253,6 +254,7 @@ pub mod windows_pipe {
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = connect_event;
         let connected = unsafe { ConnectNamedPipe(handle, &mut ov) };
+        let mut aborted_for_shutdown = false;
         let connect_ok = if connected != 0 {
             true
         } else {
@@ -260,13 +262,34 @@ pub mod windows_pipe {
             if err == ERROR_PIPE_CONNECTED {
                 true
             } else if err == ERROR_IO_PENDING {
-                let mut dummy: u32 = 0;
-                unsafe { GetOverlappedResult(handle, &ov, &mut dummy, 1) != 0 }
+                loop {
+                    if shutdown.load(Ordering::Relaxed) {
+                        unsafe {
+                            CancelIoEx(handle, &ov);
+                            let _ = WaitForSingleObject(connect_event, 500);
+                        }
+                        aborted_for_shutdown = true;
+                        break false;
+                    }
+                    let wait = unsafe { WaitForSingleObject(connect_event, 200) };
+                    if wait == WAIT_OBJECT_0 {
+                        let mut dummy: u32 = 0;
+                        break unsafe { GetOverlappedResult(handle, &ov, &mut dummy, 0) != 0 };
+                    }
+                    if wait != WAIT_TIMEOUT {
+                        break false;
+                    }
+                }
             } else {
                 false
             }
         };
         unsafe { CloseHandle(connect_event) };
+
+        if aborted_for_shutdown {
+            unsafe { CloseHandle(handle) };
+            return Ok(String::new());
+        }
 
         if !connect_ok {
             let err = std::io::Error::last_os_error();
@@ -297,6 +320,7 @@ pub mod windows_pipe {
         let verified_sid = identity.user_sid.clone();
         let pipe = unsafe { OwnedOverlappedPipe::from_raw_handle(handle) };
         let (reader, writer) = pipe.split();
+        let cancel_handle = writer.clone();
 
         let res = run_client_session(
             reader,
@@ -307,6 +331,7 @@ pub mod windows_pipe {
             config,
             shutdown,
         );
+        cancel_handle.cancel_pending_io();
         res.map(|_| verified_sid)
     }
 

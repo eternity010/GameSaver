@@ -84,10 +84,24 @@ fn service_main_entry(_args: Vec<OsString>) {
 }
 
 #[cfg(windows)]
+fn wait_for_service_stopped(service: &windows_service::service::Service, max_wait: Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        match service.query_status() {
+            Ok(st) if st.current_state == ServiceState::Stopped => return,
+            Err(_) => return,
+            _ => std::thread::sleep(Duration::from_millis(150)),
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn install_windows_service(exe_path: std::path::PathBuf) -> Result<(), DaemonError> {
-    let manager =
-        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)
-            .map_err(|e| DaemonError::Service(format!("打开 SCM 失败（需要管理员权限）：{e}")))?;
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .map_err(|e| DaemonError::Service(format!("打开 SCM 失败（需要管理员权限）：{e}")))?;
 
     let info = ServiceInfo {
         name: OsString::from(WINDOWS_SERVICE_NAME),
@@ -102,12 +116,44 @@ pub fn install_windows_service(exe_path: std::path::PathBuf) -> Result<(), Daemo
         account_password: None,
     };
 
-    let service = manager
-        .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
-        .map_err(|e| DaemonError::Service(format!("注册服务失败：{e}")))?;
+    let access = ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::QUERY_STATUS;
+
+    let service = match manager.open_service(WINDOWS_SERVICE_NAME, access) {
+        Ok(existing) => {
+            if let Ok(st) = existing.query_status() {
+                if st.current_state != ServiceState::Stopped {
+                    let _ = existing.stop();
+                    wait_for_service_stopped(&existing, Duration::from_secs(6));
+                }
+            }
+            existing
+                .change_config(&info)
+                .map_err(|e| DaemonError::Service(format!("更新已有服务配置失败：{e}")))?;
+            existing
+        }
+        Err(_) => manager
+            .create_service(&info, access)
+            .map_err(|e| DaemonError::Service(format!("注册服务失败：{e}")))?,
+    };
+
     let _ = service.set_description(
         "GameSaver v2 只读内核 ETW 存档遥测与进程守护服务（永不修改用户目录或注册表）",
     );
+
+    if let Ok(st) = service.query_status() {
+        if st.current_state != ServiceState::Running
+            && st.current_state != ServiceState::StartPending
+        {
+            service
+                .start(&[] as &[&str])
+                .map_err(|e| DaemonError::Service(format!("启动服务失败：{e}")))?;
+        }
+    } else {
+        let _ = service.start(&[] as &[&str]);
+    }
     Ok(())
 }
 
@@ -115,13 +161,19 @@ pub fn install_windows_service(exe_path: std::path::PathBuf) -> Result<(), Daemo
 pub fn uninstall_windows_service() -> Result<(), DaemonError> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| DaemonError::Service(format!("打开 SCM 失败：{e}")))?;
-    let service = manager
-        .open_service(
-            WINDOWS_SERVICE_NAME,
-            ServiceAccess::STOP | ServiceAccess::DELETE,
-        )
-        .map_err(|e| DaemonError::Service(format!("打开服务失败：{e}")))?;
-    let _ = service.stop();
+    let service = match manager.open_service(
+        WINDOWS_SERVICE_NAME,
+        ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
+    ) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    if let Ok(st) = service.query_status() {
+        if st.current_state != ServiceState::Stopped {
+            let _ = service.stop();
+            wait_for_service_stopped(&service, Duration::from_secs(6));
+        }
+    }
     service
         .delete()
         .map_err(|e| DaemonError::Service(format!("卸载服务失败：{e}")))?;

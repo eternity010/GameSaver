@@ -8,12 +8,13 @@
     "typecheck": "vue-tsc --noEmit",
     "build": "vite build",
     "test": "vitest run",
+    "tauri": "tauri",
     "check": "npm run typecheck && npm run test && npm run build"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.5.0",
-    "@tauri-apps/plugin-dialog": "^2.2.0",
-    "@tauri-apps/plugin-opener": "^2.2.6",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
     "lucide-vue-next": "^0.511.0",
     "pinia": "^3.0.2",
     "reka-ui": "^2.2.1",
@@ -21,6 +22,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.6",
+    "@tauri-apps/cli": "^2.11.4",
     "@vitejs/plugin-vue": "^5.2.3",
     "@vue/test-utils": "^2.4.6",
     "happy-dom": "^17.4.4",

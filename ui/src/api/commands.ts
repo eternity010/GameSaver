@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveSessionView,
   AppSettings,
+  BaiduOAuthToken,
   BodyInstallReport,
   ConflictComparisonView,
   ConflictResolutionChoice,
@@ -15,6 +16,7 @@ import type {
   RegisterGameInput,
   RemoteBodyManifest,
   RemoteConfigInput,
+  RemoteHealthView,
   RestoreReport,
   RetentionPolicy,
   ScannedGamePreview,
@@ -33,6 +35,8 @@ export const libraryScanDirectory = (dir: string) =>
   invoke<ScannedGamePreview[]>("library_scan_directory", { dir });
 export const libraryProbeSingle = (target: string) =>
   invoke<ScannedGamePreview>("library_probe_single", { target });
+export const libraryProbePaths = (paths: string[]) =>
+  invoke<ScannedGamePreview[]>("library_probe_paths", { paths });
 export const libraryRegisterGames = (items: RegisterGameInput[]) =>
   invoke<GameRecord[]>("library_register_games", { items });
 export const libraryUpdateInstallRoot = (gameId: string, newRoot: string) =>
@@ -101,6 +105,34 @@ export const sessionListActive = () => invoke<ActiveSessionView[]>("session_list
 export const syncListRemotes = () => invoke<SyncRemoteSummary[]>("sync_list_remotes");
 export const syncSaveRemote = (input: RemoteConfigInput) =>
   invoke<SyncRemoteSummary>("sync_save_remote", { input });
+export const syncDeleteRemote = (remoteId: string) =>
+  invoke<void>("sync_delete_remote", { remoteId });
+export const syncTestRemote = (remoteId: string) =>
+  invoke<RemoteHealthView>("sync_test_remote", { remoteId });
+export const syncResetRemoteRepo = (remoteId: string) =>
+  invoke<void>("sync_reset_remote_repo", { remoteId });
+export const syncBaiduOAuthAuthorize = (
+  appKey: string,
+  secretKey: string,
+  redirectUri?: string,
+) =>
+  invoke<BaiduOAuthToken>("sync_baidu_oauth_authorize", {
+    appKey,
+    secretKey,
+    redirectUri: redirectUri ?? null,
+  });
+export const syncBaiduOAuthExchangeCode = (
+  appKey: string,
+  secretKey: string,
+  code: string,
+  redirectUri?: string,
+) =>
+  invoke<BaiduOAuthToken>("sync_baidu_oauth_exchange_code", {
+    appKey,
+    secretKey,
+    code,
+    redirectUri: redirectUri ?? null,
+  });
 export const syncUnlockE2e = (remoteId: string, passphrase: string) =>
   invoke<UnlockE2eResult>("sync_unlock_e2e", { remoteId, passphrase });
 export const syncInspectGame = (remoteId: string, gameId: string, branch: string) =>

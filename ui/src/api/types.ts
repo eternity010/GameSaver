@@ -245,6 +245,22 @@ export interface UnlockE2eResult {
   recoveryKey: string | null;
 }
 
+export interface BaiduOAuthToken {
+  accessToken: string;
+  refreshToken: string | null;
+  expiresIn: number | null;
+  expiresAtUnix: number | null;
+}
+
+export interface RemoteHealthView {
+  reachable: boolean;
+  repoInitialized: boolean;
+  repoE2eEnabled: boolean | null;
+  modeMismatch: boolean;
+  entryCount: number;
+  message: string;
+}
+
 export interface SyncStatusReport {
   game_id: string;
   branch_name: string;

@@ -4,6 +4,7 @@ import { onMounted, onUnmounted } from "vue";
 import { APP_EVENTS, onAppEvent } from "./api/events";
 import BodyArchivePage from "./features/body-ext/BodyArchivePage.vue";
 import AddOrScanDialog from "./features/onboarding/AddOrScanDialog.vue";
+import GlobalDropOverlay from "./features/onboarding/GlobalDropOverlay.vue";
 import LibraryOverview from "./features/onboarding/LibraryOverview.vue";
 import SettingsPage from "./features/settings/SettingsPage.vue";
 import DaemonStatusBar from "./features/shell/DaemonStatusBar.vue";
@@ -102,6 +103,7 @@ onUnmounted(() => {
 
     <DaemonStatusBar />
     <AddOrScanDialog />
+    <GlobalDropOverlay />
     <ToastHost />
   </div>
 </template>

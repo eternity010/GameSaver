@@ -61,4 +61,8 @@ impl DaemonPipeClient {
     pub fn read_event(&mut self) -> Result<DaemonToAgent, SessionError> {
         Ok(read_frame(&mut self.reader)?)
     }
+
+    pub fn into_split(self) -> (OverlappedPipeHalf, OverlappedPipeHalf) {
+        (self.reader, self.writer)
+    }
 }
