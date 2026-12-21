@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import {
+  libraryCaptureCoverSnip,
   libraryClearCover,
   libraryGetCover,
   libraryListGames,
@@ -10,6 +11,7 @@ import {
   libraryRegisterGames,
   libraryRenameGame,
   libraryScanDirectory,
+  librarySetCoverClipboard,
   librarySetCoverFile,
   librarySetCoverUrl,
   libraryUninstallManagedBody,
@@ -92,6 +94,18 @@ export const useLibraryStore = defineStore("library", () => {
 
   async function setCoverUrl(gameId: string, imageUrl: string) {
     const view = await librarySetCoverUrl(gameId, imageUrl);
+    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    return view;
+  }
+
+  async function setCoverClipboard(gameId: string) {
+    const view = await librarySetCoverClipboard(gameId);
+    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    return view;
+  }
+
+  async function captureCoverSnip(gameId: string) {
+    const view = await libraryCaptureCoverSnip(gameId);
     coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
     return view;
   }
@@ -216,6 +230,8 @@ export const useLibraryStore = defineStore("library", () => {
     closeCoverPicker,
     setCoverFile,
     setCoverUrl,
+    setCoverClipboard,
+    captureCoverSnip,
     clearCover,
     selectGame,
     setView,

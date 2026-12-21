@@ -51,6 +51,8 @@ pub fn run() {
             commands::library_get_cover,
             commands::library_set_cover_file,
             commands::library_set_cover_url,
+            commands::library_set_cover_clipboard,
+            commands::library_capture_cover_snip,
             commands::library_clear_cover,
             commands::vault_get_workbench,
             commands::vault_commit_snapshot,

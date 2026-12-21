@@ -420,7 +420,16 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
       imageUrl: "https://example.com/hk-cover.jpg",
     });
 
-    // 3. 此时可点击「恢复自动识别」清除自定义封面
+    // 3. 测试「框选截屏设为封面」与「粘贴剪贴板截图」按钮及弹窗内 Ctrl+V 快捷键
+    dialog!.querySelector<HTMLButtonElement>('[data-testid="snip-cover-btn"]')!.click();
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "library_capture_cover_snip")).toBe(true);
+
+    dialog!.querySelector<HTMLButtonElement>('[data-testid="paste-cover-btn"]')!.click();
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "library_set_cover_clipboard")).toBe(true);
+
+    // 4. 此时可点击「恢复自动识别」清除自定义封面
     dialog!.querySelector<HTMLButtonElement>('[data-testid="clear-cover-btn"]')!.click();
     await flushPromises();
     expect(mockCtrl.invocations.some((i) => i.cmd === "library_clear_cover")).toBe(true);

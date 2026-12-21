@@ -527,6 +527,14 @@ function createDefaultHandlers(): Record<
       dataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
       source: "custom",
     }),
+    library_set_cover_clipboard: () => ({
+      dataUrl: "data:image/png;base64,iVBORw0KGgoClipboard==",
+      source: "custom",
+    }),
+    library_capture_cover_snip: () => ({
+      dataUrl: "data:image/png;base64,iVBORw0KGgoSnip==",
+      source: "custom",
+    }),
     library_clear_cover: () => null,
     vault_get_workbench: (args) => makeSampleWorkbench(String(args?.gameId ?? "hollow_knight")),
     vault_diff_snapshots: () => diff,

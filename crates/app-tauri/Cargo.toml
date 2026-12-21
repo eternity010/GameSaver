@@ -19,6 +19,7 @@ gamesaver-rule-engine = { path = "../rule-engine" }
 gamesaver-save-vault = { path = "../save-vault" }
 gamesaver-session-runtime = { path = "../session-runtime" }
 gamesaver-sync-engine = { path = "../sync-engine" }
+png.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

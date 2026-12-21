@@ -61,6 +61,10 @@ export const librarySetCoverFile = (gameId: string, filePath: string) =>
   invoke<CoverAssetView>("library_set_cover_file", { gameId, filePath });
 export const librarySetCoverUrl = (gameId: string, imageUrl: string) =>
   invoke<CoverAssetView>("library_set_cover_url", { gameId, imageUrl });
+export const librarySetCoverClipboard = (gameId: string) =>
+  invoke<CoverAssetView>("library_set_cover_clipboard", { gameId });
+export const libraryCaptureCoverSnip = (gameId: string) =>
+  invoke<CoverAssetView>("library_capture_cover_snip", { gameId });
 export const libraryClearCover = (gameId: string) =>
   invoke<CoverAssetView | null>("library_clear_cover", { gameId });
 

@@ -9,8 +9,18 @@ import {
   DialogRoot,
   DialogTitle,
 } from "reka-ui";
-import { Globe, ImagePlus, Link2, Loader2, RotateCcw, Sparkles, X } from "lucide-vue-next";
-import { computed, ref, watch } from "vue";
+import {
+  ClipboardPaste,
+  Globe,
+  ImagePlus,
+  Link2,
+  Loader2,
+  RotateCcw,
+  Scissors,
+  Sparkles,
+  X,
+} from "lucide-vue-next";
+import { computed, onUnmounted, ref, watch } from "vue";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useLibraryStore } from "../../stores/library";
 import { useToastStore } from "../../stores/toast";
@@ -21,6 +31,7 @@ const toast = useToastStore();
 
 const imageUrl = ref("");
 const busy = ref(false);
+const snipping = ref(false);
 
 const isOpen = computed({
   get: () => Boolean(library.coverPickerGameId),
@@ -47,13 +58,64 @@ const sourceLabel = computed(() => {
   return "默认渐变占位封面";
 });
 
+function onWindowPaste(ev: ClipboardEvent) {
+  if (!isOpen.value || !targetGame.value || busy.value) return;
+  const active = document.activeElement;
+  const isTypingUrl =
+    active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+  const items = Array.from(ev.clipboardData?.items ?? []);
+  const hasImageItem = items.some((it) => it.type.startsWith("image/"));
+  // 若焦点在链接输入框且剪贴板里是文字链接，保留原生文本粘贴；否则直接读取系统剪贴板截图
+  if (isTypingUrl && !hasImageItem) return;
+  ev.preventDefault();
+  void handlePasteClipboard();
+}
+
 watch(
   () => library.coverPickerGameId,
   (gid) => {
     imageUrl.value = "";
-    if (gid) void library.loadCover(gid);
+    if (gid) {
+      void library.loadCover(gid);
+      window.addEventListener("paste", onWindowPaste);
+    } else {
+      window.removeEventListener("paste", onWindowPaste);
+    }
   },
+  { immediate: true },
 );
+
+onUnmounted(() => {
+  window.removeEventListener("paste", onWindowPaste);
+});
+
+async function handleSnipScreenshot() {
+  if (!targetGame.value) return;
+  busy.value = true;
+  snipping.value = true;
+  try {
+    await library.captureCoverSnip(targetGame.value.gameId);
+    toast.push("已截取并保存游戏封面（支持随云目录同步）", "success");
+  } catch (err) {
+    toast.push(extractErrorMessage(err), "warn", 5000);
+  } finally {
+    snipping.value = false;
+    busy.value = false;
+  }
+}
+
+async function handlePasteClipboard() {
+  if (!targetGame.value) return;
+  busy.value = true;
+  try {
+    await library.setCoverClipboard(targetGame.value.gameId);
+    toast.push("已从剪贴板应用游戏封面", "success");
+  } catch (err) {
+    toast.push(`剪贴板读取失败：${extractErrorMessage(err)}`, "warn", 5000);
+  } finally {
+    busy.value = false;
+  }
+}
 
 async function handlePickLocalFile() {
   if (!targetGame.value) return;
@@ -129,7 +191,7 @@ async function handleClearCustom() {
               设置游戏封面 · {{ targetGame.displayName }}
             </DialogTitle>
             <DialogDescription class="mt-0.5 text-xs text-slate-400">
-              推荐横版比例（如 460×215 / 16:9）；封面将复制到应用数据目录安全持久化，不怕原图移动或删除。
+              支持直接框选截屏、按 Ctrl+V 粘贴截图、选择本地图或在线链接；封面会安全持久化并随云端目录同步。
             </DialogDescription>
           </div>
           <DialogClose
@@ -169,17 +231,49 @@ async function handleClearCustom() {
             </div>
           </div>
 
-          <!-- 本地图片 / Steam 官图快捷按钮 -->
+          <div
+            v-if="snipping"
+            class="rounded-lg border border-brand/40 bg-brand/10 px-3 py-2 text-[11px] text-blue-200"
+          >
+            已调起 Windows 框选截屏，请在游戏或网页画面上拖选封面区域（松手即自动设为封面，按 Esc 取消）...
+          </div>
+
+          <!-- 截屏与剪贴板主操作（单机封面最常用） -->
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              :disabled="busy"
+              data-testid="snip-cover-btn"
+              class="inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 font-semibold text-white hover:bg-blue-500 disabled:opacity-45 cursor-pointer"
+              @click="handleSnipScreenshot"
+            >
+              <Loader2 v-if="snipping" :size="14" class="animate-spin" />
+              <Scissors v-else :size="14" />
+              {{ snipping ? "等待框选截屏..." : "框选截屏设为封面" }}
+            </button>
+
+            <button
+              type="button"
+              :disabled="busy"
+              data-testid="paste-cover-btn"
+              class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-guard/15 px-3.5 py-2 font-semibold text-emerald-200 hover:bg-guard/25 disabled:opacity-45 cursor-pointer"
+              @click="handlePasteClipboard"
+            >
+              <ClipboardPaste :size="14" />
+              粘贴剪贴板截图 (Ctrl+V)
+            </button>
+          </div>
+
+          <!-- 本地图片 / Steam 官图辅助入口 -->
           <div class="flex flex-wrap gap-2">
             <button
               type="button"
               :disabled="busy"
               data-testid="pick-cover-file-btn"
-              class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 font-semibold text-white hover:bg-blue-500 disabled:opacity-45 cursor-pointer"
+              class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45 cursor-pointer"
               @click="handlePickLocalFile"
             >
-              <Loader2 v-if="busy" :size="14" class="animate-spin" />
-              <ImagePlus v-else :size="14" />
+              <ImagePlus :size="14" />
               选择本地图片 (PNG/JPG/WebP)
             </button>
 
