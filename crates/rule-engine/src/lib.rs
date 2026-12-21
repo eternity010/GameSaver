@@ -1,5 +1,6 @@
 pub mod discovery;
 pub mod error;
+pub mod identity;
 pub mod manifest;
 pub mod matcher;
 pub mod model;
@@ -12,6 +13,10 @@ pub use discovery::{
     DiscoveredGame, ExecutableCandidate, PeMetadata, PlatformSource,
 };
 pub use error::RuleEngineError;
+pub use identity::{
+    derive_game_identity, extract_dlsite_work_code, strip_title_noise, GameIdentityFingerprint,
+    IdentityBasis, IdentityProbeInput,
+};
 pub use manifest::{
     match_manifest, normalize_title, CompiledManifestIndex, FetchedManifest,
     FileManifestRepository, ManifestFetcher, ManifestMatchQuery, ManifestMatchResult,

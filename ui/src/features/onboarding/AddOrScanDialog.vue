@@ -321,6 +321,9 @@ async function submitRegister() {
                   <div class="truncate text-[11px] text-slate-500">
                     {{ item.executableRel }} · {{ item.installRoot }}
                   </div>
+                  <div class="mt-0.5 truncate font-mono text-[10px] text-slate-500">
+                    ID: {{ item.suggestedGameId }} · {{ item.identityDetail }}
+                  </div>
                 </div>
               </div>
 

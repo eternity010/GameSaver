@@ -1,10 +1,13 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import {
+  syncBindRemoteGame,
   syncDeleteRemote,
   syncGetConflictComparison,
   syncInspectGame,
+  syncListRemoteCatalog,
   syncListRemotes,
+  syncPublishCatalog,
   syncResetRemoteRepo,
   syncResolveConflict,
   syncRunGame,
@@ -16,6 +19,7 @@ import type {
   ConflictComparisonView,
   ConflictResolutionChoice,
   DagRelation,
+  RemoteCatalogItemView,
   RemoteConfigInput,
   RemoteHealthView,
   SyncExecutionOutcome,
@@ -125,6 +129,9 @@ export const useSyncStore = defineStore("sync", () => {
   const conflictComparison = ref<ConflictComparisonView | null>(null);
   const lastRecoveryKey = ref<string | null>(null);
   const healthByRemote = ref<Record<string, RemoteHealthView>>({});
+  const remoteCatalog = ref<RemoteCatalogItemView[]>([]);
+  const catalogLoading = ref(false);
+  const catalogPublishing = ref(false);
 
   const primaryRemote = computed(
     () =>
@@ -292,6 +299,36 @@ export const useSyncStore = defineStore("sync", () => {
     return res;
   }
 
+  async function publishCatalog(remoteId: string) {
+    catalogPublishing.value = true;
+    try {
+      return await syncPublishCatalog(remoteId);
+    } finally {
+      catalogPublishing.value = false;
+    }
+  }
+
+  async function loadRemoteCatalog(remoteId: string) {
+    catalogLoading.value = true;
+    try {
+      const list = await syncListRemoteCatalog(remoteId);
+      remoteCatalog.value = list;
+      return list;
+    } finally {
+      catalogLoading.value = false;
+    }
+  }
+
+  async function bindRemoteGame(
+    remoteId: string,
+    remoteGameId: string,
+    opts?: { localTargetPath?: string | null; applyRule?: boolean; restoreSaves?: boolean },
+  ) {
+    const report = await syncBindRemoteGame(remoteId, remoteGameId, opts);
+    await loadRemoteCatalog(remoteId).catch(() => {});
+    return report;
+  }
+
   function closeConflict() {
     conflictTarget.value = null;
     conflictComparison.value = null;
@@ -310,6 +347,9 @@ export const useSyncStore = defineStore("sync", () => {
     conflictComparison,
     lastRecoveryKey,
     healthByRemote,
+    remoteCatalog,
+    catalogLoading,
+    catalogPublishing,
     setTransferStage,
     clearTransferStage,
     setLastFeedback,
@@ -322,6 +362,9 @@ export const useSyncStore = defineStore("sync", () => {
     unlockE2e,
     inspectGame,
     runSync,
+    publishCatalog,
+    loadRemoteCatalog,
+    bindRemoteGame,
     openConflict,
     resolveActiveConflict,
     closeConflict,

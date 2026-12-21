@@ -1,10 +1,14 @@
-use gamesaver_app_lib::commands::{probe_paths_inner, probe_single_path, save_manual_rule_inner};
+use gamesaver_app_lib::commands::{
+    bind_remote_game_inner, probe_paths_inner, probe_single_path, save_manual_rule_inner,
+};
 use gamesaver_app_lib::state::{DesktopAppState, StoredRemoteConfig};
 use gamesaver_rule_engine::{
     FileScopePolicy, FileScopeRule, PlatformSource, RegistryScopeRule, RuleSource, ScopeRule,
 };
-use gamesaver_save_vault::{RegisterGameRequest, SyncRemoteRecord};
-use gamesaver_sync_engine::BaiduAdapterConfig;
+use gamesaver_save_vault::{
+    CommitSnapshotRequest, RegisterGameRequest, SnapshotKind, SyncRemoteRecord,
+};
+use gamesaver_sync_engine::{BaiduAdapterConfig, OpenDalDriverConfig, SyncCoordinator};
 use std::fs;
 use tempfile::TempDir;
 
@@ -201,5 +205,126 @@ fn save_manual_rule_abstracts_paths_normalizes_hkcu_and_validates_inputs() {
         .unwrap_err()
         .code,
         "VALIDATION_ERROR"
+    );
+}
+
+#[tokio::test]
+async fn multi_machine_catalog_sync_transfers_manual_rule_and_saves_to_renamed_machine_b() {
+    let tmp = TempDir::new().unwrap();
+    let cloud_root = tmp.path().join("shared-cloud");
+    fs::create_dir_all(&cloud_root).unwrap();
+
+    // --- 机器 A：冷门中文游戏，手配规则 + 提交快照 + 推送存档与平台目录 ---
+    let state_a = DesktopAppState::initialize(tmp.path().join("pc-a-data")).unwrap();
+    let game_a = tmp.path().join("PC_A_Games/救生员狂热_1.5");
+    fs::create_dir_all(game_a.join("SaveSlot")).unwrap();
+    fs::write(game_a.join("Game.exe"), b"MZ").unwrap();
+    fs::write(game_a.join("SaveSlot/slot01.dat"), b"pc-a-chapter-5").unwrap();
+
+    let preview_a = probe_single_path(&state_a, &game_a.join("Game.exe")).unwrap();
+    state_a
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: preview_a.suggested_game_id.clone(),
+            display_name: preview_a.display_name.clone(),
+            install_root: game_a.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    save_manual_rule_inner(
+        &state_a,
+        &preview_a.suggested_game_id,
+        vec![ScopeRule::File(FileScopeRule {
+            id: String::new(),
+            root: game_a.join("SaveSlot").to_string_lossy().into_owned(),
+            policy: FileScopePolicy::WholeSubtree,
+            include: Vec::new(),
+            exclude: vec!["**/*.log".into()],
+            max_file_bytes: 64 * 1024 * 1024,
+            max_file_count: 1000,
+        })],
+    )
+    .unwrap();
+    state_a
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: preview_a.suggested_game_id.clone(),
+            kind: SnapshotKind::Manual,
+            device_id: "pc-a".into(),
+            note: Some("pc-a progress".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap();
+
+    let cfg_fs = StoredRemoteConfig::OpenDal(OpenDalDriverConfig::Fs {
+        root: cloud_root.to_string_lossy().into_owned(),
+    });
+    let sealed_a = state_a.seal_remote_config(&cfg_fs).unwrap();
+    state_a
+        .vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "r-nas".into(),
+            name: "SharedNAS".into(),
+            driver: "fs".into(),
+            config_encrypted: sealed_a,
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+    let (storage_a, codec_a) = state_a.get_or_open_plain_remote("r-nas").unwrap();
+    let coord_a = SyncCoordinator::new(
+        "r-nas",
+        state_a.vault.clone(),
+        storage_a,
+        codec_a,
+        state_a.device_identity(),
+    );
+    coord_a
+        .sync_game_auto(&preview_a.suggested_game_id, "main")
+        .await
+        .unwrap();
+    assert_eq!(coord_a.publish_device_catalog().await.unwrap(), 1);
+
+    // --- 机器 B：全新空库，目录改成了完全不同的名字和盘符位置，通过云端目录绑定导入 ---
+    let state_b = DesktopAppState::initialize(tmp.path().join("pc-b-data")).unwrap();
+    let sealed_b = state_b.seal_remote_config(&cfg_fs).unwrap();
+    state_b
+        .vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "r-nas".into(),
+            name: "SharedNAS".into(),
+            driver: "fs".into(),
+            config_encrypted: sealed_b,
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+
+    let game_b = tmp.path().join("PC_B_OtherDrive/Lifeguard_Remastered_v1.6");
+    fs::create_dir_all(&game_b).unwrap();
+    fs::write(game_b.join("Game.exe"), b"MZ").unwrap();
+
+    let rep = bind_remote_game_inner(
+        &state_b,
+        "r-nas",
+        &preview_a.suggested_game_id,
+        Some(&game_b.join("Game.exe").to_string_lossy()),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+
+    assert!(rep.registered_new);
+    assert!(rep.rule_applied);
+    assert!(rep.saves_restored);
+    assert_eq!(rep.game_id, preview_a.suggested_game_id);
+    // B 机直接复用了 A 机的 <gameRoot>/SaveSlot 规则并成功把 A 机存档恢复到 B 机新目录！
+    assert_eq!(
+        fs::read(game_b.join("SaveSlot/slot01.dat")).unwrap(),
+        b"pc-a-chapter-5"
     );
 }

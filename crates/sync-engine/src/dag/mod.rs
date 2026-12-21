@@ -36,6 +36,34 @@ pub struct RemoteCatalogGameEntry {
     pub platform_app_id: Option<String>,
     pub active_branch: String,
     pub rule_yaml: Option<String>,
+    #[serde(default)]
+    pub rule_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedRemoteCatalogGame {
+    pub game_id: String,
+    pub display_name: String,
+    pub executable_rel: String,
+    pub platform_source: String,
+    pub platform_app_id: Option<String>,
+    pub active_branch: String,
+    pub has_rule: bool,
+    pub rule_source: Option<String>,
+    pub rule_yaml: Option<String>,
+    pub from_device_name: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCatalogGameReport {
+    pub game_id: String,
+    pub registered_new: bool,
+    pub rule_applied: bool,
+    pub saves_restored: bool,
+    pub sync_outcome: Option<SyncExecutionOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -263,6 +263,8 @@ pub async fn sync_run_game(
         }
         SyncExecutionOutcome::Pushed { tip_snapshot_id, .. }
         | SyncExecutionOutcome::PulledFastForward { tip_snapshot_id, .. } => {
+            // 同步成功后顺手发布最新跨机平台目录与已识别规则（仅几 KB，失败不影响主同步结果）
+            let _ = coord.publish_device_catalog().await;
             emit_event(
                 &app,
                 EVENT_SYNC_COMPLETED,
@@ -274,6 +276,7 @@ pub async fn sync_run_game(
             );
         }
         SyncExecutionOutcome::UpToDate => {
+            let _ = coord.publish_device_catalog().await;
             if let Ok(game) = state.vault.get_game(&game_id) {
                 let _ = state.vault.upsert_sync_ref(
                     &remote_id,

@@ -21,9 +21,9 @@ pub use crypto::{dpapi_seal, dpapi_unseal};
 pub use dag::{
     init_or_open_remote_repo, unlock_remote_with_recovery_key, BootstrapGameTarget,
     BootstrapOptions, BootstrapReport, ConflictComparisonView, ConflictResolutionChoice,
-    ConflictResolutionResult, DagRelation, DeviceIdentity, RemoteBranchRef,
-    RemoteCatalogDeviceDoc, RemoteCatalogGameEntry, RemoteRepoHandle, SyncCoordinator,
-    SyncExecutionOutcome, SyncExecutionReport, SyncStatusReport,
+    ConflictResolutionResult, DagRelation, DeviceIdentity, ImportCatalogGameReport,
+    MergedRemoteCatalogGame, RemoteBranchRef, RemoteCatalogDeviceDoc, RemoteCatalogGameEntry,
+    RemoteRepoHandle, SyncCoordinator, SyncExecutionOutcome, SyncExecutionReport, SyncStatusReport,
 };
 pub use error::SyncError;
 pub use pack::{

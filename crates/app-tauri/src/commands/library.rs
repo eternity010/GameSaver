@@ -1,12 +1,50 @@
-use crate::commands::dto::{derive_slug, GameListItem, RegisterGameInput, ScannedGamePreview};
+use crate::commands::dto::{GameListItem, RegisterGameInput, ScannedGamePreview};
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
 use gamesaver_rule_engine::{
-    discover_games_in_dir, inspect_single_game_dir, GameProbeInput, PlatformSource,
+    derive_game_identity, discover_games_in_dir, inspect_single_game_dir, normalize_for_compare,
+    GameIdentityFingerprint, GameProbeInput, IdentityProbeInput, PeMetadata, PlatformSource,
 };
 use gamesaver_save_vault::{GameRecord, RegisterGameRequest};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::State;
+
+fn resolve_game_identity(
+    state: &DesktopAppState,
+    install_root: &Path,
+    executable_rel: &Path,
+    display_name: &str,
+    platform_source: PlatformSource,
+    platform_app_id: Option<&str>,
+    pe_metadata: Option<&PeMetadata>,
+) -> GameIdentityFingerprint {
+    let mut fp = derive_game_identity(&IdentityProbeInput {
+        install_root,
+        executable_rel,
+        display_name,
+        platform_source,
+        platform_app_id,
+        pe_metadata,
+    });
+
+    // 若本机已注册过同目录或同平台 AppID 的游戏，沿用已有 game_id 保持平滑兼容
+    if let Ok(existing) = state.vault.list_games() {
+        let root_norm = normalize_for_compare(install_root);
+        let plat_str = serde_json::to_value(platform_source)
+            .ok()
+            .and_then(|v| v.as_str().map(ToString::to_string))
+            .unwrap_or_else(|| "local".to_string());
+        if let Some(found) = existing.into_iter().find(|g| {
+            normalize_for_compare(&g.install_root) == root_norm
+                || (platform_app_id.is_some()
+                    && g.platform_source == plat_str
+                    && g.platform_app_id.as_deref() == platform_app_id)
+        }) {
+            fp.game_id = found.game_id;
+        }
+    }
+    fp
+}
 
 #[tauri::command]
 pub fn library_list_games(
@@ -52,9 +90,17 @@ pub fn library_scan_directory(
     let discovered = discover_games_in_dir(&PathBuf::from(dir.trim()))?;
     let mut previews = Vec::with_capacity(discovered.len());
     for g in discovered {
-        let suggested_game_id = derive_slug(&g.display_name);
+        let identity = resolve_game_identity(
+            &state,
+            &g.install_root,
+            &g.executable_rel,
+            &g.display_name,
+            g.platform_source,
+            g.platform_app_id.as_deref(),
+            g.pe_metadata.as_ref(),
+        );
         let recognition = state.engine.probe(&GameProbeInput {
-            game_id: suggested_game_id.clone(),
+            game_id: identity.game_id.clone(),
             install_root: g.install_root.clone(),
             executable_rel: g.executable_rel.clone(),
             display_name: Some(g.display_name.clone()),
@@ -62,12 +108,14 @@ pub fn library_scan_directory(
             platform_app_id: g.platform_app_id.clone(),
         })?;
         previews.push(ScannedGamePreview {
-            suggested_game_id,
+            suggested_game_id: identity.game_id,
             display_name: g.display_name,
             install_root: g.install_root.to_string_lossy().into_owned(),
             executable_rel: g.executable_rel.to_string_lossy().replace('\\', "/"),
             platform_source: g.platform_source,
             platform_app_id: g.platform_app_id,
+            identity_basis: identity.basis,
+            identity_detail: identity.basis_detail,
             recognition,
         });
     }
@@ -132,7 +180,9 @@ fn infer_steam_metadata_for_game_dir(install_root: &std::path::Path) -> Option<(
     None
 }
 
-fn infer_root_and_exe_rel(exe_path: &std::path::Path) -> Result<(PathBuf, PathBuf), AppErrorPayload> {
+pub(crate) fn infer_root_and_exe_rel(
+    exe_path: &std::path::Path,
+) -> Result<(PathBuf, PathBuf), AppErrorPayload> {
     let parent = exe_path
         .parent()
         .ok_or_else(|| AppErrorPayload::validation("无法解析可执行文件所在目录"))?;
@@ -209,11 +259,19 @@ pub fn probe_single_path(
     };
     let platform_app_id = steam_meta
         .map(|(id, _)| id)
-        .or_else(|| discovered.and_then(|d| d.platform_app_id));
-    let suggested_game_id = derive_slug(&display_name);
+        .or_else(|| discovered.as_ref().and_then(|d| d.platform_app_id.clone()));
+    let identity = resolve_game_identity(
+        state,
+        &install_root,
+        &exe_rel,
+        &display_name,
+        platform_source,
+        platform_app_id.as_deref(),
+        discovered.as_ref().and_then(|d| d.pe_metadata.as_ref()),
+    );
 
     let recognition = state.engine.probe(&GameProbeInput {
-        game_id: suggested_game_id.clone(),
+        game_id: identity.game_id.clone(),
         install_root: install_root.clone(),
         executable_rel: exe_rel.clone(),
         display_name: Some(display_name.clone()),
@@ -222,12 +280,14 @@ pub fn probe_single_path(
     })?;
 
     Ok(ScannedGamePreview {
-        suggested_game_id,
+        suggested_game_id: identity.game_id,
         display_name,
         install_root: install_root.to_string_lossy().into_owned(),
         executable_rel: exe_rel.to_string_lossy().replace('\\', "/"),
         platform_source,
         platform_app_id,
+        identity_basis: identity.basis,
+        identity_detail: identity.basis_detail,
         recognition,
     })
 }
@@ -292,9 +352,17 @@ pub fn probe_paths_inner(
             match discover_games_in_dir(&path) {
                 Ok(discovered) => {
                     for g in discovered {
-                        let suggested_game_id = derive_slug(&g.display_name);
+                        let identity = resolve_game_identity(
+                            state,
+                            &g.install_root,
+                            &g.executable_rel,
+                            &g.display_name,
+                            g.platform_source,
+                            g.platform_app_id.as_deref(),
+                            g.pe_metadata.as_ref(),
+                        );
                         let Ok(recognition) = state.engine.probe(&GameProbeInput {
-                            game_id: suggested_game_id.clone(),
+                            game_id: identity.game_id.clone(),
                             install_root: g.install_root.clone(),
                             executable_rel: g.executable_rel.clone(),
                             display_name: Some(g.display_name.clone()),
@@ -304,12 +372,14 @@ pub fn probe_paths_inner(
                             continue;
                         };
                         let preview = ScannedGamePreview {
-                            suggested_game_id,
+                            suggested_game_id: identity.game_id,
                             display_name: g.display_name,
                             install_root: g.install_root.to_string_lossy().into_owned(),
                             executable_rel: g.executable_rel.to_string_lossy().replace('\\', "/"),
                             platform_source: g.platform_source,
                             platform_app_id: g.platform_app_id,
+                            identity_basis: identity.basis,
+                            identity_detail: identity.basis_detail,
                             recognition,
                         };
                         let key = (

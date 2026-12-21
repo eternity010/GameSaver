@@ -1,7 +1,7 @@
 use super::{
     now_unix, parse_platform_source, sanitize_slug, BootstrapGameTarget, BootstrapOptions,
-    BootstrapReport, RemoteCatalogDeviceDoc, RemoteCatalogGameEntry, SyncCoordinator,
-    SyncExecutionOutcome, REPO_PREFIX,
+    BootstrapReport, ImportCatalogGameReport, MergedRemoteCatalogGame, RemoteCatalogDeviceDoc,
+    RemoteCatalogGameEntry, SyncCoordinator, SyncExecutionOutcome, REPO_PREFIX,
 };
 use crate::error::SyncError;
 use gamesaver_rule_engine::SaveRuleDocument;
@@ -10,15 +10,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 impl SyncCoordinator {
+    /// 将本机全部游戏清单与已确认的跨机可移植存档规则（`rule_yaml`）发布到云端 `catalog/device__<id>.json`
     pub async fn publish_device_catalog(&self) -> Result<usize, SyncError> {
         let games = self.vault.list_games()?;
         let mut entries = Vec::with_capacity(games.len());
         for g in games {
-            let rule_yaml = self
-                .vault
-                .get_active_rule(&g.game_id)
-                .ok()
-                .and_then(|r| serde_yaml::to_string(&r).ok());
+            let active_rule = self.vault.get_active_rule(&g.game_id).ok();
+            let rule_source = active_rule.as_ref().and_then(|r| {
+                serde_json::to_value(r.source)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+            });
+            let rule_yaml = active_rule
+                .as_ref()
+                .and_then(|r| serde_yaml::to_string(r).ok());
             entries.push(RemoteCatalogGameEntry {
                 game_id: g.game_id,
                 display_name: g.display_name,
@@ -27,6 +32,7 @@ impl SyncCoordinator {
                 platform_app_id: g.platform_app_id,
                 active_branch: g.active_branch,
                 rule_yaml,
+                rule_source,
             });
         }
         let count = entries.len();
@@ -47,15 +53,16 @@ impl SyncCoordinator {
         Ok(count)
     }
 
-    /// 新机器冷启动导入：读取远端所有设备目录，为已匹配本机路径的游戏注册实体、导入规则、写入 `<steamId>` 映射并拉取最新存档
-    pub async fn bootstrap_new_machine(
-        &self,
-        opts: BootstrapOptions,
-    ) -> Result<BootstrapReport, SyncError> {
+    /// 读取并合并云端所有设备发布的跨机游戏目录与已识别规则（同 `game_id` 优先保留最新且含规则的版本）
+    pub async fn list_remote_catalog(&self) -> Result<Vec<MergedRemoteCatalogGame>, SyncError> {
         let catalog_dir = format!("{REPO_PREFIX}/catalog");
-        let files = self.storage.list(&catalog_dir).await?;
-        let mut merged_games: HashMap<String, (i64, RemoteCatalogGameEntry)> = HashMap::new();
+        let files = match self.storage.list(&catalog_dir).await {
+            Ok(list) => list,
+            Err(SyncError::NotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
 
+        let mut merged: HashMap<String, MergedRemoteCatalogGame> = HashMap::new();
         for entry in files {
             if entry.is_dir || !entry.path.ends_with(".json") {
                 continue;
@@ -65,16 +72,130 @@ impl SyncCoordinator {
             let doc: RemoteCatalogDeviceDoc =
                 serde_json::from_slice(&plain).map_err(|e| SyncError::Codec(e.to_string()))?;
             for g in doc.games {
-                let replace = merged_games
-                    .get(&g.game_id)
-                    .map(|(ts, _)| doc.updated_at >= *ts)
-                    .unwrap_or(true);
+                let candidate = MergedRemoteCatalogGame {
+                    has_rule: g.rule_yaml.is_some(),
+                    game_id: g.game_id.clone(),
+                    display_name: g.display_name,
+                    executable_rel: g.executable_rel,
+                    platform_source: g.platform_source,
+                    platform_app_id: g.platform_app_id,
+                    active_branch: g.active_branch,
+                    rule_source: g.rule_source,
+                    rule_yaml: g.rule_yaml,
+                    from_device_name: doc.device_name.clone(),
+                    updated_at: doc.updated_at,
+                };
+                let replace = match merged.get(&g.game_id) {
+                    None => true,
+                    Some(prev) => {
+                        candidate.updated_at > prev.updated_at
+                            || (candidate.updated_at == prev.updated_at
+                                && candidate.has_rule
+                                && !prev.has_rule)
+                    }
+                };
                 if replace {
-                    merged_games.insert(g.game_id.clone(), (doc.updated_at, g));
+                    merged.insert(g.game_id, candidate);
                 }
             }
         }
 
+        let mut out: Vec<MergedRemoteCatalogGame> = merged.into_values().collect();
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then(a.display_name.cmp(&b.display_name))
+        });
+        Ok(out)
+    }
+
+    /// 单游戏跨机绑定与导入：
+    /// - 本机未注册时：沿用云端 `game_id` 绑定到本机安装目录与启动文件，实现异名/换盘符无缝接管；
+    /// - 导入云端跨机可移植 `rule_yaml`（冷门游戏免二次学习）；
+    /// - 可选立即拉取云端最新存档并恢复到本机工作区。
+    pub async fn import_remote_catalog_game(
+        &self,
+        remote_game: &MergedRemoteCatalogGame,
+        local_game_id_override: Option<&str>,
+        local_install_root: Option<PathBuf>,
+        local_executable_rel: Option<PathBuf>,
+        apply_rule: bool,
+        restore_saves: bool,
+    ) -> Result<ImportCatalogGameReport, SyncError> {
+        let target_game_id = local_game_id_override
+            .unwrap_or(&remote_game.game_id)
+            .to_string();
+        let existing = self.vault.get_game(&target_game_id).ok();
+        let mut registered_new = false;
+
+        if existing.is_none() {
+            let install_root = local_install_root.ok_or_else(|| {
+                SyncError::InvalidConflictState(format!(
+                    "游戏 `{}` 尚未在本机注册，请先指定本机安装目录或启动文件",
+                    remote_game.display_name
+                ))
+            })?;
+            let executable_rel =
+                local_executable_rel.unwrap_or_else(|| PathBuf::from(&remote_game.executable_rel));
+            let platform_source = parse_platform_source(&remote_game.platform_source);
+            self.vault.register_game(RegisterGameRequest {
+                game_id: target_game_id.clone(),
+                display_name: remote_game.display_name.clone(),
+                install_root,
+                executable_rel,
+                platform_source,
+                platform_app_id: remote_game.platform_app_id.clone(),
+            })?;
+            registered_new = true;
+        } else if let Some(new_root) = local_install_root {
+            let _ = self.vault.update_game_install_root(&target_game_id, &new_root);
+        }
+
+        let mut rule_applied = false;
+        if apply_rule {
+            if let Some(yaml) = &remote_game.rule_yaml {
+                let mut doc: SaveRuleDocument =
+                    serde_yaml::from_str(yaml).map_err(|e| SyncError::Codec(e.to_string()))?;
+                doc.game_id = target_game_id.clone();
+                self.vault.set_active_rule(&target_game_id, doc)?;
+                rule_applied = true;
+            }
+        }
+
+        let mut saves_restored = false;
+        let mut sync_outcome = None;
+        if restore_saves && target_game_id == remote_game.game_id {
+            let rep = self
+                .sync_game_auto(&target_game_id, &remote_game.active_branch)
+                .await?;
+            if matches!(
+                rep.outcome,
+                SyncExecutionOutcome::PulledFastForward {
+                    workspace_updated: true,
+                    ..
+                }
+            ) {
+                saves_restored = true;
+            }
+            sync_outcome = Some(rep.outcome);
+        }
+
+        Ok(ImportCatalogGameReport {
+            game_id: target_game_id,
+            registered_new,
+            rule_applied,
+            saves_restored,
+            sync_outcome,
+        })
+    }
+
+    /// 新机器冷启动导入：读取远端所有设备目录，为已匹配本机路径的游戏注册实体、导入规则、写入 `<steamId>` 映射并拉取最新存档
+    pub async fn bootstrap_new_machine(
+        &self,
+        opts: BootstrapOptions,
+    ) -> Result<BootstrapReport, SyncError> {
+        let merged_list = self.list_remote_catalog().await?;
+        let discovered_remote_games = merged_list.len();
         let targets_by_id: HashMap<&str, &BootstrapGameTarget> = opts
             .local_targets
             .iter()
@@ -84,42 +205,38 @@ impl SyncCoordinator {
         let mut registered_games = Vec::new();
         let mut restored_games = Vec::new();
 
-        for (game_id, (_, remote_game)) in &merged_games {
-            let Some(target) = targets_by_id.get(game_id.as_str()) else {
+        for remote_game in &merged_list {
+            let Some(target) = targets_by_id.get(remote_game.game_id.as_str()) else {
                 continue;
             };
-            let platform_source = parse_platform_source(&remote_game.platform_source);
-            self.vault.register_game(RegisterGameRequest {
-                game_id: game_id.clone(),
-                display_name: remote_game.display_name.clone(),
-                install_root: target.local_install_root.clone(),
-                executable_rel: PathBuf::from(&remote_game.executable_rel),
-                platform_source,
-                platform_app_id: remote_game.platform_app_id.clone(),
-            })?;
+            let rep = self
+                .import_remote_catalog_game(
+                    remote_game,
+                    None,
+                    Some(target.local_install_root.clone()),
+                    None,
+                    true,
+                    false,
+                )
+                .await?;
             if let Some(sid) = &target.steam_id_override {
                 self.vault
-                    .set_steam_id_override(game_id, Some(sid.as_str()))?;
+                    .set_steam_id_override(&rep.game_id, Some(sid.as_str()))?;
             }
-            if let Some(yaml) = &remote_game.rule_yaml {
-                let doc: SaveRuleDocument =
-                    serde_yaml::from_str(yaml).map_err(|e| SyncError::Codec(e.to_string()))?;
-                self.vault.set_active_rule(game_id, doc)?;
-            }
-            registered_games.push(game_id.clone());
+            registered_games.push(rep.game_id.clone());
 
             if opts.restore_saves {
-                let rep = self
-                    .sync_game_auto(game_id, &remote_game.active_branch)
+                let sync_rep = self
+                    .sync_game_auto(&rep.game_id, &remote_game.active_branch)
                     .await?;
                 if matches!(
-                    rep.outcome,
+                    sync_rep.outcome,
                     SyncExecutionOutcome::PulledFastForward {
                         workspace_updated: true,
                         ..
                     }
                 ) {
-                    restored_games.push(game_id.clone());
+                    restored_games.push(rep.game_id);
                 }
             }
         }
@@ -127,7 +244,7 @@ impl SyncCoordinator {
         registered_games.sort();
         restored_games.sort();
         Ok(BootstrapReport {
-            discovered_remote_games: merged_games.len(),
+            discovered_remote_games,
             registered_games,
             restored_games,
         })

@@ -87,6 +87,19 @@ export interface GameRecord {
   updated_at: number;
 }
 
+export type IdentityBasis =
+  | "steam_app_id"
+  | "gog_app_id"
+  | "epic_app_id"
+  | "dlsite_work_code"
+  | "unity_product"
+  | "rpgm_system"
+  | "renpy_options"
+  | "godot_config"
+  | "package_json_name"
+  | "pe_product_info"
+  | "normalized_title";
+
 export interface ScannedGamePreview {
   suggestedGameId: string;
   displayName: string;
@@ -94,6 +107,8 @@ export interface ScannedGamePreview {
   executableRel: string;
   platformSource: PlatformSource;
   platformAppId: string | null;
+  identityBasis: IdentityBasis;
+  identityDetail: string;
   recognition: RecognitionOutcome;
 }
 
@@ -318,6 +333,34 @@ export interface SyncExecutionReport {
   game_id: string;
   branch_name: string;
   outcome: SyncExecutionOutcome;
+}
+
+export interface PublishCatalogReport {
+  remoteId: string;
+  publishedGames: number;
+}
+
+export interface RemoteCatalogItemView {
+  gameId: string;
+  displayName: string;
+  executableRel: string;
+  platformSource: string;
+  platformAppId: string | null;
+  activeBranch: string;
+  hasRule: boolean;
+  ruleSource: string | null;
+  fromDeviceName: string;
+  updatedAt: number;
+  localMatchedGameId: string | null;
+  localHasRule: boolean;
+}
+
+export interface ImportCatalogGameReport {
+  gameId: string;
+  registeredNew: boolean;
+  ruleApplied: boolean;
+  savesRestored: boolean;
+  syncOutcome: SyncExecutionOutcome | null;
 }
 
 export interface ConflictComparisonView {

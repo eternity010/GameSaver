@@ -5,6 +5,7 @@ import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage } from "../../utils/format";
 import BaiduOAuthFields, { type BaiduAuthState } from "./BaiduOAuthFields.vue";
+import CloudCatalogSection from "./CloudCatalogSection.vue";
 import RemoteListSection from "./RemoteListSection.vue";
 
 const sync = useSyncStore();
@@ -164,6 +165,9 @@ async function handleSaveRemote() {
 
       <!-- 已配置远端管理区（删除 / 测试连接 / 重置云端标记 / 设为默认） -->
       <RemoteListSection />
+
+      <!-- 跨机游戏目录与已识别存档规则同步 -->
+      <CloudCatalogSection />
 
       <!-- 添加新远端 -->
       <div class="rounded-xl border border-slate-800 bg-surface p-5">

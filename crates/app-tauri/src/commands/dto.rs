@@ -1,5 +1,5 @@
 use crate::state::StoredRemoteConfig;
-use gamesaver_rule_engine::{PlatformSource, RecognitionOutcome, SaveRuleDocument};
+use gamesaver_rule_engine::{IdentityBasis, PlatformSource, RecognitionOutcome, SaveRuleDocument};
 use gamesaver_save_vault::{
     BranchInfo, GameRecord, GcReport, RuleSuggestionRecord, ScrubReport, SnapshotSummary,
     WorkspaceDiff,
@@ -32,6 +32,8 @@ pub struct ScannedGamePreview {
     pub executable_rel: String,
     pub platform_source: PlatformSource,
     pub platform_app_id: Option<String>,
+    pub identity_basis: IdentityBasis,
+    pub identity_detail: String,
     pub recognition: RecognitionOutcome,
 }
 
@@ -112,19 +114,6 @@ pub struct ManifestInfoView {
     pub entry_count: usize,
     pub etag: Option<String>,
     pub compiled_at: i64,
-}
-
-pub(crate) fn derive_slug(name: &str) -> String {
-    let raw: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect();
-    let parts: Vec<&str> = raw.split('-').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        format!("game-{}", &uuid::Uuid::new_v4().to_string()[..8])
-    } else {
-        parts.join("-")
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]

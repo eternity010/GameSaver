@@ -11,10 +11,13 @@ import type {
   GameListItem,
   GameRecord,
   GameWorkbenchBundle,
+  ImportCatalogGameReport,
   LaunchOutcome,
   ManifestInfoView,
+  PublishCatalogReport,
   RegisterGameInput,
   RemoteBodyManifest,
+  RemoteCatalogItemView,
   RemoteConfigInput,
   RemoteHealthView,
   RestoreReport,
@@ -143,6 +146,22 @@ export const syncInspectGame = (remoteId: string, gameId: string, branch: string
   invoke<SyncStatusReport>("sync_inspect_game", { remoteId, gameId, branch });
 export const syncRunGame = (remoteId: string, gameId: string, branch: string) =>
   invoke<SyncExecutionReport>("sync_run_game", { remoteId, gameId, branch });
+export const syncPublishCatalog = (remoteId: string) =>
+  invoke<PublishCatalogReport>("sync_publish_catalog", { remoteId });
+export const syncListRemoteCatalog = (remoteId: string) =>
+  invoke<RemoteCatalogItemView[]>("sync_list_remote_catalog", { remoteId });
+export const syncBindRemoteGame = (
+  remoteId: string,
+  remoteGameId: string,
+  opts?: { localTargetPath?: string | null; applyRule?: boolean; restoreSaves?: boolean },
+) =>
+  invoke<ImportCatalogGameReport>("sync_bind_remote_game", {
+    remoteId,
+    remoteGameId,
+    localTargetPath: opts?.localTargetPath ?? null,
+    applyRule: opts?.applyRule ?? true,
+    restoreSaves: opts?.restoreSaves ?? true,
+  });
 export const syncGetConflictComparison = (
   remoteId: string,
   gameId: string,

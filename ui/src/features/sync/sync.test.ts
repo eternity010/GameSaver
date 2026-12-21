@@ -14,6 +14,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
+const dialogOpenMock = vi.fn().mockResolvedValue(null);
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: (...args: unknown[]) => dialogOpenMock(...args),
+}));
+
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (eventName: string, cb: (ev: { event: string; payload: unknown }) => void) => {
     let set = mockCtrl.listeners.get(eventName);
@@ -105,6 +111,51 @@ describe("SyncCenter: Baidu OAuth, Remote Health Check, Reset & Deletion", () =>
       .click();
     await flushPromises();
     expect(mockCtrl.invocations.some((i) => i.cmd === "sync_delete_remote")).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("publishes local catalog, lists cloud games/rules, imports rules and binds remote games to local exe", async () => {
+    dialogOpenMock.mockResolvedValueOnce("E:\\LocalGames\\Lifeguard_v1.6\\Game.exe");
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).setView("sync");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="cloud-catalog-section"]').exists()).toBe(true);
+
+    // 1. 上传本机目录与已识别规则 -> 自动拉取并展示云端目录
+    await wrapper.find('[data-testid="publish-catalog-btn"]').trigger("click");
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_publish_catalog")).toBe(true);
+    expect(wrapper.find('[data-testid="remote-catalog-item-dlsite-rj01234567"]').text()).toContain(
+      "救生员狂热",
+    );
+    expect(wrapper.find('[data-testid="remote-catalog-item-indie_mystery"]').text()).toContain(
+      "本机已关联",
+    );
+
+    // 2. 本机已关联游戏一键导入云端规则
+    await wrapper.find('[data-testid="apply-remote-rule-btn-indie_mystery"]').trigger("click");
+    await flushPromises();
+    const applyCall = mockCtrl.invocations.find(
+      (i) => i.cmd === "sync_bind_remote_game" && i.args?.remoteGameId === "indie_mystery",
+    );
+    expect(applyCall?.args?.localTargetPath).toBeNull();
+    expect(applyCall?.args?.applyRule).toBe(true);
+
+    // 3. 本机未注册的冷门云端游戏，选择本机 .exe 直接沿用云端 gameId 绑定并导入规则与存档
+    await wrapper.find('[data-testid="bind-exe-btn-dlsite-rj01234567"]').trigger("click");
+    await flushPromises();
+    const bindCall = mockCtrl.invocations.find(
+      (i) => i.cmd === "sync_bind_remote_game" && i.args?.remoteGameId === "dlsite-rj01234567",
+    );
+    expect(bindCall?.args?.localTargetPath).toBe("E:\\LocalGames\\Lifeguard_v1.6\\Game.exe");
     wrapper.unmount();
   });
 });
