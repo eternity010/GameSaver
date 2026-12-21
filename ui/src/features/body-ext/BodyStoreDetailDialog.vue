@@ -54,9 +54,11 @@ const deletingVersionId = ref<string | null>(null);
 const confirmDeleteVersionId = ref<string | null>(null);
 
 const installTask = computed(() =>
-  props.card ? notifications.activeTaskForGame(props.card.gameId, "body_install") : null,
+  props.card ? notifications.latestVisibleTaskForGame(props.card.gameId, "body_install") : null,
 );
-const isInstalling = computed(() => installing.value || Boolean(installTask.value));
+const isInstalling = computed(
+  () => installing.value || installTask.value?.status === "running",
+);
 
 watch(
   () => [props.card, props.open] as const,
@@ -135,6 +137,37 @@ async function handleInstall() {
     toast.push(`下载安装失败：${extractErrorMessage(err)}`, "error");
   } finally {
     installing.value = false;
+  }
+}
+
+async function handleCancelInstall(transferId: string) {
+  try {
+    await notifications.cancelTransfer(transferId);
+    toast.push("已请求取消安装任务", "info");
+  } catch (err) {
+    toast.push(`取消失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleRetryInstall(transferId: string) {
+  try {
+    const res = await notifications.retryTransfer(transferId);
+    await library.loadGames();
+    if (props.card) void library.loadCover(props.card.gameId, true);
+    toast.push(`${res.gameName}：${res.stage}`, "success");
+    emit("installed");
+    emit("update:open", false);
+  } catch (err) {
+    toast.push(`续传安装失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleDiscardInstall(transferId: string) {
+  try {
+    const res = await notifications.discardTransfer(transferId);
+    toast.push(`已清理暂存（释放 ${formatBytes(res.reclaimedBytes)}）`, "info");
+  } catch (err) {
+    toast.push(`清理失败：${extractErrorMessage(err)}`, "error");
   }
 }
 
@@ -324,7 +357,11 @@ async function handleDeleteVersion(versionId: string) {
           <TransferProgressCard
             v-if="installTask"
             :task="installTask"
+            :busy="Boolean(notifications.busyTransferIds[installTask.transferId])"
             test-id="body-install-progress"
+            @cancel="handleCancelInstall"
+            @retry="handleRetryInstall"
+            @discard="handleDiscardInstall"
           />
         </div>
 

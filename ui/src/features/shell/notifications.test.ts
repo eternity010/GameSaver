@@ -137,7 +137,7 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     // 清理已完成任务
     await wrapper.find('[data-testid="notif-clear-tasks"]').trigger("click");
     await flushPromises();
-    expect(panel.text()).toContain("当前没有传输或打包任务");
+    expect(panel.text()).toContain("当前没有传输或暂存任务");
     wrapper.unmount();
   });
 
@@ -206,6 +206,115 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     const banner = wrapper.find('[data-testid="banner-workspace-diff"]');
     expect(banner.exists()).toBe(true);
     expect(banner.text()).toContain("注册表 1");
+    wrapper.unmount();
+  });
+
+  it("hydrates interrupted staged transfers on startup and supports retry, cancel and staging discard", async () => {
+    mockCtrl.handlers.body_ext_list_transfers = () => [
+      {
+        transferId: "tx-recovered-1",
+        gameId: "hollow_knight",
+        gameName: "Hollow Knight",
+        remoteId: "remote-1",
+        kind: "body_upload",
+        direction: "push",
+        status: "interrupted",
+        phase: "uploading",
+        stage: "上次传输已中断（本地暂存归档完整，可跳过前置阶段直接续传）",
+        percent: 65,
+        doneBytes: 26 * 1024 * 1024,
+        totalBytes: 40 * 1024 * 1024,
+        doneFiles: 120,
+        totalFiles: 120,
+        versionId: "v-rec-1",
+        archiveReady: true,
+        stagingBytes: 40 * 1024 * 1024,
+        uploadedParts: 6,
+        totalParts: 10,
+        errorMessage: null,
+        canCancel: false,
+        canRetry: true,
+        canDiscard: true,
+        createdAt: 1735005000,
+        updatedAt: 1735005100,
+      },
+    ];
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    // 1. 启动自动恢复中断任务并在 TopBar 显示「待续传 (1)」
+    const topBtn = wrapper.find('[data-testid="notification-center-btn"]');
+    expect(topBtn.text()).toContain("待续传 (1)");
+
+    // 2. 打开通知中心，检查阶段步进条、分片进度与暂存体积
+    await topBtn.trigger("click");
+    await flushPromises();
+    const card = wrapper.find('[data-testid="notif-task-tx-recovered-1"]');
+    expect(card.exists()).toBe(true);
+    expect(card.text()).toContain("打包 ✓");
+    expect(card.text()).toContain("校验 ✓");
+    expect(card.text()).toContain("分片 6/10");
+    expect(card.text()).toContain("暂存 40.0 MB · 可续传");
+    expect(card.find('[data-testid="task-retry-btn"]').text()).toContain("跳过前置直接续传");
+
+    // 3. 点击「跳过前置直接续传」触发 body_ext_retry_transfer
+    await card.find('[data-testid="task-retry-btn"]').trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_retry_transfer" && i.args?.transferId === "tx-recovered-1",
+      ),
+    ).toBe(true);
+    expect(card.text()).toContain("100%");
+
+    // 4. 推送新的进行中任务，测试「取消任务」与「清理暂存」管控闭环
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "tx-live-cancel",
+      gameId: "elden_ring",
+      gameName: "Elden Ring",
+      direction: "push",
+      kind: "body_upload",
+      phase: "uploading",
+      stage: "正在分片上传纯净本体归档 (50%)",
+      doneBytes: 20 * 1024 * 1024,
+      totalBytes: 40 * 1024 * 1024,
+      doneFiles: 50,
+      totalFiles: 50,
+      percent: 50,
+      status: "running",
+      archiveReady: true,
+      stagingBytes: 40 * 1024 * 1024,
+      canCancel: true,
+      canRetry: false,
+      canDiscard: false,
+    });
+    await flushPromises();
+
+    const liveCard = wrapper.find('[data-testid="notif-task-tx-live-cancel"]');
+    await liveCard.find('[data-testid="task-cancel-btn"]').trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_cancel_transfer" && i.args?.transferId === "tx-live-cancel",
+      ),
+    ).toBe(true);
+
+    // 取消后显示「清理暂存」，点击释放空间并从列表移除
+    const discardBtn = liveCard.find('[data-testid="task-discard-btn"]');
+    expect(discardBtn.exists()).toBe(true);
+    await discardBtn.trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_discard_transfer" && i.args?.transferId === "tx-live-cancel",
+      ),
+    ).toBe(true);
+    expect(wrapper.find('[data-testid="notif-task-tx-live-cancel"]').exists()).toBe(false);
     wrapper.unmount();
   });
 });

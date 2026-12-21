@@ -1,5 +1,6 @@
 pub mod baidu_oauth;
 pub mod body_ext;
+pub mod body_transfers;
 pub mod catalog_sync;
 pub mod cover_capture;
 pub mod covers;
@@ -13,6 +14,7 @@ pub mod vault;
 
 pub use baidu_oauth::*;
 pub use body_ext::*;
+pub use body_transfers::*;
 pub use catalog_sync::*;
 pub use cover_capture::*;
 pub use covers::*;

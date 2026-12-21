@@ -37,6 +37,9 @@ pub enum SyncError {
     #[error("冲突分支不存在或状态无效：{0}")]
     InvalidConflictState(String),
 
+    #[error("传输任务已取消")]
+    Cancelled,
+
     #[error("编解码失败：{0}")]
     Codec(String),
 

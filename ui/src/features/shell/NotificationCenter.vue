@@ -15,13 +15,18 @@ import {
 } from "lucide-vue-next";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import TransferProgressCard from "../../components/TransferProgressCard.vue";
+import { useLibraryStore } from "../../stores/library";
 import { useNotificationsStore, type TaskKind } from "../../stores/notifications";
+import { useToastStore } from "../../stores/toast";
+import { extractErrorMessage, formatBytes } from "../../utils/format";
 
+const library = useLibraryStore();
 const notifications = useNotificationsStore();
+const toast = useToastStore();
 const rootRef = ref<HTMLElement | null>(null);
 
 const hasFinishedTasks = computed(() =>
-  notifications.tasks.some((t) => t.status !== "running"),
+  notifications.tasks.some((t) => t.status !== "running" && t.stagingBytes === 0),
 );
 
 function taskKindLabel(kind: TaskKind): string {
@@ -40,6 +45,39 @@ function formatClock(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+async function handleCancel(transferId: string) {
+  try {
+    await notifications.cancelTransfer(transferId);
+    toast.push("已发送取消指令，正在停止传输并保留可用检查点", "info");
+  } catch (err) {
+    toast.push(`取消失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleRetry(transferId: string) {
+  try {
+    const res = await notifications.retryTransfer(transferId);
+    if (res.kind === "body_install") {
+      await library.loadGames();
+      void library.loadCover(res.gameId, true);
+    }
+    toast.push(`${res.gameName}：${res.stage}`, "success");
+  } catch (err) {
+    toast.push(`续传重试失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleDiscard(transferId: string) {
+  try {
+    const res = await notifications.discardTransfer(transferId);
+    const freed =
+      res.reclaimedBytes > 0 ? `，释放暂存空间 ${formatBytes(res.reclaimedBytes)}` : "";
+    toast.push(`已清理任务记录${freed}`, "info");
+  } catch (err) {
+    toast.push(`清理暂存失败：${extractErrorMessage(err)}`, "error");
+  }
 }
 
 function handleDocumentClick(ev: MouseEvent) {
@@ -70,9 +108,11 @@ onUnmounted(() => {
         'relative flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer',
         notifications.primaryRunningTask
           ? 'border-live/50 bg-live/15 text-sky-100 hover:bg-live/20'
-          : notifications.panelOpen
-            ? 'border-slate-600 bg-elevated text-white'
-            : 'border-slate-800 bg-surface text-slate-300 hover:border-slate-700 hover:text-white',
+          : notifications.recoverableTasks.length > 0
+            ? 'border-warn/50 bg-warn/10 text-amber-100 hover:bg-warn/15'
+            : notifications.panelOpen
+              ? 'border-slate-600 bg-elevated text-white'
+              : 'border-slate-800 bg-surface text-slate-300 hover:border-slate-700 hover:text-white',
       ]"
       @click="notifications.togglePanel()"
     >
@@ -91,7 +131,13 @@ onUnmounted(() => {
       </template>
       <template v-else>
         <Bell :size="14" />
-        <span class="hidden sm:inline">通知</span>
+        <span class="hidden sm:inline">
+          {{
+            notifications.recoverableTasks.length > 0
+              ? `待续传 (${notifications.recoverableTasks.length})`
+              : "通知"
+          }}
+        </span>
       </template>
 
       <span
@@ -106,7 +152,7 @@ onUnmounted(() => {
     <div
       v-if="notifications.panelOpen"
       data-testid="notification-center-panel"
-      class="absolute right-0 top-full z-50 mt-2 flex max-h-[78vh] w-96 flex-col overflow-hidden rounded-xl border border-slate-700/90 bg-surface shadow-2xl shadow-black/60"
+      class="absolute right-0 top-full z-50 mt-2 flex max-h-[80vh] w-[26rem] flex-col overflow-hidden rounded-xl border border-slate-700/90 bg-surface shadow-2xl shadow-black/60"
     >
       <div class="flex items-center justify-between border-b border-slate-800 px-4 py-3">
         <div class="flex items-center gap-2">
@@ -117,6 +163,12 @@ onUnmounted(() => {
             class="rounded-full bg-live/15 px-2 py-0.5 text-[10px] font-semibold text-live"
           >
             {{ notifications.runningTasks.length }} 进行中
+          </span>
+          <span
+            v-else-if="notifications.recoverableTasks.length > 0"
+            class="rounded-full bg-warn/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200"
+          >
+            {{ notifications.recoverableTasks.length }} 待处理
           </span>
         </div>
         <button
@@ -130,10 +182,9 @@ onUnmounted(() => {
       </div>
 
       <div class="flex-1 space-y-4 overflow-y-auto p-3.5 text-xs">
-        <!-- 活跃与近期任务 -->
         <div data-testid="notif-task-list" class="space-y-2">
           <div class="flex items-center justify-between">
-            <span class="text-[11px] font-semibold text-slate-400">后台传输与打包任务</span>
+            <span class="text-[11px] font-semibold text-slate-400">后台传输与暂存任务</span>
             <button
               v-if="hasFinishedTasks"
               type="button"
@@ -149,7 +200,7 @@ onUnmounted(() => {
             v-if="!notifications.tasks.length"
             class="rounded-lg border border-dashed border-slate-800 bg-canvas/50 px-3 py-3 text-center text-[11px] text-slate-500"
           >
-            当前没有传输或打包任务
+            当前没有传输或暂存任务
           </div>
 
           <div v-for="task in notifications.tasks" :key="task.transferId" class="space-y-1">
@@ -167,11 +218,17 @@ onUnmounted(() => {
                 {{ formatClock(task.updatedAt) }}
               </span>
             </div>
-            <TransferProgressCard :task="task" :test-id="`notif-task-${task.transferId}`" />
+            <TransferProgressCard
+              :task="task"
+              :busy="Boolean(notifications.busyTransferIds[task.transferId])"
+              :test-id="`notif-task-${task.transferId}`"
+              @cancel="handleCancel"
+              @retry="handleRetry"
+              @discard="handleDiscard"
+            />
           </div>
         </div>
 
-        <!-- 历史通知记录 -->
         <div data-testid="notif-history-list" class="space-y-2 border-t border-slate-800 pt-3">
           <div class="flex items-center justify-between">
             <span class="text-[11px] font-semibold text-slate-400">

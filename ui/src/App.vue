@@ -38,6 +38,7 @@ onMounted(async () => {
     session.refresh().catch(() => {}),
     sync.loadRemotes().catch(() => {}),
     settings.load().catch(() => {}),
+    notifications.hydrateBodyTransfers().catch(() => {}),
   ]);
 
   unlisteners.push(

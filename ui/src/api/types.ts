@@ -484,3 +484,36 @@ export interface StoreBodyInstallResult {
   savesRestored: boolean;
   safetySnapshotId: string | null;
 }
+
+export interface BodyTransferRecordView {
+  transferId: string;
+  gameId: string;
+  gameName: string;
+  remoteId: string;
+  kind: "body_upload" | "body_install";
+  direction: "push" | "pull";
+  status: "running" | "done" | "error" | "cancelled" | "interrupted";
+  phase: string;
+  stage: string;
+  percent: number;
+  doneBytes: number;
+  totalBytes: number;
+  doneFiles: number;
+  totalFiles: number;
+  versionId: string | null;
+  archiveReady: boolean;
+  stagingBytes: number;
+  uploadedParts: number;
+  totalParts: number;
+  errorMessage: string | null;
+  canCancel: boolean;
+  canRetry: boolean;
+  canDiscard: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DiscardTransferResult {
+  transferId: string;
+  reclaimedBytes: number;
+}

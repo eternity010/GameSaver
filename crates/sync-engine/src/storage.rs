@@ -5,13 +5,46 @@ use opendal::{ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_TARGET_PACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// 远端读写进度回调：`(done_bytes, total_bytes)`（当 `total_bytes == 0` 时表示总长未知）
 pub type TransferProgressFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// 传输任务协作式取消标记
+pub type CancelFlag = Arc<AtomicBool>;
+
+/// 分片上传断点续传检查点（如百度网盘 4 MiB 分片 `upload_id` + 已成功分片序号）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MultipartResumeState {
+    pub upload_id: String,
+    pub uploaded_parts: Vec<usize>,
+    pub total_parts: usize,
+}
+
+/// 分片续传检查点持久化回调
+pub type ResumeCheckpointFn = Arc<dyn Fn(&MultipartResumeState) + Send + Sync>;
+
+/// 流式文件传输选项（进度、取消令牌与分片续传检查点）
+#[derive(Clone, Default)]
+pub struct FileTransferOptions {
+    pub on_progress: Option<TransferProgressFn>,
+    pub cancel: Option<CancelFlag>,
+    pub resume: Option<MultipartResumeState>,
+    pub on_checkpoint: Option<ResumeCheckpointFn>,
+}
+
+impl FileTransferOptions {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RemoteCapabilities {
@@ -67,6 +100,54 @@ pub trait RemoteStorage: Send + Sync {
             cb(total, total);
         }
         Ok(())
+    }
+    /// 从本地磁盘文件上传到远端（支持进度、取消与分片续传检查点）
+    async fn write_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        opts: FileTransferOptions,
+    ) -> Result<(), SyncError> {
+        if opts.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        let path_owned = local_path.to_path_buf();
+        let data = tokio::task::spawn_blocking(move || std::fs::read(&path_owned))
+            .await
+            .map_err(|e| SyncError::Storage(format!("读取本地暂存文件失败：{e}")))??;
+        if opts.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        self.write_with_progress(remote_path, Bytes::from(data), opts.on_progress)
+            .await
+    }
+    /// 从远端流式下载到本地磁盘文件（支持进度与取消）
+    async fn read_to_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        opts: FileTransferOptions,
+    ) -> Result<u64, SyncError> {
+        if opts.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        let data = self
+            .read_with_progress(remote_path, opts.on_progress.clone())
+            .await?;
+        if opts.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        let len = data.len() as u64;
+        let path_owned = local_path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Some(parent) = path_owned.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path_owned, &data)
+        })
+        .await
+        .map_err(|e| SyncError::Storage(format!("写入本地暂存文件失败：{e}")))??;
+        Ok(len)
     }
     async fn delete(&self, path: &str) -> Result<(), SyncError>;
 }

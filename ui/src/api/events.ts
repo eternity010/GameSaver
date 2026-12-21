@@ -52,15 +52,26 @@ export interface AppEventPayloads {
     transferId: string;
     gameId: string;
     gameName?: string;
+    remoteId?: string;
     direction: "push" | "pull";
     kind?: "save_sync" | "body_upload" | "body_install";
+    phase?: string;
     stage: string;
     doneBytes: number;
     totalBytes: number;
     doneFiles?: number;
     totalFiles?: number;
     percent?: number;
-    status?: "running" | "done" | "error";
+    status?: "running" | "done" | "error" | "cancelled" | "interrupted";
+    versionId?: string | null;
+    archiveReady?: boolean;
+    stagingBytes?: number;
+    uploadedParts?: number;
+    totalParts?: number;
+    errorMessage?: string | null;
+    canCancel?: boolean;
+    canRetry?: boolean;
+    canDiscard?: boolean;
   };
   "sync://conflict-detected": {
     gameId: string;

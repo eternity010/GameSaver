@@ -1,4 +1,7 @@
-use gamesaver_body_archive_ext::{BodyArchiveService, BodyTransferProgress};
+use gamesaver_body_archive_ext::{
+    BodyArchiveError, BodyArchiveService, BodyTransferDirection, BodyTransferPhase,
+    BodyTransferProgress, BodyTransferRecord, BodyTransferStatus, StagingStore,
+};
 use gamesaver_rule_engine::{
     DefaultPathResolver, FileScopePolicy, FileScopeRule, MachinePathContext, PlatformSource,
     RuleSource, SaveRuleDocument, ScopeRule, RULE_SCHEMA_VERSION,
@@ -9,6 +12,7 @@ use gamesaver_sync_engine::{
     VaultBodyExclusionProvider,
 };
 use std::fs;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
@@ -250,4 +254,243 @@ async fn package_and_install_with_progress_emits_monotonic_stage_updates() {
     assert!(downs.iter().any(|p| p.phase == "verifying"));
     assert!(downs.iter().any(|p| p.phase == "extracting" && p.done_files == 2));
     assert!(downs.windows(2).all(|w| w[1].percent >= w[0].percent));
+}
+
+#[tokio::test]
+async fn staged_upload_failure_preserves_archive_retry_skips_repackaging_and_auto_cleans() {
+    let tmp = TempDir::new().unwrap();
+    let game_dir = tmp.path().join("Games/ResumeUpload");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Game.exe"), vec![b'X'; 8192]).unwrap();
+
+    let resolver = Arc::new(DefaultPathResolver::new(MachinePathContext::default()));
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver,
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    let fault_storage = Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let storage: Arc<dyn RemoteStorage> = fault_storage.clone();
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+    let service = BodyArchiveService::new(
+        storage.clone(),
+        repo.codec,
+        Arc::new(VaultBodyExclusionProvider::new(vault)),
+    );
+
+    let store = StagingStore::new(tmp.path().join("staging-index"));
+    let staging_disk = tmp.path().join("game-disk-staging");
+    let mut rec = BodyTransferRecord {
+        transfer_id: "tx-resume-up".into(),
+        game_id: "resume-game".into(),
+        game_name: "Resume Game".into(),
+        remote_id: "baidu".into(),
+        direction: BodyTransferDirection::Upload,
+        status: BodyTransferStatus::Queued,
+        phase: BodyTransferPhase::Queued,
+        stage: "queued".into(),
+        percent: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        done_files: 0,
+        total_files: 0,
+        source_dir: Some(game_dir.clone()),
+        executable_rel: Some("Game.exe".into()),
+        target_dir: None,
+        version_id: Some("ver-fixed-1".into()),
+        payload_dir: None,
+        archive_path: None,
+        archive_ready: false,
+        archive_bytes: 0,
+        total_raw_bytes: 0,
+        archive_blake3: None,
+        excluded_patterns: vec![],
+        multipart_resume: None,
+        staging_bytes: 0,
+        error_message: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+
+    // 首次上传在写入远端 ZIP 时注入失败：本地暂存归档必须保持完整可续传
+    fault_storage.fail_once_on_write(fault_storage.write_count() + 1);
+    let err = service
+        .run_staged_upload(
+            &store,
+            &mut rec,
+            Some(&staging_disk),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(!matches!(err, BodyArchiveError::Cancelled));
+    assert_eq!(rec.status, BodyTransferStatus::Failed);
+    assert!(rec.archive_ready);
+    assert!(rec.staging_bytes > 0);
+    let staged_zip = rec.archive_path.clone().unwrap();
+    assert!(staged_zip.is_file());
+
+    // 模拟崩溃恢复与重试：第二轮重试必须直接跳过打包阶段，并完成后自动清理本地暂存归档
+    let retry_phases: Arc<Mutex<Vec<BodyTransferPhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = retry_phases.clone();
+    let manifest = service
+        .run_staged_upload(
+            &store,
+            &mut rec,
+            Some(&staging_disk),
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::new(move |r| {
+                sink.lock().unwrap().push(r.phase);
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manifest.version_id, "ver-fixed-1");
+    let phases = retry_phases.lock().unwrap().clone();
+    assert!(!phases.contains(&BodyTransferPhase::Packaging));
+    assert!(phases.contains(&BodyTransferPhase::Uploading));
+    assert!(phases.contains(&BodyTransferPhase::Cleaning));
+    assert!(!staged_zip.exists());
+    assert_eq!(rec.staging_bytes, 0);
+}
+
+#[tokio::test]
+async fn staged_install_recovers_interrupted_skips_download_and_swaps_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let game_dir = tmp.path().join("Games/AtomicInstall");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Hero.exe"), b"NEW-HERO-BINARY").unwrap();
+
+    let resolver = Arc::new(DefaultPathResolver::new(MachinePathContext::default()));
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver,
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    let storage: Arc<dyn RemoteStorage> =
+        Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+    let service = BodyArchiveService::new(
+        storage.clone(),
+        repo.codec,
+        Arc::new(VaultBodyExclusionProvider::new(vault)),
+    );
+    let manifest = service
+        .package_and_upload("atomic-game", "Atomic Game", &game_dir, "Hero.exe")
+        .await
+        .unwrap();
+
+    // 目标目录已有旧版文件，提前取消安装时绝不可破坏原有目录
+    let target_dir = tmp.path().join("Managed/atomic-game");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("old_marker.txt"), b"KEEP-ME-SAFE").unwrap();
+
+    let store = StagingStore::new(tmp.path().join("staging-index"));
+    let mut rec = BodyTransferRecord {
+        transfer_id: "tx-install-1".into(),
+        game_id: "atomic-game".into(),
+        game_name: "Atomic Game".into(),
+        remote_id: "baidu".into(),
+        direction: BodyTransferDirection::Install,
+        status: BodyTransferStatus::Running,
+        phase: BodyTransferPhase::Downloading,
+        stage: "running".into(),
+        percent: 20,
+        done_bytes: 0,
+        total_bytes: 0,
+        done_files: 0,
+        total_files: 0,
+        source_dir: None,
+        executable_rel: Some("Hero.exe".into()),
+        target_dir: Some(target_dir.clone()),
+        version_id: Some(manifest.version_id.clone()),
+        payload_dir: None,
+        archive_path: None,
+        archive_ready: false,
+        archive_bytes: 0,
+        total_raw_bytes: 0,
+        archive_blake3: None,
+        excluded_patterns: vec![],
+        multipart_resume: None,
+        staging_bytes: 0,
+        error_message: None,
+        created_at: 200,
+        updated_at: 200,
+    };
+    store.save_record(&rec).unwrap();
+
+    // 1. 模拟进程重启恢复：Running 任务自动变为 Interrupted
+    let recovered = store.recover_interrupted_on_startup();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, BodyTransferStatus::Interrupted);
+
+    // 2. 携带已置位取消令牌执行：应立即取消且绝不破坏原有 target_dir
+    let err = service
+        .run_staged_install(
+            &store,
+            &mut rec,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BodyArchiveError::Cancelled));
+    assert_eq!(rec.status, BodyTransferStatus::Cancelled);
+    assert_eq!(
+        fs::read(target_dir.join("old_marker.txt")).unwrap(),
+        b"KEEP-ME-SAFE"
+    );
+
+    // 3. 模拟本地已有校验完成的暂存压缩包后重试安装：必须跳过下载、原子切换目录并清理暂存
+    let zip_wire = storage
+        .read(&format!(
+            "gamesaver-v2/bodies/atomic-game/{}.zip",
+            manifest.version_id
+        ))
+        .await
+        .unwrap();
+    let payload_dir = store.payload_dir_for(&rec.transfer_id, None);
+    fs::create_dir_all(&payload_dir).unwrap();
+    let arch_path = payload_dir.join("archive.zip");
+    fs::write(&arch_path, &zip_wire).unwrap();
+    rec.payload_dir = Some(payload_dir);
+    rec.archive_path = Some(arch_path.clone());
+    rec.archive_ready = true;
+    store.save_record(&rec).unwrap();
+
+    let phases: Arc<Mutex<Vec<BodyTransferPhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let p_sink = phases.clone();
+    let (_, rep) = service
+        .run_staged_install(
+            &store,
+            &mut rec,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::new(move |r| {
+                p_sink.lock().unwrap().push(r.phase);
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep.extracted_files, 1);
+    assert_eq!(fs::read(target_dir.join("Hero.exe")).unwrap(), b"NEW-HERO-BINARY");
+    assert!(!target_dir.join("old_marker.txt").exists());
+    assert!(!arch_path.exists());
+    assert_eq!(rec.staging_bytes, 0);
+
+    // 清理测试：discard_record 彻底删除暂存记录
+    let _ = store.discard_record(&rec.transfer_id).unwrap();
+    assert!(store.load_all().is_empty());
 }

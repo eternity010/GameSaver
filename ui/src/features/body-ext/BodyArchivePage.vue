@@ -39,8 +39,10 @@ const detailOpen = ref(false);
 const activeCard = computed(
   () => cards.value.find((c) => c.gameId === activeCardId.value) ?? null,
 );
-const activeUploadTask = computed(() => notifications.activeTaskByKind("body_upload"));
-const isUploading = computed(() => uploading.value || Boolean(activeUploadTask.value));
+const activeUploadTask = computed(() => notifications.latestVisibleTaskByKind("body_upload"));
+const isUploading = computed(
+  () => uploading.value || activeUploadTask.value?.status === "running",
+);
 
 const filteredCards = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -104,6 +106,34 @@ async function handleQuickUpload() {
 function openCardDetail(card: StoreBodyCardView) {
   activeCardId.value = card.gameId;
   detailOpen.value = true;
+}
+
+async function handleCancelTransfer(transferId: string) {
+  try {
+    await notifications.cancelTransfer(transferId);
+    toast.push("已发送取消指令", "info");
+  } catch (err) {
+    toast.push(`取消失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleRetryTransfer(transferId: string) {
+  try {
+    const res = await notifications.retryTransfer(transferId);
+    toast.push(`${res.gameName}：${res.stage}`, "success");
+    await refreshStore();
+  } catch (err) {
+    toast.push(`续传失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleDiscardTransfer(transferId: string) {
+  try {
+    const res = await notifications.discardTransfer(transferId);
+    toast.push(`已清理暂存（释放 ${formatBytes(res.reclaimedBytes)}）`, "info");
+  } catch (err) {
+    toast.push(`清理失败：${extractErrorMessage(err)}`, "error");
+  }
 }
 
 onMounted(() => {
@@ -206,7 +236,11 @@ watch(
       <TransferProgressCard
         v-if="activeUploadTask"
         :task="activeUploadTask"
+        :busy="Boolean(notifications.busyTransferIds[activeUploadTask.transferId])"
         test-id="store-upload-progress"
+        @cancel="handleCancelTransfer"
+        @retry="handleRetryTransfer"
+        @discard="handleDiscardTransfer"
       />
 
       <!-- 未配置远端状态 -->

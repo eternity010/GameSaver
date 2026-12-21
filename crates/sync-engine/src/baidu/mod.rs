@@ -1,17 +1,19 @@
+mod transfer;
+
 use crate::error::SyncError;
 use crate::storage::{
-    normalize_rel_path, RemoteCapabilities, RemoteEntry, RemoteStorage, TransferProgressFn,
-    DEFAULT_TARGET_PACK_BYTES,
+    normalize_rel_path, FileTransferOptions, RemoteCapabilities, RemoteEntry, RemoteStorage,
+    TransferProgressFn, DEFAULT_TARGET_PACK_BYTES,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use md5::{Digest, Md5};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
-const BAIDU_SLICE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const BAIDU_SLICE_BYTES: usize = 4 * 1024 * 1024;
 const BAIDU_ERR_NOT_FOUND: i64 = -9;
 const BAIDU_ERR_FILE_NOT_EXIST: i64 = -7;
 const BAIDU_ERR_TOKEN_EXPIRED: i64 = -6;
@@ -239,13 +241,13 @@ struct LiveTokenState {
 }
 
 /// 百度网盘专用适配器：实现与 OpenDAL 完全相同的 `RemoteStorage` Trait。
-/// - 4 MiB 分片 MD5 预创建 + superfile2 上传 + create 合并；
+/// - 4 MiB 磁盘流式分片 MD5 预创建 + superfile2 断点续传 + create 合并；
 /// - 针对 HTTP 429 与 errno 31034 做指数退避重试；
 /// - 若配置了 `app_key` + `secret_key` + `refresh_token`，遇到到期或 `errno=-6` 自动续期重试；
 /// - `supports_range_read = false`（上层自动走 Packfile 整包拉取缓存，极大幅降低请求数）。
 pub struct BaiduNetdiskStorage {
-    client: Client,
-    cfg: BaiduAdapterConfig,
+    pub(super) client: Client,
+    pub(super) cfg: BaiduAdapterConfig,
     token_state: RwLock<LiveTokenState>,
 }
 
@@ -269,7 +271,7 @@ impl BaiduNetdiskStorage {
         })
     }
 
-    async fn current_access_token(&self) -> Result<String, SyncError> {
+    pub(super) async fn current_access_token(&self) -> Result<String, SyncError> {
         let needs_proactive_refresh = {
             let guard = self.token_state.read().await;
             guard
@@ -317,7 +319,7 @@ impl BaiduNetdiskStorage {
         Ok(refreshed.access_token)
     }
 
-    fn full_remote_path(&self, rel: &str) -> String {
+    pub(super) fn full_remote_path(&self, rel: &str) -> String {
         let root = self.cfg.remote_root.trim_end_matches('/');
         let norm = normalize_rel_path(rel);
         if norm.is_empty() {
@@ -334,7 +336,10 @@ impl BaiduNetdiskStorage {
             .to_string()
     }
 
-    async fn send_json_with_retry<F, Fut>(&self, mut make_req: F) -> Result<serde_json::Value, SyncError>
+    pub(super) async fn send_json_with_retry<F, Fut>(
+        &self,
+        mut make_req: F,
+    ) -> Result<serde_json::Value, SyncError>
     where
         F: FnMut(String) -> Fut,
         Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -441,7 +446,10 @@ impl BaiduNetdiskStorage {
         Ok(out)
     }
 
-    async fn resolve_fs_id(&self, rel_path: &str) -> Result<Option<(u64, RemoteEntry)>, SyncError> {
+    pub(super) async fn resolve_fs_id(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<(u64, RemoteEntry)>, SyncError> {
         let full = self.full_remote_path(rel_path);
         let parent = full
             .rsplit_once('/')
@@ -484,202 +492,6 @@ impl BaiduNetdiskStorage {
             }
         }
         Ok(None)
-    }
-    async fn read_internal(
-        &self,
-        path: &str,
-        on_progress: Option<TransferProgressFn>,
-    ) -> Result<Bytes, SyncError> {
-        let (fs_id, _) = self
-            .resolve_fs_id(path)
-            .await?
-            .ok_or_else(|| SyncError::NotFound(path.to_string()))?;
-
-        let metas_url = format!(
-            "{}/rest/2.0/xpan/multimedia",
-            self.cfg.pan_api_base.trim_end_matches('/')
-        );
-        let fsids_param = format!("[{fs_id}]");
-        let meta = self
-            .send_json_with_retry(|token| {
-                self.client
-                    .get(&metas_url)
-                    .query(&[
-                        ("method", "filemetas"),
-                        ("access_token", token.as_str()),
-                        ("fsids", fsids_param.as_str()),
-                        ("dlink", "1"),
-                    ])
-                    .send()
-            })
-            .await?;
-
-        let dlink = meta
-            .get("list")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|item| item.get("dlink"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| SyncError::Storage("filemetas 未返回 dlink".into()))?;
-
-        let expected_size = meta
-            .get("list")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|item| item.get("size"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-
-        let token = self.current_access_token().await?;
-        let sep = if dlink.contains('?') { '&' } else { '?' };
-        let dl_url = format!("{dlink}{sep}access_token={token}");
-        let mut resp = self
-            .client
-            .get(&dl_url)
-            .send()
-            .await
-            .map_err(|e| SyncError::Storage(format!("下载 dlink 失败：{e}")))?;
-        if !resp.status().is_success() {
-            return Err(SyncError::Storage(format!(
-                "下载 dlink 返回状态 {}",
-                resp.status()
-            )));
-        }
-        let total_bytes = resp.content_length().unwrap_or(expected_size);
-        let mut buf = Vec::with_capacity(total_bytes.min(64 * 1024 * 1024) as usize);
-        if let Some(cb) = &on_progress {
-            cb(0, total_bytes);
-        }
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| SyncError::Storage(format!("读取下载流失败：{e}")))?
-        {
-            buf.extend_from_slice(&chunk);
-            if let Some(cb) = &on_progress {
-                let done = buf.len() as u64;
-                cb(done, total_bytes.max(done));
-            }
-        }
-        Ok(Bytes::from(buf))
-    }
-
-    async fn write_internal(
-        &self,
-        path: &str,
-        data: Bytes,
-        on_progress: Option<TransferProgressFn>,
-    ) -> Result<(), SyncError> {
-        let full = self.full_remote_path(path);
-        let total_bytes = data.len() as u64;
-        if let Some(cb) = &on_progress {
-            cb(0, total_bytes);
-        }
-        let slices: Vec<&[u8]> = if data.is_empty() {
-            vec![&[]]
-        } else {
-            data.chunks(BAIDU_SLICE_BYTES).collect()
-        };
-        let block_md5s: Vec<String> = slices.iter().map(|s| md5_hex(s)).collect();
-        let block_list_json =
-            serde_json::to_string(&block_md5s).map_err(|e| SyncError::Codec(e.to_string()))?;
-
-        // 1. precreate
-        let pre_url = format!(
-            "{}/rest/2.0/xpan/file",
-            self.cfg.pan_api_base.trim_end_matches('/')
-        );
-        let size_str = data.len().to_string();
-        let pre = self
-            .send_json_with_retry(|token| {
-                self.client
-                    .post(&pre_url)
-                    .query(&[
-                        ("method", "precreate"),
-                        ("access_token", token.as_str()),
-                    ])
-                    .form(&[
-                        ("path", full.as_str()),
-                        ("size", size_str.as_str()),
-                        ("isdir", "0"),
-                        ("autoinit", "1"),
-                        ("rtype", "3"), // 覆盖同名文件（幂等写语义）
-                        ("block_list", block_list_json.as_str()),
-                    ])
-                    .send()
-            })
-            .await?;
-
-        let uploadid = pre
-            .get("uploadid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let return_type = pre.get("return_type").and_then(|v| v.as_i64()).unwrap_or(1);
-
-        // return_type == 2 表示超秒传已直接命中，无需分片上传
-        if return_type == 2 {
-            if let Some(cb) = &on_progress {
-                cb(total_bytes, total_bytes);
-            }
-            return Ok(());
-        }
-
-        let pcs_url = format!(
-            "{}/rest/2.0/pcs/superfile2",
-            self.cfg.pcs_api_base.trim_end_matches('/')
-        );
-        let mut uploaded_bytes: u64 = 0;
-        for (partseq, slice) in slices.iter().enumerate() {
-            let seq_str = partseq.to_string();
-            let payload = slice.to_vec();
-            self.send_json_with_retry(|token| {
-                let part = reqwest::multipart::Part::bytes(payload.clone()).file_name("chunk");
-                let form = reqwest::multipart::Form::new().part("file", part);
-                self.client
-                    .post(&pcs_url)
-                    .query(&[
-                        ("method", "upload"),
-                        ("access_token", token.as_str()),
-                        ("type", "tmpfile"),
-                        ("path", full.as_str()),
-                        ("uploadid", uploadid.as_str()),
-                        ("partseq", seq_str.as_str()),
-                    ])
-                    .multipart(form)
-                    .send()
-            })
-            .await?;
-            uploaded_bytes = uploaded_bytes.saturating_add(slice.len() as u64);
-            if let Some(cb) = &on_progress {
-                cb(uploaded_bytes.min(total_bytes), total_bytes);
-            }
-        }
-
-        // 3. create 合并生效
-        self.send_json_with_retry(|token| {
-            self.client
-                .post(&pre_url)
-                .query(&[
-                    ("method", "create"),
-                    ("access_token", token.as_str()),
-                ])
-                .form(&[
-                    ("path", full.as_str()),
-                    ("size", size_str.as_str()),
-                    ("isdir", "0"),
-                    ("rtype", "3"),
-                    ("uploadid", uploadid.as_str()),
-                    ("block_list", block_list_json.as_str()),
-                ])
-                .send()
-        })
-        .await?;
-
-        if let Some(cb) = &on_progress {
-            cb(total_bytes, total_bytes);
-        }
-        Ok(())
     }
 }
 
@@ -738,6 +550,25 @@ impl RemoteStorage for BaiduNetdiskStorage {
         self.write_internal(path, data, on_progress).await
     }
 
+    async fn write_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        opts: FileTransferOptions,
+    ) -> Result<(), SyncError> {
+        self.write_file_internal(remote_path, local_path, opts).await
+    }
+
+    async fn read_to_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        opts: FileTransferOptions,
+    ) -> Result<u64, SyncError> {
+        self.read_to_file_internal(remote_path, local_path, opts)
+            .await
+    }
+
     async fn delete(&self, path: &str) -> Result<(), SyncError> {
         let full = self.full_remote_path(path);
         let url = format!(
@@ -764,10 +595,4 @@ impl RemoteStorage for BaiduNetdiskStorage {
             Err(e) => Err(e),
         }
     }
-}
-
-fn md5_hex(bytes: &[u8]) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(bytes);
-    crate::crypto::hex_encode(&hasher.finalize())
 }

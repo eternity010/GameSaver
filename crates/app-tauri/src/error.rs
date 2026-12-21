@@ -92,6 +92,20 @@ impl From<SyncError> for AppErrorPayload {
 
 impl From<BodyArchiveError> for AppErrorPayload {
     fn from(err: BodyArchiveError) -> Self {
-        Self::new("INTERNAL", err.to_string(), true, None)
+        match &err {
+            BodyArchiveError::Cancelled => {
+                Self::new("TRANSFER_CANCELLED", err.to_string(), true, None)
+            }
+            BodyArchiveError::InsufficientDiskSpace { .. } => {
+                Self::new("INSUFFICIENT_DISK_SPACE", err.to_string(), true, None)
+            }
+            BodyArchiveError::TransferAlreadyRunning(_) => {
+                Self::new("TRANSFER_ALREADY_RUNNING", err.to_string(), true, None)
+            }
+            BodyArchiveError::TransferNotFound(_) => {
+                Self::new("TRANSFER_NOT_FOUND", err.to_string(), false, None)
+            }
+            _ => Self::new("INTERNAL", err.to_string(), true, None),
+        }
     }
 }

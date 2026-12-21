@@ -97,6 +97,10 @@ pub fn run() {
             commands::body_ext_list_store,
             commands::body_ext_delete_version,
             commands::body_ext_install,
+            commands::body_ext_list_transfers,
+            commands::body_ext_cancel_transfer,
+            commands::body_ext_retry_transfer,
+            commands::body_ext_discard_transfer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GameSaver v2 Tauri application");

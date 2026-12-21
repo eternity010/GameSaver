@@ -1,17 +1,26 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
+import {
+  bodyExtCancelTransfer,
+  bodyExtDiscardTransfer,
+  bodyExtListTransfers,
+  bodyExtRetryTransfer,
+} from "../api/commands";
 import type { AppEventPayloads } from "../api/events";
+import type { BodyTransferRecordView, DiscardTransferResult } from "../api/types";
 import type { ToastItem } from "./toast";
 
 export type TaskKind = "save_sync" | "body_upload" | "body_install";
-export type TaskStatus = "running" | "done" | "error";
+export type TaskStatus = "running" | "done" | "error" | "cancelled" | "interrupted";
 
 export interface TaskProgressItem {
   transferId: string;
   gameId: string;
   gameName: string;
+  remoteId?: string;
   kind: TaskKind;
   direction: "push" | "pull";
+  phase: string;
   stage: string;
   doneBytes: number;
   totalBytes: number;
@@ -19,6 +28,15 @@ export interface TaskProgressItem {
   totalFiles: number;
   percent: number;
   status: TaskStatus;
+  versionId?: string | null;
+  archiveReady: boolean;
+  stagingBytes: number;
+  uploadedParts: number;
+  totalParts: number;
+  errorMessage?: string | null;
+  canCancel: boolean;
+  canRetry: boolean;
+  canDiscard: boolean;
   startedAt: number;
   updatedAt: number;
 }
@@ -35,13 +53,51 @@ export interface NotificationEntry {
 const MAX_TASKS = 30;
 const MAX_HISTORY = 80;
 
+function isRecoverableStatus(status: TaskStatus): boolean {
+  return status === "error" || status === "cancelled" || status === "interrupted";
+}
+
+function viewToTaskItem(v: BodyTransferRecordView): TaskProgressItem {
+  return {
+    transferId: v.transferId,
+    gameId: v.gameId,
+    gameName: v.gameName,
+    remoteId: v.remoteId,
+    kind: v.kind,
+    direction: v.direction,
+    phase: v.phase,
+    stage: v.stage,
+    doneBytes: v.doneBytes,
+    totalBytes: v.totalBytes,
+    doneFiles: v.doneFiles,
+    totalFiles: v.totalFiles,
+    percent: v.percent,
+    status: v.status,
+    versionId: v.versionId,
+    archiveReady: v.archiveReady,
+    stagingBytes: v.stagingBytes,
+    uploadedParts: v.uploadedParts,
+    totalParts: v.totalParts,
+    errorMessage: v.errorMessage,
+    canCancel: v.canCancel,
+    canRetry: v.canRetry,
+    canDiscard: v.canDiscard,
+    startedAt: v.createdAt * 1000,
+    updatedAt: v.updatedAt * 1000,
+  };
+}
+
 export const useNotificationsStore = defineStore("notifications", () => {
   const tasks = ref<TaskProgressItem[]>([]);
   const history = ref<NotificationEntry[]>([]);
   const panelOpen = ref(false);
+  const busyTransferIds = ref<Record<string, boolean>>({});
 
   const runningTasks = computed(() => tasks.value.filter((t) => t.status === "running"));
   const primaryRunningTask = computed(() => runningTasks.value[0] ?? null);
+  const recoverableTasks = computed(() =>
+    tasks.value.filter((t) => isRecoverableStatus(t.status) || t.stagingBytes > 0),
+  );
   const unreadCount = computed(() => history.value.filter((n) => !n.read).length);
 
   function activeTaskForGame(gameId: string, kind?: TaskKind): TaskProgressItem | null {
@@ -52,15 +108,49 @@ export const useNotificationsStore = defineStore("notifications", () => {
     );
   }
 
+  function latestVisibleTaskForGame(gameId: string, kind?: TaskKind): TaskProgressItem | null {
+    const running = activeTaskForGame(gameId, kind);
+    if (running) return running;
+    return (
+      tasks.value.find(
+        (t) =>
+          t.gameId === gameId &&
+          (!kind || t.kind === kind) &&
+          (isRecoverableStatus(t.status) || t.stagingBytes > 0),
+      ) ?? null
+    );
+  }
+
   function activeTaskByKind(kind: TaskKind): TaskProgressItem | null {
     return tasks.value.find((t) => t.status === "running" && t.kind === kind) ?? null;
   }
 
+  function latestVisibleTaskByKind(kind: TaskKind): TaskProgressItem | null {
+    const running = activeTaskByKind(kind);
+    if (running) return running;
+    return (
+      tasks.value.find(
+        (t) => t.kind === kind && (isRecoverableStatus(t.status) || t.stagingBytes > 0),
+      ) ?? null
+    );
+  }
+
+  function upsertTask(next: TaskProgressItem) {
+    const idx = tasks.value.findIndex((t) => t.transferId === next.transferId);
+    if (idx >= 0) {
+      const updated = [...tasks.value];
+      updated[idx] = next;
+      tasks.value = updated;
+    } else {
+      tasks.value = [next, ...tasks.value].slice(0, MAX_TASKS);
+    }
+  }
+
   function applyTransferProgress(payload: AppEventPayloads["sync://transfer-progress"]) {
     const now = Date.now();
-    const idx = tasks.value.findIndex((t) => t.transferId === payload.transferId);
-    const prev = idx >= 0 ? tasks.value[idx] : null;
+    const prev = tasks.value.find((t) => t.transferId === payload.transferId) ?? null;
     const status: TaskStatus = payload.status ?? "running";
+    const kind: TaskKind = payload.kind ?? prev?.kind ?? "save_sync";
     let percent = payload.percent;
     if (percent === undefined) {
       if (status === "done") {
@@ -72,12 +162,15 @@ export const useNotificationsStore = defineStore("notifications", () => {
       }
     }
     const clampedPercent = Math.max(0, Math.min(100, Math.round(percent)));
-    const next: TaskProgressItem = {
+    const isBodyTask = kind === "body_upload" || kind === "body_install";
+    upsertTask({
       transferId: payload.transferId,
       gameId: payload.gameId,
       gameName: payload.gameName?.trim() || prev?.gameName || payload.gameId,
-      kind: payload.kind ?? prev?.kind ?? "save_sync",
+      remoteId: payload.remoteId ?? prev?.remoteId,
+      kind,
       direction: payload.direction,
+      phase: payload.phase ?? prev?.phase ?? (status === "done" ? "done" : "running"),
       stage: payload.stage,
       doneBytes: payload.doneBytes,
       totalBytes: payload.totalBytes,
@@ -85,15 +178,63 @@ export const useNotificationsStore = defineStore("notifications", () => {
       totalFiles: payload.totalFiles ?? prev?.totalFiles ?? 0,
       percent: clampedPercent,
       status,
+      versionId: payload.versionId ?? prev?.versionId,
+      archiveReady: payload.archiveReady ?? prev?.archiveReady ?? false,
+      stagingBytes: payload.stagingBytes ?? prev?.stagingBytes ?? 0,
+      uploadedParts: payload.uploadedParts ?? prev?.uploadedParts ?? 0,
+      totalParts: payload.totalParts ?? prev?.totalParts ?? 0,
+      errorMessage: payload.errorMessage ?? (status === "error" ? prev?.errorMessage : null),
+      canCancel: payload.canCancel ?? (isBodyTask && status === "running"),
+      canRetry: payload.canRetry ?? (isBodyTask && isRecoverableStatus(status)),
+      canDiscard: payload.canDiscard ?? (isBodyTask && status !== "running"),
       startedAt: prev?.startedAt ?? now,
       updatedAt: now,
-    };
-    if (idx >= 0) {
-      const updated = [...tasks.value];
-      updated[idx] = next;
-      tasks.value = updated;
-    } else {
-      tasks.value = [next, ...tasks.value].slice(0, MAX_TASKS);
+    });
+  }
+
+  async function hydrateBodyTransfers() {
+    const records = await bodyExtListTransfers();
+    for (const rec of records) {
+      upsertTask(viewToTaskItem(rec));
+    }
+  }
+
+  async function cancelTransfer(transferId: string): Promise<BodyTransferRecordView> {
+    busyTransferIds.value = { ...busyTransferIds.value, [transferId]: true };
+    try {
+      const updated = await bodyExtCancelTransfer(transferId);
+      upsertTask(viewToTaskItem(updated));
+      return updated;
+    } finally {
+      const next = { ...busyTransferIds.value };
+      delete next[transferId];
+      busyTransferIds.value = next;
+    }
+  }
+
+  async function retryTransfer(transferId: string): Promise<BodyTransferRecordView> {
+    busyTransferIds.value = { ...busyTransferIds.value, [transferId]: true };
+    try {
+      const updated = await bodyExtRetryTransfer(transferId);
+      upsertTask(viewToTaskItem(updated));
+      return updated;
+    } finally {
+      const next = { ...busyTransferIds.value };
+      delete next[transferId];
+      busyTransferIds.value = next;
+    }
+  }
+
+  async function discardTransfer(transferId: string): Promise<DiscardTransferResult> {
+    busyTransferIds.value = { ...busyTransferIds.value, [transferId]: true };
+    try {
+      const res = await bodyExtDiscardTransfer(transferId);
+      tasks.value = tasks.value.filter((t) => t.transferId !== transferId);
+      return res;
+    } finally {
+      const next = { ...busyTransferIds.value };
+      delete next[transferId];
+      busyTransferIds.value = next;
     }
   }
 
@@ -105,7 +246,16 @@ export const useNotificationsStore = defineStore("notifications", () => {
     const now = Date.now();
     tasks.value = tasks.value.map((t) =>
       t.gameId === gameId && t.kind === kind && t.status === "running"
-        ? { ...t, status: "done", percent: 100, stage, updatedAt: now }
+        ? {
+            ...t,
+            status: "done",
+            phase: "done",
+            percent: 100,
+            stage,
+            canCancel: false,
+            canRetry: false,
+            updatedAt: now,
+          }
         : t,
     );
   }
@@ -144,19 +294,27 @@ export const useNotificationsStore = defineStore("notifications", () => {
   }
 
   function clearFinishedTasks() {
-    tasks.value = tasks.value.filter((t) => t.status === "running");
+    tasks.value = tasks.value.filter((t) => t.status === "running" || t.stagingBytes > 0);
   }
 
   return {
     tasks,
     history,
     panelOpen,
+    busyTransferIds,
     runningTasks,
     primaryRunningTask,
+    recoverableTasks,
     unreadCount,
     activeTaskForGame,
+    latestVisibleTaskForGame,
     activeTaskByKind,
+    latestVisibleTaskByKind,
     applyTransferProgress,
+    hydrateBodyTransfers,
+    cancelTransfer,
+    retryTransfer,
+    discardTransfer,
     markGameTasksCompleted,
     recordNotification,
     togglePanel,

@@ -31,6 +31,7 @@ pub use pack::{
     PackIndexEntry, PackInputEntry, UnpackedObject, GSPK_FORMAT_VERSION, GSPK_MAGIC,
 };
 pub use storage::{
-    FaultInjectableMemoryStorage, OpenDalDriverConfig, OpenDalStorage, RemoteCapabilities,
-    RemoteEntry, RemoteStorage, TransferProgressFn, DEFAULT_TARGET_PACK_BYTES,
+    CancelFlag, FaultInjectableMemoryStorage, FileTransferOptions, MultipartResumeState,
+    OpenDalDriverConfig, OpenDalStorage, RemoteCapabilities, RemoteEntry, RemoteStorage,
+    ResumeCheckpointFn, TransferProgressFn, DEFAULT_TARGET_PACK_BYTES,
 };

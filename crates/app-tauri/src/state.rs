@@ -1,17 +1,19 @@
 use crate::daemon_bridge::DaemonBridgeCommand;
 use crate::error::AppErrorPayload;
+use gamesaver_body_archive_ext::StagingStore;
 use gamesaver_ipc_proto::AgentToDaemon;
 use gamesaver_rule_engine::{DefaultPathResolver, PathResolver, RecognitionEngine};
 use gamesaver_save_vault::{RetentionPolicy, SyncRemoteRecord, Vault};
 use gamesaver_session_runtime::{ExitRetryConfig, HotSnapshotConfig, SessionOrchestrator};
 use gamesaver_sync_engine::{
-    BaiduAdapterConfig, BaiduNetdiskStorage, DeviceIdentity, OpenDalDriverConfig, OpenDalStorage,
-    PayloadCodec, PlainCodec, RemoteStorage,
+    BaiduAdapterConfig, BaiduNetdiskStorage, CancelFlag, DeviceIdentity, OpenDalDriverConfig,
+    OpenDalStorage, PayloadCodec, PlainCodec, RemoteStorage,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -91,6 +93,68 @@ pub struct ActiveRemoteClient {
     pub e2e_unlocked: bool,
 }
 
+/// 本体传输运行时控制中心：维护持久化暂存状态库、单游戏防重入互斥锁与协作取消令牌。
+pub struct BodyTransferRuntime {
+    pub staging: StagingStore,
+    active_cancels: Mutex<HashMap<String, CancelFlag>>,
+    active_by_game: Mutex<HashMap<String, String>>,
+}
+
+impl BodyTransferRuntime {
+    pub fn initialize(data_root: &Path) -> Self {
+        let staging = StagingStore::new(data_root.join("staging").join("body-transfers"));
+        let _ = staging.recover_interrupted_on_startup();
+        Self {
+            staging,
+            active_cancels: Mutex::new(HashMap::new()),
+            active_by_game: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn acquire(&self, game_id: &str, transfer_id: &str) -> Result<CancelFlag, AppErrorPayload> {
+        let mut by_game = self.active_by_game.lock().unwrap();
+        if let Some(existing_tx) = by_game.get(game_id) {
+            return Err(AppErrorPayload::new(
+                "TRANSFER_ALREADY_RUNNING",
+                format!("该游戏已有正在执行的本体传输任务（{existing_tx}），请等待完成或先取消"),
+                true,
+                None,
+            ));
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        by_game.insert(game_id.to_string(), transfer_id.to_string());
+        self.active_cancels
+            .lock()
+            .unwrap()
+            .insert(transfer_id.to_string(), flag.clone());
+        Ok(flag)
+    }
+
+    pub fn release(&self, game_id: &str, transfer_id: &str) {
+        self.active_cancels.lock().unwrap().remove(transfer_id);
+        let mut by_game = self.active_by_game.lock().unwrap();
+        if by_game.get(game_id).map(|v| v == transfer_id).unwrap_or(false) {
+            by_game.remove(game_id);
+        }
+    }
+
+    pub fn request_cancel(&self, transfer_id: &str) -> bool {
+        if let Some(flag) = self.active_cancels.lock().unwrap().get(transfer_id) {
+            flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_running(&self, transfer_id: &str) -> bool {
+        self.active_cancels
+            .lock()
+            .unwrap()
+            .contains_key(transfer_id)
+    }
+}
+
 pub struct DesktopAppState {
     pub data_root: PathBuf,
     pub resolver: Arc<dyn PathResolver>,
@@ -101,6 +165,7 @@ pub struct DesktopAppState {
     pub daemon_status: Mutex<DaemonStatusView>,
     pub daemon_tx: Mutex<Option<Sender<DaemonBridgeCommand>>>,
     pub active_remotes: Mutex<HashMap<String, ActiveRemoteClient>>,
+    pub body_transfers: BodyTransferRuntime,
 }
 
 impl DesktopAppState {
@@ -154,6 +219,8 @@ impl DesktopAppState {
             },
         );
 
+        let body_transfers = BodyTransferRuntime::initialize(&data_root);
+
         Ok(Self {
             data_root,
             resolver,
@@ -164,7 +231,20 @@ impl DesktopAppState {
             daemon_status: Mutex::new(DaemonStatusView::default()),
             daemon_tx: Mutex::new(None),
             active_remotes: Mutex::new(HashMap::new()),
+            body_transfers,
         })
+    }
+
+    /// 优先将大体积本体暂存归档落在统一单机库所在磁盘，避免占用系统盘空间
+    pub fn preferred_body_staging_base(&self) -> Option<PathBuf> {
+        self.settings
+            .lock()
+            .unwrap()
+            .managed_library_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
     }
 
     pub fn set_daemon_sender(&self, tx: Sender<DaemonBridgeCommand>) {

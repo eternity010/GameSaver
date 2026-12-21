@@ -51,9 +51,11 @@ const isOfficialPlatform = computed(() =>
 const isManagedBody = computed(() => vault.game?.platform_source === "managed_body");
 const isLocalStandalone = computed(() => vault.game?.platform_source === "local");
 const uploadTask = computed(() =>
-  vault.game ? notifications.activeTaskForGame(vault.game.game_id, "body_upload") : null,
+  vault.game ? notifications.latestVisibleTaskForGame(vault.game.game_id, "body_upload") : null,
 );
-const isUploadingBody = computed(() => packaging.value || Boolean(uploadTask.value));
+const isUploadingBody = computed(
+  () => packaging.value || uploadTask.value?.status === "running",
+);
 
 const storageModeLabel = computed(() => {
   if (isManagedBody.value) return "统一单机托管库（副本集中管理）";
@@ -151,6 +153,33 @@ async function handleQuickPackageBody() {
     toast.push(`打包上传失败：${extractErrorMessage(err)}`, "error");
   } finally {
     packaging.value = false;
+  }
+}
+
+async function handleCancelTransfer(transferId: string) {
+  try {
+    await notifications.cancelTransfer(transferId);
+    toast.push("已请求取消上传并保留可用暂存检查点", "info");
+  } catch (err) {
+    toast.push(`取消失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleRetryTransfer(transferId: string) {
+  try {
+    const res = await notifications.retryTransfer(transferId);
+    toast.push(`${res.gameName}：${res.stage}`, "success");
+  } catch (err) {
+    toast.push(`续传失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleDiscardTransfer(transferId: string) {
+  try {
+    const res = await notifications.discardTransfer(transferId);
+    toast.push(`已清理暂存归档（释放 ${formatBytes(res.reclaimedBytes)}）`, "info");
+  } catch (err) {
+    toast.push(`清理失败：${extractErrorMessage(err)}`, "error");
   }
 }
 </script>
@@ -295,8 +324,12 @@ async function handleQuickPackageBody() {
       <TransferProgressCard
         v-if="uploadTask"
         :task="uploadTask"
+        :busy="Boolean(notifications.busyTransferIds[uploadTask.transferId])"
         test-id="body-upload-progress"
         class="mt-3"
+        @cancel="handleCancelTransfer"
+        @retry="handleRetryTransfer"
+        @discard="handleDiscardTransfer"
       />
     </div>
 

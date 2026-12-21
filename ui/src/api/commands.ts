@@ -3,6 +3,7 @@ import type {
   ActiveSessionView,
   AppSettings,
   BaiduOAuthToken,
+  BodyTransferRecordView,
   CaptureArmView,
   CapturedScreenFrame,
   ConflictComparisonView,
@@ -10,6 +11,7 @@ import type {
   ConflictResolutionResult,
   CoverAssetView,
   DaemonStatusView,
+  DiscardTransferResult,
   GameListItem,
   GameRecord,
   GameWorkbenchBundle,
@@ -248,3 +250,11 @@ export const bodyExtInstall = (
     versionId,
     targetDir: targetDir ?? null,
   });
+export const bodyExtListTransfers = () =>
+  invoke<BodyTransferRecordView[]>("body_ext_list_transfers");
+export const bodyExtCancelTransfer = (transferId: string) =>
+  invoke<BodyTransferRecordView>("body_ext_cancel_transfer", { transferId });
+export const bodyExtRetryTransfer = (transferId: string) =>
+  invoke<BodyTransferRecordView>("body_ext_retry_transfer", { transferId });
+export const bodyExtDiscardTransfer = (transferId: string) =>
+  invoke<DiscardTransferResult>("body_ext_discard_transfer", { transferId });

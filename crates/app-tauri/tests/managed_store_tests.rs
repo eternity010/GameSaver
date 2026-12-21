@@ -406,3 +406,82 @@ fn manual_relative_rule_normalizes_to_gameroot_and_survives_managed_migration() 
     );
     assert_eq!(bad.unwrap_err().code, "VALIDATION_ERROR");
 }
+
+#[test]
+fn desktop_state_recovers_interrupted_body_transfers_enforces_lock_and_discards_staging() {
+    use gamesaver_app_lib::commands::{discard_transfer_inner, list_transfers_inner};
+    use gamesaver_body_archive_ext::{
+        BodyTransferDirection, BodyTransferPhase, BodyTransferRecord, BodyTransferStatus,
+        StagingStore,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let data_root = tmp.path().join("app-data");
+    let staging_store = StagingStore::new(data_root.join("staging").join("body-transfers"));
+    let payload_dir = tmp.path().join("staging-disk/.gamesaver-staging/tx-crash-1");
+    fs::create_dir_all(&payload_dir).unwrap();
+    let staged_zip = payload_dir.join("archive.zip");
+    fs::write(&staged_zip, vec![0x55u8; 4096]).unwrap();
+
+    // 模拟崩溃前残留的 Running 任务
+    staging_store
+        .save_record(&BodyTransferRecord {
+            transfer_id: "tx-crash-1".into(),
+            game_id: "crashed-game".into(),
+            game_name: "Crashed Game".into(),
+            remote_id: "baidu".into(),
+            direction: BodyTransferDirection::Upload,
+            status: BodyTransferStatus::Running,
+            phase: BodyTransferPhase::Uploading,
+            stage: "uploading".into(),
+            percent: 60,
+            done_bytes: 2048,
+            total_bytes: 4096,
+            done_files: 10,
+            total_files: 10,
+            source_dir: None,
+            executable_rel: None,
+            target_dir: None,
+            version_id: Some("v-1".into()),
+            payload_dir: Some(payload_dir.clone()),
+            archive_path: Some(staged_zip.clone()),
+            archive_ready: true,
+            archive_bytes: 4096,
+            total_raw_bytes: 8192,
+            archive_blake3: Some("abc".into()),
+            excluded_patterns: vec![],
+            multipart_resume: None,
+            staging_bytes: 4096,
+            error_message: None,
+            created_at: 100,
+            updated_at: 100,
+        })
+        .unwrap();
+
+    // 重启初始化 DesktopAppState：自动恢复为 Interrupted 且报告真实暂存字节数
+    let state = DesktopAppState::initialize(data_root).unwrap();
+    let listed = list_transfers_inner(&state);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status, "interrupted");
+    assert!(listed[0].can_retry);
+    assert!(listed[0].can_discard);
+    assert_eq!(listed[0].staging_bytes, 4096);
+
+    // 验证单游戏防重入互斥锁
+    let _flag = state
+        .body_transfers
+        .acquire("crashed-game", "tx-live-1")
+        .unwrap();
+    let dup = state
+        .body_transfers
+        .acquire("crashed-game", "tx-live-2")
+        .unwrap_err();
+    assert_eq!(dup.code, "TRANSFER_ALREADY_RUNNING");
+    state.body_transfers.release("crashed-game", "tx-live-1");
+
+    // 清理暂存任务：释放磁盘空间并移除记录
+    let disc = discard_transfer_inner(&state, "tx-crash-1").unwrap();
+    assert!(disc.reclaimed_bytes >= 4096);
+    assert!(!staged_zip.exists());
+    assert!(list_transfers_inner(&state).is_empty());
+}
