@@ -761,3 +761,178 @@ fn autosaved_session_promotes_exit_snapshot_and_discard_head_reverts_torn_snapsh
     let autosave_left = snaps.iter().filter(|s| s.kind == SnapshotKind::Autosave).count();
     assert_eq!(autosave_left, 1, "excess autosaves must be folded on exit");
 }
+
+#[test]
+fn excluded_logs_never_trigger_hot_snapshot_or_lock_false_positives() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/LogFilterGame");
+    let save_dir = game_dir.join("saves");
+    fs::create_dir_all(save_dir.join("Unity/Analytics")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    let save_file = save_dir.join("save_1.es3");
+    let player_log = save_dir.join("Player.log");
+    let game_log = save_dir.join("GameLog_2026-12-21_10-12-21.txt");
+    let analytics_file = save_dir.join("Unity/Analytics/events.bin");
+    fs::write(&save_file, b"initial-es3-save").unwrap();
+    fs::write(&player_log, b"unity boot log").unwrap();
+    fs::write(&game_log, b"game log line 1").unwrap();
+    fs::write(&analytics_file, b"telemetry").unwrap();
+
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver.clone(),
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "log-filter".into(),
+            display_name: "Log Filter".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule(
+            "log-filter",
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: "log-filter".into(),
+                source: RuleSource::EnginePlugin,
+                confidence: 88,
+                steam_id_format: None,
+                scopes: vec![ScopeRule::File(FileScopeRule {
+                    id: "unity-locallow".into(),
+                    root: "<gameRoot>/saves".into(),
+                    policy: FileScopePolicy::WholeSubtree,
+                    include: Vec::new(),
+                    exclude: vec![
+                        "**/Unity/**".into(),
+                        "**/*.log".into(),
+                        "**/gamelog*.txt".into(),
+                    ],
+                    max_file_bytes: 64 * 1024 * 1024,
+                    max_file_count: 1000,
+                })],
+                notes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let mut orch = SessionOrchestrator::new(
+        vault.clone(),
+        resolver,
+        "pc-home",
+        HotSnapshotConfig {
+            enabled: true,
+            debounce_ms: 5_000,
+            max_debounce_ms: 60_000,
+            cooldown_ms: 10_000,
+        },
+        ExitRetryConfig::default(),
+    );
+
+    let t0 = 1_700_000_000_000i64;
+    orch.handle_daemon_event(
+        DaemonToAgent::GameSessionStarted {
+            session_id: "s-log".into(),
+            game_id: "log-filter".into(),
+            root_pid: 4123,
+            image_path: game_dir.join("Game.exe").to_string_lossy().into_owned(),
+            started_at_ms: t0,
+            mode: SessionCaptureMode::GuardAndAdapt,
+        },
+        t0,
+    )
+    .unwrap();
+
+    // 1. 仅写入被 exclude 的 Player.log / GameLog_*.txt / Unity/Analytics -> 绝不触发热备防抖
+    fs::write(&player_log, b"unity frame log updated").unwrap();
+    fs::write(&game_log, b"game log line 2").unwrap();
+    fs::write(&analytics_file, b"telemetry-2").unwrap();
+    orch.handle_daemon_event(
+        DaemonToAgent::FileActivityBatch {
+            session_id: "s-log".into(),
+            events: vec![
+                NormalizedFileEvent {
+                    ts_ms: t0 + 1_000,
+                    pid: 4123,
+                    dos_path: player_log.to_string_lossy().into_owned(),
+                    op: FileSemanticOp::ModifyInPlace,
+                    write_bytes: 23,
+                    was_read_before_write: false,
+                },
+                NormalizedFileEvent {
+                    ts_ms: t0 + 1_100,
+                    pid: 4123,
+                    dos_path: game_log.to_string_lossy().into_owned(),
+                    op: FileSemanticOp::ModifyInPlace,
+                    write_bytes: 15,
+                    was_read_before_write: false,
+                },
+                NormalizedFileEvent {
+                    ts_ms: t0 + 1_200,
+                    pid: 4123,
+                    dos_path: analytics_file.to_string_lossy().into_owned(),
+                    op: FileSemanticOp::CreateAndWrite,
+                    write_bytes: 11,
+                    was_read_before_write: false,
+                },
+            ],
+        },
+        t0 + 1_200,
+    )
+    .unwrap();
+    assert!(
+        orch.poll_hot_snapshots(t0 + 10_000).unwrap().is_empty(),
+        "excluded log/analytics writes must never trigger hot snapshot"
+    );
+    assert!(vault
+        .list_snapshots("log-filter", Some("main"), 10)
+        .unwrap()
+        .is_empty());
+
+    // 2. 即便 Player.log 在 Windows 上被游戏独占锁死，只要真实存档 save_1.es3 未被锁，热备仍必须正常落盘！
+    #[cfg(windows)]
+    let _locked_log = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&player_log)
+            .unwrap()
+    };
+
+    fs::write(&save_file, b"updated-es3-save-day-125").unwrap();
+    orch.handle_daemon_event(
+        DaemonToAgent::FileActivityBatch {
+            session_id: "s-log".into(),
+            events: vec![NormalizedFileEvent {
+                ts_ms: t0 + 20_000,
+                pid: 4123,
+                dos_path: save_file.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 24,
+                was_read_before_write: true,
+            }],
+        },
+        t0 + 20_000,
+    )
+    .unwrap();
+    let notes = orch.poll_hot_snapshots(t0 + 26_000).unwrap();
+    assert!(
+        matches!(
+            notes.first(),
+            Some(SessionNotification::HotSnapshotCommitted { snapshot, .. })
+                if snapshot.file_count == 1
+        ),
+        "real save write must commit hot snapshot cleanly even when excluded Player.log is locked, got: {notes:?}"
+    );
+}

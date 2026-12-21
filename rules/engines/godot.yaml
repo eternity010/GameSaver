@@ -21,6 +21,11 @@ candidate_scopes:
       - "**/logs/**"
       - "**/shader_cache/**"
       - "**/*.log"
+      - "**/gamelog*.txt"
+      - "**/log.txt"
+      - "**/*_log.txt"
+      - "**/crash*.txt"
+      - "**/steam_autocloud.vdf"
   - kind: file
     id: godot-appdata
     root: "<winAppData>/Godot/app_userdata/${app_name}"
@@ -29,3 +34,8 @@ candidate_scopes:
       - "**/logs/**"
       - "**/shader_cache/**"
       - "**/*.log"
+      - "**/gamelog*.txt"
+      - "**/log.txt"
+      - "**/*_log.txt"
+      - "**/crash*.txt"
+      - "**/steam_autocloud.vdf"

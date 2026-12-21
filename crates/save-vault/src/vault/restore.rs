@@ -1,11 +1,12 @@
-use super::snapshot::compile_ci_globset;
 use super::{
     now_unix, CommitSnapshotRequest, GameRecord, RestoreReport, Vault,
 };
 use crate::error::VaultError;
 use crate::manifest::{ManifestFileEntry, SnapshotKind, SnapshotManifest};
 use crate::registry::RegistryTree;
-use gamesaver_rule_engine::{FileScopeRule, RegistryScopeRule, SaveRuleDocument, ScopeRule};
+use gamesaver_rule_engine::{
+    compile_ci_globset, FileScopeRule, RegistryScopeRule, SaveRuleDocument, ScopeRule,
+};
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;

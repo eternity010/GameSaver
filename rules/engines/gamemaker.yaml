@@ -18,3 +18,8 @@ candidate_scopes:
       - "**/*.log"
       - "**/*.dmp"
       - "**/*.tmp"
+      - "**/gamelog*.txt"
+      - "**/log.txt"
+      - "**/*_log.txt"
+      - "**/crash*.txt"
+      - "**/steam_autocloud.vdf"

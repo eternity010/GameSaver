@@ -18,6 +18,12 @@ candidate_scopes:
     exclude:
       - "**/*.log"
       - "**/*.tmp"
+      - "**/gamelog*.txt"
+      - "**/log.txt"
+      - "**/log_*.txt"
+      - "**/*_log.txt"
+      - "**/crash*.txt"
+      - "**/steam_autocloud.vdf"
   - kind: file
     id: ue-local-saves
     root: "<winLocalAppData>/${game_dir_name}/Saved/SaveGames"
@@ -25,3 +31,9 @@ candidate_scopes:
     exclude:
       - "**/*.log"
       - "**/*.tmp"
+      - "**/gamelog*.txt"
+      - "**/log.txt"
+      - "**/log_*.txt"
+      - "**/*_log.txt"
+      - "**/crash*.txt"
+      - "**/steam_autocloud.vdf"

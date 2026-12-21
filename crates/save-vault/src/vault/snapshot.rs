@@ -8,8 +8,9 @@ use crate::manifest::{
     compute_manifest_diff, ManifestFileEntry, ManifestRegistryEntry, ObjectStorageRef,
     SnapshotDiff, SnapshotKind, SnapshotManifest, MANIFEST_FORMAT_VERSION,
 };
-use gamesaver_rule_engine::{FileScopePolicy, FileScopeRule, SaveRuleDocument, ScopeRule};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use gamesaver_rule_engine::{
+    CompiledFileScopeMatcher, FileScopePolicy, FileScopeRule, SaveRuleDocument, ScopeRule,
+};
 use rusqlite::{params, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -418,21 +419,14 @@ pub(super) fn collect_scope_files(
     root: &Path,
     rule: &FileScopeRule,
 ) -> Result<Vec<(String, PathBuf)>, VaultError> {
-    let exclude_set = compile_ci_globset(&rule.exclude);
+    let matcher = CompiledFileScopeMatcher::new(root.to_path_buf(), rule);
     let mut results = Vec::new();
 
     match rule.policy {
         FileScopePolicy::ExplicitFiles => {
             for rel_raw in &rule.include {
                 let rel = rel_raw.trim().replace('\\', "/");
-                if rel.is_empty() || rel.contains("..") {
-                    continue;
-                }
-                if exclude_set
-                    .as_ref()
-                    .map(|g| g.is_match(rel.to_ascii_lowercase()))
-                    .unwrap_or(false)
-                {
+                if !matcher.matches_rel_path(&rel) {
                     continue;
                 }
                 let abs = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -442,11 +436,6 @@ pub(super) fn collect_scope_files(
             }
         }
         FileScopePolicy::IncludeGlobs | FileScopePolicy::WholeSubtree => {
-            let include_set = if rule.policy == FileScopePolicy::IncludeGlobs {
-                compile_ci_globset(&rule.include)
-            } else {
-                None
-            };
             for entry in WalkDir::new(root)
                 .follow_links(false)
                 .into_iter()
@@ -459,18 +448,8 @@ pub(super) fn collect_scope_files(
                     continue;
                 };
                 let rel = rel_path.to_string_lossy().replace('\\', "/");
-                let rel_lower = rel.to_ascii_lowercase();
-                if exclude_set
-                    .as_ref()
-                    .map(|g| g.is_match(&rel_lower))
-                    .unwrap_or(false)
-                {
+                if !matcher.matches_rel_path(&rel) {
                     continue;
-                }
-                if let Some(inc) = &include_set {
-                    if !inc.is_match(&rel_lower) {
-                        continue;
-                    }
                 }
                 results.push((rel, entry.path().to_path_buf()));
                 if results.len() > rule.max_file_count {
@@ -485,18 +464,5 @@ pub(super) fn collect_scope_files(
 
     results.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(results)
-}
-
-pub(super) fn compile_ci_globset(patterns: &[String]) -> Option<GlobSet> {
-    if patterns.is_empty() {
-        return None;
-    }
-    let mut builder = GlobSetBuilder::new();
-    for p in patterns {
-        if let Ok(g) = Glob::new(&p.to_ascii_lowercase()) {
-            builder.add(g);
-        }
-    }
-    builder.build().ok()
 }
 

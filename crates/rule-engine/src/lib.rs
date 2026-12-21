@@ -1,6 +1,7 @@
 pub mod discovery;
 pub mod error;
 pub mod manifest;
+pub mod matcher;
 pub mod model;
 pub mod path_vars;
 pub mod plugins;
@@ -16,6 +17,7 @@ pub use manifest::{
     FileManifestRepository, ManifestFetcher, ManifestMatchQuery, ManifestMatchResult,
     ManifestRefreshStatus,
 };
+pub use matcher::{compile_ci_globset, CompiledFileScopeMatcher, ScopePathMatch};
 pub use model::{
     FileScopePolicy, FileScopeRule, LudusaviCodec, LudusaviConstraint, LudusaviGameEntry,
     RegistryScopeRule, RuleSource, SaveRuleDocument, ScopeRule, SteamIdFormat,
