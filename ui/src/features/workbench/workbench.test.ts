@@ -15,6 +15,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn().mockResolvedValue(null),
+}));
+
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (eventName: string, cb: (ev: { event: string; payload: unknown }) => void) => {
     let set = mockCtrl.listeners.get(eventName);
@@ -319,6 +323,66 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
 
     expect(wrapper.find('[data-testid="live-session-pill"]').exists()).toBe(false);
     expect(wrapper.text()).toContain("存档文件仍被独占占用");
+    wrapper.unmount();
+  });
+
+  it("shows unruled guidance banner, distinct FullLearning live state, and saves manual rules via RuleEditorDialog", async () => {
+    const unruled = structuredClone(makeSampleWorkbench("indie_mystery"));
+    unruled.pendingSuggestions = [];
+    mockCtrl.handlers.vault_get_workbench = () => structuredClone(unruled);
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("indie_mystery");
+    await flushPromises();
+
+    // 1. 无规则且无待确认建议时，首页直接展示「待学习 / 手动指定」引导横幅
+    expect(wrapper.find('[data-testid="banner-needs-rule"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="banner-needs-rule"]').text()).toContain("启动游戏并存盘退出");
+
+    // 2. 启动进入 FullLearning 模式时，顶栏徽章与横幅明确提示「自动学习存档中」而非「守护运行中」
+    mockCtrl.emit(APP_EVENTS.SESSION_STARTED, {
+      sessionId: "sess-learn-live",
+      gameId: "indie_mystery",
+      pid: 8888,
+      mode: "FullLearning",
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="live-session-pill"]').text()).toContain("自动学习存档中");
+    expect(wrapper.find('[data-testid="launch-game-btn"]').text()).toContain("正在学习中");
+    expect(wrapper.find('[data-testid="banner-learning-active"]').exists()).toBe(true);
+
+    mockCtrl.emit(APP_EVENTS.SESSION_EXITED, {
+      sessionId: "sess-learn-live",
+      gameId: "indie_mystery",
+      exitSnapshotId: null,
+    });
+    await flushPromises();
+
+    // 3. 点击横幅中的「手动指定存档目录」打开可视化规则编辑器并保存规则
+    await wrapper.find('[data-testid="banner-open-rule-editor-btn"]').trigger("click");
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[data-testid="rule-editor-dialog"]');
+    expect(dialog).toBeTruthy();
+    const rootInput = dialog!.querySelector<HTMLInputElement>('[data-testid="rule-file-root-input-0"]')!;
+    rootInput.value = "D:\\Games\\IndieMystery\\Saves";
+    rootInput.dispatchEvent(new Event("input"));
+    await flushPromises();
+
+    dialog!.querySelector<HTMLButtonElement>('[data-testid="save-manual-rule-btn"]')!.click();
+    await flushPromises();
+
+    const saveCall = mockCtrl.invocations.find((i) => i.cmd === "vault_save_manual_rule");
+    expect(saveCall?.args?.gameId).toBe("indie_mystery");
+    expect((saveCall?.args?.scopes as Array<{ root: string }>)[0].root).toBe(
+      "D:\\Games\\IndieMystery\\Saves",
+    );
     wrapper.unmount();
   });
 });

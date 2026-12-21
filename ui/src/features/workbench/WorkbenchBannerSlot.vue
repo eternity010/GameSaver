@@ -1,7 +1,15 @@
 <script setup lang="ts">
-import { AlertTriangle, Camera, GitCompareArrows, Sparkles } from "lucide-vue-next";
+import {
+  AlertTriangle,
+  Camera,
+  FolderPlus,
+  GitCompareArrows,
+  Radio,
+  Sparkles,
+} from "lucide-vue-next";
 import { computed, ref } from "vue";
 import { useLibraryStore } from "../../stores/library";
+import { useSessionStore } from "../../stores/session";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
@@ -9,6 +17,7 @@ import { extractErrorMessage } from "../../utils/format";
 
 const library = useLibraryStore();
 const vault = useVaultStore();
+const session = useSessionStore();
 const sync = useSyncStore();
 const toast = useToastStore();
 
@@ -18,7 +27,14 @@ const conflictBranch = computed(
   () => vault.branches.find((b) => b.is_conflict) ?? null,
 );
 const topSuggestion = computed(() => vault.pendingSuggestions[0] ?? null);
+const activeSession = computed(() =>
+  vault.game ? session.activeSessions[vault.game.game_id] ?? null : null,
+);
+const isLearningActive = computed(() => activeSession.value?.mode === "FullLearning");
 const hasWorkspaceDiff = computed(() => Boolean(vault.workspaceDiff?.has_changes));
+const needsRuleGuidance = computed(
+  () => Boolean(vault.game && !vault.activeRule && !topSuggestion.value && !isLearningActive.value),
+);
 
 async function openConflict() {
   if (!vault.game || !conflictBranch.value) return;
@@ -99,6 +115,19 @@ async function quickCommitDiff() {
   </div>
 
   <div
+    v-else-if="isLearningActive"
+    data-testid="banner-learning-active"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-live/40 bg-live/10 px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-sky-100">
+      <Radio :size="16" class="shrink-0 animate-pulse text-live" />
+      <span>
+        正在通过内核遥测自动学习「<strong class="text-white">{{ vault.game?.display_name }}</strong>」的存档位置——请进游戏正常存一次档后退出，系统将在退出瞬间分析并推送路径建议。
+      </span>
+    </div>
+  </div>
+
+  <div
     v-else-if="hasWorkspaceDiff"
     data-testid="banner-workspace-diff"
     class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-live/35 bg-live/10 px-4 py-3 text-xs"
@@ -119,6 +148,28 @@ async function quickCommitDiff() {
       @click="quickCommitDiff"
     >
       一键生成快照
+    </button>
+  </div>
+
+  <div
+    v-else-if="needsRuleGuidance"
+    data-testid="banner-needs-rule"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/35 bg-warn/10 px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-amber-100">
+      <Sparkles :size="16" class="shrink-0 text-warn" />
+      <span>
+        尚未识别到该游戏的存档路径：直接<strong>启动游戏并存盘退出</strong>即可自动学习并推送规则；若你已知存档位置，也可直接手动指定。
+      </span>
+    </div>
+    <button
+      type="button"
+      data-testid="banner-open-rule-editor-btn"
+      class="inline-flex items-center gap-1.5 rounded-lg bg-warn px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer"
+      @click="vault.ruleEditorOpen = true"
+    >
+      <FolderPlus :size="14" />
+      手动指定存档目录
     </button>
   </div>
 </template>

@@ -53,6 +53,7 @@ pub fn run() {
             commands::vault_switch_branch,
             commands::vault_restore_snapshot,
             commands::vault_apply_rule,
+            commands::vault_save_manual_rule,
             commands::vault_dismiss_suggestion,
             commands::vault_export_ludusavi_yaml,
             commands::vault_set_steam_id_override,

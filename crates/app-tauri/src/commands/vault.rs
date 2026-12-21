@@ -2,11 +2,14 @@ use crate::commands::dto::{BranchSyncSummary, GameWorkbenchBundle, VerifyAndGcRe
 use crate::error::AppErrorPayload;
 use crate::events::{emit_event, EVENT_VAULT_WORKSPACE_CHANGED};
 use crate::state::DesktopAppState;
-use gamesaver_rule_engine::{LudusaviCodec, SaveRuleDocument};
+use gamesaver_rule_engine::{
+    FileScopePolicy, LudusaviCodec, RuleSource, SaveRuleDocument, ScopeRule, RULE_SCHEMA_VERSION,
+};
 use gamesaver_save_vault::{
     CommitSnapshotRequest, RestoreReport, RetentionPolicy, SnapshotDiff, SnapshotKind,
     SnapshotSummary,
 };
+use std::path::Path;
 use tauri::{AppHandle, State};
 
 #[tauri::command]
@@ -185,6 +188,146 @@ pub fn vault_apply_rule(
     };
     state.sync_daemon_watchlist();
     Ok(rid)
+}
+
+/// 校验并保存用户手动编辑的存档规则：自动将绝对路径抽象为可移植路径变量（`<gameRoot>` / `<winAppData>` 等）
+pub fn save_manual_rule_inner(
+    state: &DesktopAppState,
+    game_id: &str,
+    raw_scopes: Vec<ScopeRule>,
+) -> Result<SaveRuleDocument, AppErrorPayload> {
+    if raw_scopes.is_empty() {
+        return Err(AppErrorPayload::validation(
+            "请至少配置一条存档目录或注册表保护范围",
+        ));
+    }
+
+    let game = state.vault.get_game(game_id)?;
+    let prev_rule = state.vault.get_active_rule(game_id).ok();
+    let mut normalized_scopes = Vec::with_capacity(raw_scopes.len());
+    let mut file_idx = 0usize;
+    let mut reg_idx = 0usize;
+
+    for scope in raw_scopes {
+        match scope {
+            ScopeRule::File(mut f) => {
+                file_idx += 1;
+                let trimmed = f.root.trim();
+                if trimmed.is_empty() {
+                    return Err(AppErrorPayload::validation("存档目录路径不能为空"));
+                }
+                if !trimmed.starts_with('<') {
+                    let cand = state
+                        .resolver
+                        .canonicalize_to_template(Path::new(trimmed), &game.install_root);
+                    f.root = cand.template;
+                } else {
+                    f.root = trimmed.replace('\\', "/");
+                }
+                state
+                    .resolver
+                    .resolve_file_template(
+                        &f.root,
+                        &game.install_root,
+                        game.steam_id_override.as_deref(),
+                    )
+                    .map_err(|e| AppErrorPayload::validation(format!("存档路径无效：{e}")))?;
+
+                if f.id.trim().is_empty() {
+                    f.id = format!("manual-file-{file_idx}");
+                }
+                f.include = f
+                    .include
+                    .into_iter()
+                    .map(|s| s.trim().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                f.exclude = f
+                    .exclude
+                    .into_iter()
+                    .map(|s| s.trim().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if matches!(
+                    f.policy,
+                    FileScopePolicy::IncludeGlobs | FileScopePolicy::ExplicitFiles
+                ) && f.include.is_empty()
+                {
+                    return Err(AppErrorPayload::validation(
+                        "使用「通配符筛选」或「指定文件」策略时，请至少填写一条包含规则",
+                    ));
+                }
+                normalized_scopes.push(ScopeRule::File(f));
+            }
+            ScopeRule::Registry(mut r) => {
+                reg_idx += 1;
+                let trimmed = r.root.trim().replace('/', "\\");
+                if trimmed.is_empty() {
+                    return Err(AppErrorPayload::validation("注册表路径不能为空"));
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("hkey_current_user\\") {
+                    r.root = format!("<hkcu>\\{}", &trimmed["hkey_current_user\\".len()..]);
+                } else if lower.starts_with("hkcu\\") {
+                    r.root = format!("<hkcu>\\{}", &trimmed["hkcu\\".len()..]);
+                } else if lower.starts_with("<hkcu>\\") {
+                    r.root = trimmed;
+                } else {
+                    r.root = format!("<hkcu>\\{}", trimmed.trim_start_matches('\\'));
+                }
+                state
+                    .resolver
+                    .resolve_registry_template(&r.root)
+                    .map_err(|e| AppErrorPayload::validation(format!("注册表路径无效：{e}")))?;
+
+                if r.id.trim().is_empty() {
+                    r.id = format!("manual-reg-{reg_idx}");
+                }
+                r.include_values = r
+                    .include_values
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                r.exclude_values = r
+                    .exclude_values
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                r.exclude_subkeys = r
+                    .exclude_subkeys
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                normalized_scopes.push(ScopeRule::Registry(r));
+            }
+        }
+    }
+
+    let doc = SaveRuleDocument {
+        schema_version: RULE_SCHEMA_VERSION,
+        game_id: game_id.to_string(),
+        source: RuleSource::UserManual,
+        confidence: 100,
+        steam_id_format: prev_rule.and_then(|r| r.steam_id_format),
+        scopes: normalized_scopes,
+        notes: vec!["用户手动配置存档规则".to_string()],
+    };
+
+    state.vault.set_active_rule(game_id, doc.clone())?;
+    state.sync_daemon_watchlist();
+    Ok(doc)
+}
+
+#[tauri::command]
+pub fn vault_save_manual_rule(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    scopes: Vec<ScopeRule>,
+) -> Result<SaveRuleDocument, AppErrorPayload> {
+    save_manual_rule_inner(&state, &game_id, scopes)
 }
 
 #[tauri::command]

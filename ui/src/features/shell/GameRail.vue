@@ -92,7 +92,13 @@ function filterClass(mode: LibraryFilter) {
           <div class="truncate font-medium">{{ item.displayName }}</div>
           <div class="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
             <span>{{ item.activeBranch }}</span>
-            <span v-if="session.isGameRunning(item.gameId)" class="font-semibold text-guard">
+            <span
+              v-if="session.activeSessions[item.gameId]?.mode === 'FullLearning'"
+              class="font-semibold text-warn"
+            >
+              · 学习中
+            </span>
+            <span v-else-if="session.isGameRunning(item.gameId)" class="font-semibold text-guard">
               · 运行中
             </span>
           </div>
@@ -100,7 +106,12 @@ function filterClass(mode: LibraryFilter) {
 
         <div class="flex shrink-0 items-center gap-1">
           <span
-            v-if="session.isGameRunning(item.gameId)"
+            v-if="session.activeSessions[item.gameId]?.mode === 'FullLearning'"
+            class="h-2 w-2 rounded-full bg-warn animate-pulse"
+            title="正在通过 ETW 自动学习存档位置"
+          />
+          <span
+            v-else-if="session.isGameRunning(item.gameId)"
             class="h-2 w-2 rounded-full bg-guard animate-pulse"
             title="运行中实时守护"
           />

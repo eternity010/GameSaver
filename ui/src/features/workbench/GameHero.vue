@@ -159,7 +159,15 @@ async function handleQuickSync() {
           {{ game.active_branch }}
         </span>
         <span
-          v-if="activeSession"
+          v-if="activeSession && activeSession.mode === 'FullLearning'"
+          data-testid="live-session-pill"
+          class="inline-flex items-center gap-1.5 rounded-full bg-warn/15 px-2.5 py-0.5 text-[11px] font-medium text-warn"
+        >
+          <Radio :size="12" class="animate-pulse" />
+          自动学习存档中 · 退出后生成规则
+        </span>
+        <span
+          v-else-if="activeSession"
           data-testid="live-session-pill"
           class="inline-flex items-center gap-1.5 rounded-full bg-live/15 px-2.5 py-0.5 text-[11px] font-medium text-live"
         >
@@ -210,7 +218,13 @@ async function handleQuickSync() {
         @click="handleLaunch"
       >
         <Play :size="14" />
-        {{ activeSession ? "运行守护中" : "启动游戏" }}
+        {{
+          activeSession
+            ? activeSession.mode === "FullLearning"
+              ? "正在学习中"
+              : "运行守护中"
+            : "启动游戏"
+        }}
       </button>
 
       <button

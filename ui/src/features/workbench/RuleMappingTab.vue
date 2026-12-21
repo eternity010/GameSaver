@@ -7,7 +7,7 @@ import {
   DialogRoot,
   DialogTitle,
 } from "reka-ui";
-import { FileCode2, FolderOpen, KeyRound, Save, Sparkles, X } from "lucide-vue-next";
+import { FileCode2, FolderOpen, KeyRound, Pencil, Save, Sparkles, X } from "lucide-vue-next";
 import { ref, watch } from "vue";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
@@ -67,15 +67,26 @@ defineExpose({ openExportYaml });
             统一采用可移植路径变量（&lt;winAppData&gt; / &lt;steamUserData&gt;/&lt;steamId&gt;），确保跨设备零路径漂移。
           </p>
         </div>
-        <button
-          v-if="vault.activeRule"
-          type="button"
-          class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700 cursor-pointer"
-          @click="openExportYaml"
-        >
-          <FileCode2 :size="13" class="text-blue-400" />
-          导出 Ludusavi YAML
-        </button>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="open-rule-editor-btn"
+            class="flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
+            @click="vault.ruleEditorOpen = true"
+          >
+            <Pencil :size="13" />
+            {{ vault.activeRule ? "编辑 / 添加目录" : "手动指定存档目录" }}
+          </button>
+          <button
+            v-if="vault.activeRule"
+            type="button"
+            class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700 cursor-pointer"
+            @click="openExportYaml"
+          >
+            <FileCode2 :size="13" class="text-blue-400" />
+            导出 Ludusavi YAML
+          </button>
+        </div>
       </div>
 
       <div v-if="vault.activeRule" class="mt-4 space-y-2.5">
@@ -123,12 +134,21 @@ defineExpose({ openExportYaml });
 
       <div
         v-else
-        class="mt-4 flex items-center gap-3 rounded-lg border border-dashed border-slate-700 bg-canvas p-4 text-xs text-slate-400"
+        class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-slate-700 bg-canvas p-4 text-xs text-slate-400"
       >
-        <Sparkles :size="16" class="shrink-0 text-live" />
-        <span>
-          当前游戏尚未绑定静态规则。直接启动游戏游玩一次，L2 实时 ETW 捕获与 L3 确定性打分器将在退出时自动生成待确认的存档路径建议。
-        </span>
+        <div class="flex items-center gap-3">
+          <Sparkles :size="16" class="shrink-0 text-live" />
+          <span>
+            当前游戏尚未绑定静态规则。直接启动游戏游玩并存盘一次，L2 实时 ETW 与 L3 打分器将在退出时自动推荐路径；也可以直接点击右侧手动指定目录。
+          </span>
+        </div>
+        <button
+          type="button"
+          class="rounded-lg border border-slate-700 bg-elevated px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700 cursor-pointer"
+          @click="vault.ruleEditorOpen = true"
+        >
+          立即手动配置
+        </button>
       </div>
     </div>
 

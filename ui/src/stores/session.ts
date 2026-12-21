@@ -72,6 +72,14 @@ export const useSessionStore = defineStore("session", () => {
         autosave_count: 0,
       },
     };
+    if (payload.mode === "FullLearning") {
+      pushFeed(
+        payload.gameId,
+        "已进入 L2 存档学习模式：请正常存盘后退出以自动生成路径建议",
+        "live",
+      );
+      return;
+    }
     pushFeed(
       payload.gameId,
       payload.launchedExternally ? "检测到外部启动，已自动接管守护" : "游戏已启动并进入实时守护",

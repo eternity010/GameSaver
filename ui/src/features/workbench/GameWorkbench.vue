@@ -10,6 +10,7 @@ import BranchTimelineTab from "./BranchTimelineTab.vue";
 import ConflictResolveDialog from "./ConflictResolveDialog.vue";
 import GameEnvTab from "./GameEnvTab.vue";
 import GameHero from "./GameHero.vue";
+import RuleEditorDialog from "./RuleEditorDialog.vue";
 import RuleMappingTab from "./RuleMappingTab.vue";
 import RuleSuggestionSheet from "./RuleSuggestionSheet.vue";
 import SnapshotDiffDrawer from "./SnapshotDiffDrawer.vue";
@@ -96,6 +97,7 @@ function handleExportFromHero() {
 
     <SnapshotDiffDrawer />
     <RuleSuggestionSheet />
+    <RuleEditorDialog />
     <ConflictResolveDialog />
   </section>
 </template>

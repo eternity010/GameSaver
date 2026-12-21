@@ -19,7 +19,9 @@ import type {
   RemoteHealthView,
   RestoreReport,
   RetentionPolicy,
+  SaveRuleDocument,
   ScannedGamePreview,
+  ScopeRule,
   SnapshotDiff,
   SnapshotSummary,
   SyncExecutionReport,
@@ -79,6 +81,8 @@ export const vaultApplyRule = (gameId: string, ruleYaml: string, suggestionId?: 
     ruleYaml,
     suggestionId: suggestionId ?? null,
   });
+export const vaultSaveManualRule = (gameId: string, scopes: ScopeRule[]) =>
+  invoke<SaveRuleDocument>("vault_save_manual_rule", { gameId, scopes });
 export const vaultDismissSuggestion = (suggestionId: string) =>
   invoke<void>("vault_dismiss_suggestion", { suggestionId });
 export const vaultExportLudusaviYaml = (gameId: string) =>

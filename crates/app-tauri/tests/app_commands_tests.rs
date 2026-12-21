@@ -1,7 +1,9 @@
-use gamesaver_app_lib::commands::{probe_paths_inner, probe_single_path};
+use gamesaver_app_lib::commands::{probe_paths_inner, probe_single_path, save_manual_rule_inner};
 use gamesaver_app_lib::state::{DesktopAppState, StoredRemoteConfig};
-use gamesaver_rule_engine::PlatformSource;
-use gamesaver_save_vault::SyncRemoteRecord;
+use gamesaver_rule_engine::{
+    FileScopePolicy, FileScopeRule, PlatformSource, RegistryScopeRule, RuleSource, ScopeRule,
+};
+use gamesaver_save_vault::{RegisterGameRequest, SyncRemoteRecord};
 use gamesaver_sync_engine::BaiduAdapterConfig;
 use std::fs;
 use tempfile::TempDir;
@@ -108,4 +110,96 @@ fn desktop_state_seals_baidu_oauth_config_via_dpapi_and_deletes_remote_cleanly()
 
     state.vault.delete_sync_remote("r-baidu").unwrap();
     assert!(state.vault.list_sync_remotes().unwrap().is_empty());
+}
+
+#[test]
+fn save_manual_rule_abstracts_paths_normalizes_hkcu_and_validates_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let game_dir = tmp.path().join("Games/ObscureIndie");
+    let save_dir = game_dir.join("SaveData");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(game_dir.join("Indie.exe"), b"MZ").unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "obscure-indie".into(),
+            display_name: "Obscure Indie".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Indie.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    // 1. 传入真实本地绝对路径（位于游戏安装目录内）和标准 HKCU 注册表路径 -> 自动转换为跨机可移植变量
+    let saved = save_manual_rule_inner(
+        &state,
+        "obscure-indie",
+        vec![
+            ScopeRule::File(FileScopeRule {
+                id: String::new(),
+                root: save_dir.to_string_lossy().into_owned(),
+                policy: FileScopePolicy::WholeSubtree,
+                include: Vec::new(),
+                exclude: vec![" **/*.log ".into(), String::new()],
+                max_file_bytes: 64 * 1024 * 1024,
+                max_file_count: 2000,
+            }),
+            ScopeRule::Registry(RegistryScopeRule {
+                id: String::new(),
+                root: r"HKEY_CURRENT_USER\Software\ObscureStudio\Indie".into(),
+                include_values: Vec::new(),
+                exclude_values: vec!["Screenmanager *".into()],
+                exclude_subkeys: Vec::new(),
+            }),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(saved.source, RuleSource::UserManual);
+    assert_eq!(saved.confidence, 100);
+    assert_eq!(saved.scopes.len(), 2);
+    match &saved.scopes[0] {
+        ScopeRule::File(f) => {
+            assert_eq!(f.id, "manual-file-1");
+            assert_eq!(f.root, "<gameRoot>/SaveData");
+            assert_eq!(f.exclude, vec!["**/*.log"]);
+        }
+        other => panic!("expected file scope, got {other:?}"),
+    }
+    match &saved.scopes[1] {
+        ScopeRule::Registry(r) => {
+            assert_eq!(r.id, "manual-reg-1");
+            assert_eq!(r.root, r"<hkcu>\Software\ObscureStudio\Indie");
+        }
+        other => panic!("expected registry scope, got {other:?}"),
+    }
+
+    // 2. 空范围或 include_globs 缺少 include 必须返回清晰校验错误
+    assert_eq!(
+        save_manual_rule_inner(&state, "obscure-indie", Vec::new())
+            .unwrap_err()
+            .code,
+        "VALIDATION_ERROR"
+    );
+    assert_eq!(
+        save_manual_rule_inner(
+            &state,
+            "obscure-indie",
+            vec![ScopeRule::File(FileScopeRule {
+                id: "bad".into(),
+                root: "<gameRoot>/SaveData".into(),
+                policy: FileScopePolicy::IncludeGlobs,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                max_file_bytes: 64 * 1024 * 1024,
+                max_file_count: 2000,
+            })],
+        )
+        .unwrap_err()
+        .code,
+        "VALIDATION_ERROR"
+    );
 }

@@ -10,6 +10,7 @@ import {
   vaultGetWorkbench,
   vaultListSnapshots,
   vaultRestoreSnapshot,
+  vaultSaveManualRule,
   vaultSetSteamIdOverride,
   vaultSwitchBranch,
   vaultVerifyAndGc,
@@ -20,6 +21,7 @@ import type {
   GameRecord,
   RuleSuggestionRecord,
   SaveRuleDocument,
+  ScopeRule,
   SnapshotDiff,
   SnapshotSummary,
   WorkspaceDiff,
@@ -44,6 +46,7 @@ export const useVaultStore = defineStore("vault", () => {
   const diffLabel = ref("");
 
   const suggestionSheetOpen = ref(false);
+  const ruleEditorOpen = ref(false);
 
   async function loadWorkbench(gameId: string) {
     const gen = ++loadGeneration.value;
@@ -138,6 +141,17 @@ export const useVaultStore = defineStore("vault", () => {
     });
   }
 
+  async function saveManualRule(gameId: string, scopes: ScopeRule[]) {
+    return withBusy(gameId, async () => {
+      const saved = await vaultSaveManualRule(gameId, scopes);
+      ruleEditorOpen.value = false;
+      if (loadedGameId.value === gameId) {
+        await loadWorkbench(gameId);
+      }
+      return saved;
+    });
+  }
+
   async function dismissSuggestion(gameId: string, suggestionId: string) {
     await vaultDismissSuggestion(suggestionId);
     if (loadedGameId.value === gameId) {
@@ -182,6 +196,7 @@ export const useVaultStore = defineStore("vault", () => {
     diffResult,
     diffLabel,
     suggestionSheetOpen,
+    ruleEditorOpen,
     loadWorkbench,
     commitManual,
     createBranch,
@@ -189,6 +204,7 @@ export const useVaultStore = defineStore("vault", () => {
     restoreSnapshot,
     openSnapshotDiff,
     acceptSuggestion,
+    saveManualRule,
     dismissSuggestion,
     setSteamIdOverride,
     exportLudusavi,
