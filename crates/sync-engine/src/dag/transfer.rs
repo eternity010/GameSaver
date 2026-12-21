@@ -1,270 +1,16 @@
-use crate::crypto::{AeadCodec, KdfParams, PayloadCodec, PlainCodec, RecoveryKey, RepoMetadata};
+use super::{
+    now_unix, sanitize_slug, DagRelation, RemoteBranchRef, SyncCoordinator, SyncExecutionOutcome,
+    SyncExecutionReport, SyncStatusReport, REPO_PREFIX,
+};
 use crate::error::SyncError;
 use crate::pack::{
     build_packs, decode_pack_index, encode_pack_index, verify_and_unpack_all, PackIndex,
     PackIndexEntry, PackInputEntry,
 };
-use crate::storage::RemoteStorage;
-use bytes::Bytes;
-use gamesaver_rule_engine::{PlatformSource, SaveRuleDocument};
-use gamesaver_save_vault::{
-    CasObjectKind, ConflictMergeRequest, RegisterGameRequest, RestoreReport, SnapshotDiff,
-    SnapshotManifest, Vault,
-};
-use serde::{Deserialize, Serialize};
+use gamesaver_save_vault::{CasObjectKind, SnapshotManifest};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-const REPO_PREFIX: &str = "gamesaver-v2";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteBranchRef {
-    pub format_version: u32,
-    pub game_id: String,
-    pub branch_name: String,
-    pub device_id: String,
-    pub device_name: String,
-    pub tip_snapshot_id: String,
-    pub recent_ancestors: Vec<String>,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteCatalogGameEntry {
-    pub game_id: String,
-    pub display_name: String,
-    pub executable_rel: String,
-    pub platform_source: String,
-    pub platform_app_id: Option<String>,
-    pub active_branch: String,
-    pub rule_yaml: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteCatalogDeviceDoc {
-    pub format_version: u32,
-    pub device_id: String,
-    pub device_name: String,
-    pub updated_at: i64,
-    pub games: Vec<RemoteCatalogGameEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DagRelation {
-    UpToDate,
-    Ahead {
-        missing_remote_snapshots: Vec<String>,
-    },
-    Behind {
-        target_tip: String,
-        from_device: String,
-    },
-    Diverged {
-        local_tip: String,
-        remote_tips: Vec<RemoteBranchRef>,
-        common_ancestor: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncStatusReport {
-    pub game_id: String,
-    pub branch_name: String,
-    pub local_tip: Option<String>,
-    pub relation: DagRelation,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SyncExecutionOutcome {
-    UpToDate,
-    Pushed {
-        tip_snapshot_id: String,
-        uploaded_packs: usize,
-        uploaded_objects: usize,
-        uploaded_manifests: usize,
-    },
-    PulledFastForward {
-        tip_snapshot_id: String,
-        downloaded_objects: usize,
-        workspace_updated: bool,
-    },
-    ConflictPreserved {
-        local_tip: String,
-        conflict_branches: Vec<String>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncExecutionReport {
-    pub game_id: String,
-    pub branch_name: String,
-    pub outcome: SyncExecutionOutcome,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConflictComparisonView {
-    pub game_id: String,
-    pub local_branch: String,
-    pub conflict_branch: String,
-    pub common_ancestor_id: Option<String>,
-    pub local_tip_id: String,
-    pub remote_tip_id: String,
-    pub local_device_id: String,
-    pub remote_device_id: String,
-    pub local_updated_at: i64,
-    pub remote_updated_at: i64,
-    pub local_diff_from_base: SnapshotDiff,
-    pub remote_diff_from_base: SnapshotDiff,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ConflictResolutionChoice {
-    KeepLocalAndSupersede,
-    AdoptRemoteAndSupersede,
-    SplitIntoIndependentBranch { new_branch_name: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConflictResolutionResult {
-    pub choice: ConflictResolutionChoice,
-    pub merged_snapshot_id: Option<String>,
-    pub restore_report: Option<RestoreReport>,
-}
-
-#[derive(Debug, Clone)]
-pub struct BootstrapGameTarget {
-    pub game_id: String,
-    pub local_install_root: PathBuf,
-    pub steam_id_override: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct BootstrapOptions {
-    /// 将远端游戏匹配到本机对应安装目录与可选 `<steamId>` 覆盖映射
-    pub local_targets: Vec<BootstrapGameTarget>,
-    /// 若本机已有目标目录，是否立即拉取并恢复最新云端存档
-    pub restore_saves: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BootstrapReport {
-    pub discovered_remote_games: usize,
-    pub registered_games: Vec<String>,
-    pub restored_games: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct DeviceIdentity {
-    pub device_id: String,
-    pub device_name: String,
-}
-
-pub struct RemoteRepoHandle {
-    pub metadata: RepoMetadata,
-    pub codec: Arc<dyn PayloadCodec>,
-    pub recovery_key: Option<RecoveryKey>,
-}
-
-/// 初始化或打开远端仓库（自动检测 `repo.json`，支持 E2E 口令解锁或恢复密钥解锁）
-pub async fn init_or_open_remote_repo(
-    storage: &dyn RemoteStorage,
-    e2e_passphrase: Option<&str>,
-    kdf_params: KdfParams,
-) -> Result<RemoteRepoHandle, SyncError> {
-    let repo_path = format!("{REPO_PREFIX}/repo.json");
-    if storage.head(&repo_path).await?.is_some() {
-        let raw = storage.read(&repo_path).await?;
-        let metadata: RepoMetadata =
-            serde_json::from_slice(&raw).map_err(|e| SyncError::Codec(e.to_string()))?;
-        if metadata.e2e_enabled {
-            let pass = e2e_passphrase.ok_or(SyncError::PassphraseRequired)?;
-            let master = metadata.unlock_with_passphrase(pass)?;
-            return Ok(RemoteRepoHandle {
-                metadata,
-                codec: Arc::new(AeadCodec::new(master)),
-                recovery_key: None,
-            });
-        }
-        return Ok(RemoteRepoHandle {
-            metadata,
-            codec: Arc::new(PlainCodec),
-            recovery_key: None,
-        });
-    }
-
-    // 远端尚无仓库：初始化 `repo.json`
-    match e2e_passphrase {
-        Some(pass) => {
-            let (metadata, master, recovery) = RepoMetadata::new_encrypted(pass, kdf_params)?;
-            let json = serde_json::to_vec_pretty(&metadata)
-                .map_err(|e| SyncError::Codec(e.to_string()))?;
-            storage.write(&repo_path, Bytes::from(json)).await?;
-            Ok(RemoteRepoHandle {
-                metadata,
-                codec: Arc::new(AeadCodec::new(master)),
-                recovery_key: Some(recovery),
-            })
-        }
-        None => {
-            let metadata = RepoMetadata::new_plain();
-            let json = serde_json::to_vec_pretty(&metadata)
-                .map_err(|e| SyncError::Codec(e.to_string()))?;
-            storage.write(&repo_path, Bytes::from(json)).await?;
-            Ok(RemoteRepoHandle {
-                metadata,
-                codec: Arc::new(PlainCodec),
-                recovery_key: None,
-            })
-        }
-    }
-}
-
-pub async fn unlock_remote_with_recovery_key(
-    storage: &dyn RemoteStorage,
-    recovery_code: &str,
-) -> Result<RemoteRepoHandle, SyncError> {
-    let repo_path = format!("{REPO_PREFIX}/repo.json");
-    let raw = storage.read(&repo_path).await?;
-    let metadata: RepoMetadata =
-        serde_json::from_slice(&raw).map_err(|e| SyncError::Codec(e.to_string()))?;
-    let rec = RecoveryKey::parse_grouped(recovery_code)?;
-    let master = metadata.unlock_with_recovery_key(&rec)?;
-    Ok(RemoteRepoHandle {
-        metadata,
-        codec: Arc::new(AeadCodec::new(master)),
-        recovery_key: Some(rec),
-    })
-}
-
-/// Commit DAG 多端同步协调器
-pub struct SyncCoordinator {
-    remote_id: String,
-    vault: Arc<Vault>,
-    storage: Arc<dyn RemoteStorage>,
-    codec: Arc<dyn PayloadCodec>,
-    device: DeviceIdentity,
-}
 
 impl SyncCoordinator {
-    pub fn new(
-        remote_id: impl Into<String>,
-        vault: Arc<Vault>,
-        storage: Arc<dyn RemoteStorage>,
-        codec: Arc<dyn PayloadCodec>,
-        device: DeviceIdentity,
-    ) -> Self {
-        Self {
-            remote_id: remote_id.into(),
-            vault,
-            storage,
-            codec,
-            device,
-        }
-    }
-
-    /// 探查当前游戏某分支与远端所有设备 ref 的 Commit DAG 拓扑关系（绝不信本地时钟）
     pub async fn inspect_sync_status(
         &self,
         game_id: &str,
@@ -396,272 +142,8 @@ impl SyncCoordinator {
         })
     }
 
-    pub fn build_conflict_comparison(
-        &self,
-        game_id: &str,
-        local_branch: &str,
-        conflict_branch: &str,
-    ) -> Result<ConflictComparisonView, SyncError> {
-        let local_tip_id = self
-            .vault
-            .get_branch_tip(game_id, local_branch)?
-            .ok_or_else(|| {
-                SyncError::InvalidConflictState(format!("本地分支 `{local_branch}` 不存在"))
-            })?;
-        let remote_tip_id = self
-            .vault
-            .get_branch_tip(game_id, conflict_branch)?
-            .ok_or_else(|| {
-                SyncError::InvalidConflictState(format!("冲突分支 `{conflict_branch}` 不存在"))
-            })?;
 
-        let local_m = self.vault.get_snapshot_manifest(&local_tip_id)?;
-        let remote_m = self.vault.get_snapshot_manifest(&remote_tip_id)?;
-        let common_ancestor_id = self
-            .vault
-            .find_common_ancestor(&local_tip_id, &remote_tip_id)?;
-
-        let (local_diff, remote_diff) = match &common_ancestor_id {
-            Some(base_id) => (
-                self.vault.diff_snapshots(base_id, &local_tip_id)?,
-                self.vault.diff_snapshots(base_id, &remote_tip_id)?,
-            ),
-            None => (
-                gamesaver_save_vault::compute_manifest_diff(None, &local_m),
-                gamesaver_save_vault::compute_manifest_diff(None, &remote_m),
-            ),
-        };
-
-        Ok(ConflictComparisonView {
-            game_id: game_id.to_string(),
-            local_branch: local_branch.to_string(),
-            conflict_branch: conflict_branch.to_string(),
-            common_ancestor_id,
-            local_tip_id,
-            remote_tip_id,
-            local_device_id: local_m.device_id,
-            remote_device_id: remote_m.device_id,
-            local_updated_at: local_m.created_at,
-            remote_updated_at: remote_m.created_at,
-            local_diff_from_base: local_diff,
-            remote_diff_from_base: remote_diff,
-        })
-    }
-
-    /// 非破坏性冲突解决：无论选哪种策略，另一条线的快照都永久保留在 DAG 历史中
-    pub async fn resolve_conflict(
-        &self,
-        game_id: &str,
-        local_branch: &str,
-        conflict_branch: &str,
-        choice: ConflictResolutionChoice,
-    ) -> Result<ConflictResolutionResult, SyncError> {
-        let local_tip = self
-            .vault
-            .get_branch_tip(game_id, local_branch)?
-            .ok_or_else(|| SyncError::InvalidConflictState(local_branch.to_string()))?;
-        let remote_tip = self
-            .vault
-            .get_branch_tip(game_id, conflict_branch)?
-            .ok_or_else(|| SyncError::InvalidConflictState(conflict_branch.to_string()))?;
-
-        match choice.clone() {
-            ConflictResolutionChoice::KeepLocalAndSupersede => {
-                let merged = self
-                    .vault
-                    .commit_conflict_merge_snapshot(ConflictMergeRequest {
-                        game_id: game_id.to_string(),
-                        branch_name: local_branch.to_string(),
-                        parent_id: local_tip.clone(),
-                        second_parent_id: remote_tip.clone(),
-                        content_source_snapshot_id: local_tip.clone(),
-                        device_id: self.device.device_id.clone(),
-                        note: Some(format!("解决冲突：保留本机并合并 {conflict_branch} 血缘")),
-                    })?;
-                self.vault.delete_branch(game_id, conflict_branch)?;
-                let _ = self
-                    .push_incremental(
-                        game_id,
-                        local_branch,
-                        &merged.snapshot_id,
-                        std::slice::from_ref(&merged.snapshot_id),
-                    )
-                    .await?;
-                Ok(ConflictResolutionResult {
-                    choice,
-                    merged_snapshot_id: Some(merged.snapshot_id),
-                    restore_report: None,
-                })
-            }
-            ConflictResolutionChoice::AdoptRemoteAndSupersede => {
-                let _ = self.ensure_snapshot_objects_local(game_id, &remote_tip).await?;
-                let restore = self.vault.restore_snapshot(game_id, &remote_tip)?;
-                let merged = self
-                    .vault
-                    .commit_conflict_merge_snapshot(ConflictMergeRequest {
-                        game_id: game_id.to_string(),
-                        branch_name: local_branch.to_string(),
-                        parent_id: local_tip.clone(),
-                        second_parent_id: remote_tip.clone(),
-                        content_source_snapshot_id: remote_tip.clone(),
-                        device_id: self.device.device_id.clone(),
-                        note: Some(format!("解决冲突：采纳远端 {conflict_branch} 并合并血缘")),
-                    })?;
-                self.vault.delete_branch(game_id, conflict_branch)?;
-                let _ = self
-                    .push_incremental(
-                        game_id,
-                        local_branch,
-                        &merged.snapshot_id,
-                        std::slice::from_ref(&merged.snapshot_id),
-                    )
-                    .await?;
-                Ok(ConflictResolutionResult {
-                    choice,
-                    merged_snapshot_id: Some(merged.snapshot_id),
-                    restore_report: Some(restore),
-                })
-            }
-            ConflictResolutionChoice::SplitIntoIndependentBranch { new_branch_name } => {
-                self.vault
-                    .rename_branch(game_id, conflict_branch, &new_branch_name, true)?;
-                self.write_local_device_ref(game_id, &new_branch_name, &remote_tip)
-                    .await?;
-                Ok(ConflictResolutionResult {
-                    choice: ConflictResolutionChoice::SplitIntoIndependentBranch { new_branch_name },
-                    merged_snapshot_id: None,
-                    restore_report: None,
-                })
-            }
-        }
-    }
-
-    /// 将当前设备的游戏清单与生效规则写入设备专属 `catalog/device__<id>.json`（无锁并发安全）
-    pub async fn publish_device_catalog(&self) -> Result<usize, SyncError> {
-        let games = self.vault.list_games()?;
-        let mut entries = Vec::with_capacity(games.len());
-        for g in games {
-            let rule_yaml = self
-                .vault
-                .get_active_rule(&g.game_id)
-                .ok()
-                .and_then(|r| serde_yaml::to_string(&r).ok());
-            entries.push(RemoteCatalogGameEntry {
-                game_id: g.game_id,
-                display_name: g.display_name,
-                executable_rel: g.executable_rel.to_string_lossy().replace('\\', "/"),
-                platform_source: g.platform_source,
-                platform_app_id: g.platform_app_id,
-                active_branch: g.active_branch,
-                rule_yaml,
-            });
-        }
-        let count = entries.len();
-        let doc = RemoteCatalogDeviceDoc {
-            format_version: 1,
-            device_id: self.device.device_id.clone(),
-            device_name: self.device.device_name.clone(),
-            updated_at: now_unix(),
-            games: entries,
-        };
-        let path = format!(
-            "{REPO_PREFIX}/catalog/device__{}.json",
-            sanitize_slug(&self.device.device_id)
-        );
-        let raw = serde_json::to_vec(&doc).map_err(|e| SyncError::Codec(e.to_string()))?;
-        let wire = self.codec.encode(&path, &raw)?;
-        self.storage.write(&path, wire).await?;
-        Ok(count)
-    }
-
-    /// 新机器冷启动导入：读取远端所有设备目录，为已匹配本机路径的游戏注册实体、导入规则、写入 `<steamId>` 映射并拉取最新存档
-    pub async fn bootstrap_new_machine(
-        &self,
-        opts: BootstrapOptions,
-    ) -> Result<BootstrapReport, SyncError> {
-        let catalog_dir = format!("{REPO_PREFIX}/catalog");
-        let files = self.storage.list(&catalog_dir).await?;
-        let mut merged_games: HashMap<String, (i64, RemoteCatalogGameEntry)> = HashMap::new();
-
-        for entry in files {
-            if entry.is_dir || !entry.path.ends_with(".json") {
-                continue;
-            }
-            let wire = self.storage.read(&entry.path).await?;
-            let plain = self.codec.decode(&entry.path, &wire)?;
-            let doc: RemoteCatalogDeviceDoc =
-                serde_json::from_slice(&plain).map_err(|e| SyncError::Codec(e.to_string()))?;
-            for g in doc.games {
-                let replace = merged_games
-                    .get(&g.game_id)
-                    .map(|(ts, _)| doc.updated_at >= *ts)
-                    .unwrap_or(true);
-                if replace {
-                    merged_games.insert(g.game_id.clone(), (doc.updated_at, g));
-                }
-            }
-        }
-
-        let targets_by_id: HashMap<&str, &BootstrapGameTarget> = opts
-            .local_targets
-            .iter()
-            .map(|t| (t.game_id.as_str(), t))
-            .collect();
-
-        let mut registered_games = Vec::new();
-        let mut restored_games = Vec::new();
-
-        for (game_id, (_, remote_game)) in &merged_games {
-            let Some(target) = targets_by_id.get(game_id.as_str()) else {
-                continue;
-            };
-            let platform_source = parse_platform_source(&remote_game.platform_source);
-            self.vault.register_game(RegisterGameRequest {
-                game_id: game_id.clone(),
-                display_name: remote_game.display_name.clone(),
-                install_root: target.local_install_root.clone(),
-                executable_rel: PathBuf::from(&remote_game.executable_rel),
-                platform_source,
-                platform_app_id: remote_game.platform_app_id.clone(),
-            })?;
-            if let Some(sid) = &target.steam_id_override {
-                self.vault
-                    .set_steam_id_override(game_id, Some(sid.as_str()))?;
-            }
-            if let Some(yaml) = &remote_game.rule_yaml {
-                let doc: SaveRuleDocument =
-                    serde_yaml::from_str(yaml).map_err(|e| SyncError::Codec(e.to_string()))?;
-                self.vault.set_active_rule(game_id, doc)?;
-            }
-            registered_games.push(game_id.clone());
-
-            if opts.restore_saves {
-                let rep = self
-                    .sync_game_auto(game_id, &remote_game.active_branch)
-                    .await?;
-                if matches!(
-                    rep.outcome,
-                    SyncExecutionOutcome::PulledFastForward {
-                        workspace_updated: true,
-                        ..
-                    }
-                ) {
-                    restored_games.push(game_id.clone());
-                }
-            }
-        }
-
-        registered_games.sort();
-        restored_games.sort();
-        Ok(BootstrapReport {
-            discovered_remote_games: merged_games.len(),
-            registered_games,
-            restored_games,
-        })
-    }
-
-    /// 严格提交序增量上传：1) 差量 Packfile + .idx → 2) 拓扑序 Manifest → 3) 本机专属 .ref
-    async fn push_incremental(
+    pub(super) async fn push_incremental(
         &self,
         game_id: &str,
         branch_name: &str,
@@ -739,7 +221,7 @@ impl SyncCoordinator {
         })
     }
 
-    async fn write_local_device_ref(
+    pub(super) async fn write_local_device_ref(
         &self,
         game_id: &str,
         branch_name: &str,
@@ -767,7 +249,7 @@ impl SyncCoordinator {
         Ok(())
     }
 
-    async fn list_remote_branch_refs(
+    pub(super) async fn list_remote_branch_refs(
         &self,
         game_id: &str,
         branch_name: &str,
@@ -795,7 +277,7 @@ impl SyncCoordinator {
         Ok(out)
     }
 
-    async fn list_remote_manifest_ids(&self, game_id: &str) -> Result<HashSet<String>, SyncError> {
+    pub(super) async fn list_remote_manifest_ids(&self, game_id: &str) -> Result<HashSet<String>, SyncError> {
         let dir = format!("{REPO_PREFIX}/games/{game_id}/manifests");
         let entries = self.storage.list(&dir).await?;
         let mut ids = HashSet::new();
@@ -815,7 +297,7 @@ impl SyncCoordinator {
     }
 
     /// 沿父链按需拉取远端缺失的 Manifest 并以父先于子顺序写入本地 SQLite DAG
-    async fn fetch_manifest_chain_into_local(
+    pub(super) async fn fetch_manifest_chain_into_local(
         &self,
         game_id: &str,
         tip_id: &str,
@@ -858,7 +340,7 @@ impl SyncCoordinator {
     }
 
     /// 确保目标快照所需的所有 CAS 对象都已在本地磁盘上（智能利用 Range 直取或整包缓存）
-    async fn ensure_snapshot_objects_local(
+    pub(super) async fn ensure_snapshot_objects_local(
         &self,
         game_id: &str,
         snapshot_id: &str,
@@ -1112,33 +594,4 @@ impl SyncCoordinator {
         chain.reverse();
         Ok(chain)
     }
-}
-
-fn sanitize_slug(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn parse_platform_source(s: &str) -> PlatformSource {
-    match s {
-        "steam" => PlatformSource::Steam,
-        "epic" => PlatformSource::Epic,
-        "gog" => PlatformSource::Gog,
-        "managed_body" => PlatformSource::ManagedBody,
-        _ => PlatformSource::Local,
-    }
-}
-
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }

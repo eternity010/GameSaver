@@ -1,0 +1,236 @@
+use crate::commands::dto::{BranchSyncSummary, GameWorkbenchBundle, VerifyAndGcResult};
+use crate::error::AppErrorPayload;
+use crate::events::{emit_event, EVENT_VAULT_WORKSPACE_CHANGED};
+use crate::state::DesktopAppState;
+use gamesaver_rule_engine::{LudusaviCodec, SaveRuleDocument};
+use gamesaver_save_vault::{
+    CommitSnapshotRequest, RestoreReport, RetentionPolicy, SnapshotDiff, SnapshotKind,
+    SnapshotSummary,
+};
+use tauri::{AppHandle, State};
+
+#[tauri::command]
+pub fn vault_get_workbench(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+) -> Result<GameWorkbenchBundle, AppErrorPayload> {
+    let game = state.vault.get_game(&game_id)?;
+    let active_rule = state.vault.get_active_rule(&game_id).ok();
+    let pending_suggestions = state.vault.list_rule_suggestions(Some(&game_id), true)?;
+    let branches = state.vault.list_branches(&game_id)?;
+    let snapshots = state
+        .vault
+        .list_snapshots(&game_id, Some(&game.active_branch), 100)?;
+    let workspace_diff = if active_rule.is_some() {
+        state.vault.inspect_workspace_diff(&game_id).ok()
+    } else {
+        None
+    };
+    let sync_refs = state
+        .vault
+        .list_sync_refs_for_game(&game_id, &game.active_branch)?
+        .into_iter()
+        .map(|sr| {
+            let in_sync_with_head = game.head_snapshot_id.is_some()
+                && sr.remote_tip_id.as_deref() == game.head_snapshot_id.as_deref();
+            BranchSyncSummary {
+                remote_id: sr.remote_id,
+                remote_name: sr.remote_name,
+                remote_driver: sr.remote_driver,
+                remote_tip_id: sr.remote_tip_id,
+                last_synced_at: sr.last_synced_at,
+                in_sync_with_head,
+            }
+        })
+        .collect();
+
+    Ok(GameWorkbenchBundle {
+        game,
+        active_rule,
+        pending_suggestions,
+        branches,
+        snapshots,
+        workspace_diff,
+        sync_refs,
+    })
+}
+
+#[tauri::command]
+pub fn vault_commit_snapshot(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    note: Option<String>,
+    pin: Option<bool>,
+    force: Option<bool>,
+) -> Result<Option<SnapshotSummary>, AppErrorPayload> {
+    let device_id = state.device_identity().device_id;
+    let summary = state.vault.commit_snapshot(CommitSnapshotRequest {
+        game_id: game_id.clone(),
+        kind: SnapshotKind::Manual,
+        device_id,
+        note,
+        skip_if_unchanged: !force.unwrap_or(false),
+        pinned: pin.unwrap_or(false),
+    })?;
+    if let Some(s) = &summary {
+        emit_event(
+            &app,
+            EVENT_VAULT_WORKSPACE_CHANGED,
+            serde_json::json!({
+                "gameId": game_id,
+                "headSnapshotId": s.snapshot_id,
+                "activeBranch": s.branch_name,
+            }),
+        );
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn vault_list_snapshots(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    branch: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<SnapshotSummary>, AppErrorPayload> {
+    Ok(state
+        .vault
+        .list_snapshots(&game_id, branch.as_deref(), limit.unwrap_or(100))?)
+}
+
+#[tauri::command]
+pub fn vault_diff_snapshots(
+    state: State<'_, DesktopAppState>,
+    from_id: String,
+    to_id: String,
+) -> Result<SnapshotDiff, AppErrorPayload> {
+    Ok(state.vault.diff_snapshots(&from_id, &to_id)?)
+}
+
+#[tauri::command]
+pub fn vault_create_branch(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    name: String,
+    from_snapshot_id: Option<String>,
+) -> Result<(), AppErrorPayload> {
+    state
+        .vault
+        .create_branch(&game_id, &name, from_snapshot_id.as_deref())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn vault_switch_branch(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    target_branch: String,
+) -> Result<RestoreReport, AppErrorPayload> {
+    let report = state.vault.switch_branch(&game_id, &target_branch)?;
+    emit_event(
+        &app,
+        EVENT_VAULT_WORKSPACE_CHANGED,
+        serde_json::json!({
+            "gameId": game_id,
+            "headSnapshotId": report.restored_snapshot_id,
+            "activeBranch": report.active_branch,
+        }),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn vault_restore_snapshot(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    snapshot_id: String,
+) -> Result<RestoreReport, AppErrorPayload> {
+    let report = state.vault.restore_snapshot(&game_id, &snapshot_id)?;
+    emit_event(
+        &app,
+        EVENT_VAULT_WORKSPACE_CHANGED,
+        serde_json::json!({
+            "gameId": game_id,
+            "headSnapshotId": report.restored_snapshot_id,
+            "activeBranch": report.active_branch,
+        }),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn vault_apply_rule(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    rule_yaml: String,
+    suggestion_id: Option<String>,
+) -> Result<String, AppErrorPayload> {
+    let rid = if let Some(sid) = suggestion_id {
+        if rule_yaml.trim().is_empty() {
+            state.vault.accept_rule_suggestion(&sid)?
+        } else {
+            let doc: SaveRuleDocument = serde_yaml::from_str(&rule_yaml)
+                .map_err(|e| AppErrorPayload::validation(format!("规则 YAML 无效：{e}")))?;
+            let id = state.vault.set_active_rule(&game_id, doc)?;
+            let _ = state.vault.dismiss_rule_suggestion(&sid);
+            id
+        }
+    } else {
+        let doc: SaveRuleDocument = serde_yaml::from_str(&rule_yaml)
+            .map_err(|e| AppErrorPayload::validation(format!("规则 YAML 无效：{e}")))?;
+        state.vault.set_active_rule(&game_id, doc)?
+    };
+    state.sync_daemon_watchlist();
+    Ok(rid)
+}
+
+#[tauri::command]
+pub fn vault_dismiss_suggestion(
+    state: State<'_, DesktopAppState>,
+    suggestion_id: String,
+) -> Result<(), AppErrorPayload> {
+    state.vault.dismiss_rule_suggestion(&suggestion_id)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn vault_export_ludusavi_yaml(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+) -> Result<String, AppErrorPayload> {
+    let game = state.vault.get_game(&game_id)?;
+    let rule = state.vault.get_active_rule(&game_id)?;
+    Ok(LudusaviCodec::to_ludusavi_yaml(&game.display_name, &rule)?)
+}
+
+#[tauri::command]
+pub fn vault_set_steam_id_override(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    steam_id: Option<String>,
+) -> Result<(), AppErrorPayload> {
+    state
+        .vault
+        .set_steam_id_override(&game_id, steam_id.as_deref())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn vault_verify_and_gc(
+    state: State<'_, DesktopAppState>,
+    game_id: Option<String>,
+    run_gc: bool,
+    policy: Option<RetentionPolicy>,
+) -> Result<VerifyAndGcResult, AppErrorPayload> {
+    let gc = if run_gc {
+        let p = policy.unwrap_or_else(|| state.settings.lock().unwrap().retention_policy.clone());
+        Some(state.vault.prune_and_gc(p)?)
+    } else {
+        None
+    };
+    let scrub = state.vault.scrub_verify(game_id.as_deref())?;
+    Ok(VerifyAndGcResult { gc, scrub })
+}

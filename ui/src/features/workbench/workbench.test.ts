@@ -1,0 +1,261 @@
+import { flushPromises, mount } from "@vue/test-utils";
+import { createPinia, setActivePinia } from "pinia";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { APP_EVENTS } from "../../api/events";
+import { createMockTauriController, makeSampleWorkbench } from "../../test/tauriMock";
+
+const mockCtrl = createMockTauriController();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (cmd: string, args?: Record<string, unknown>) => {
+    mockCtrl.invocations.push({ cmd, args });
+    const fn = mockCtrl.handlers[cmd];
+    if (!fn) return Promise.reject(new Error(`Unhandled mock command: ${cmd}`));
+    return Promise.resolve(fn(args));
+  },
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (eventName: string, cb: (ev: { event: string; payload: unknown }) => void) => {
+    let set = mockCtrl.listeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      mockCtrl.listeners.set(eventName, set);
+    }
+    set.add(cb);
+    return Promise.resolve(() => {
+      set?.delete(cb);
+    });
+  },
+}));
+
+import App from "../../App.vue";
+import { useLibraryStore } from "../../stores/library";
+import { useVaultStore } from "../../stores/vault";
+
+describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rules", () => {
+  beforeEach(() => {
+    mockCtrl.reset();
+    document.body.innerHTML = "";
+    setActivePinia(createPinia());
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("handles live session events, collapsible autosaves, diff drawer, and Reka AlertDialog restore", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    const groupBtn = wrapper.find('[data-testid="autosave-group-auto-snap-hk-auto-2"]');
+    expect(groupBtn.exists()).toBe(true);
+    expect(groupBtn.text()).toContain("共 2 次无锁增量自动备份");
+    await groupBtn.trigger("click");
+    expect(wrapper.text()).toContain("增量实占");
+
+    mockCtrl.emit(APP_EVENTS.SESSION_STARTED, {
+      sessionId: "sess-live-1",
+      gameId: "hollow_knight",
+      pid: 4321,
+      mode: "GuardAndAdapt",
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="live-session-pill"]').text()).toContain("守护运行中");
+
+    mockCtrl.emit(APP_EVENTS.SESSION_HOT_SNAPSHOT, {
+      gameId: "hollow_knight",
+      snapshotId: "snap-hk-auto-3",
+      createdAt: 1735000600,
+      storedBytes: 12000,
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="live-session-pill"]').text()).toContain("热备 1 次");
+
+    mockCtrl.emit(APP_EVENTS.SESSION_EXITED, {
+      sessionId: "sess-live-1",
+      gameId: "hollow_knight",
+      exitSnapshotId: "snap-hk-003",
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="live-session-pill"]').exists()).toBe(false);
+
+    await wrapper.find('[data-testid="diff-snap-snap-hk-002"]').trigger("click");
+    await flushPromises();
+    const drawer = document.body.querySelector('[data-testid="snapshot-diff-drawer"]');
+    expect(drawer).toBeTruthy();
+    expect(drawer!.textContent).toContain("user1.dat");
+
+    const closeDrawer = drawer!.querySelector<HTMLButtonElement>('button[aria-label="关闭差异抽屉"]');
+    closeDrawer?.click();
+    await flushPromises();
+
+    await wrapper.find('[data-testid="restore-snap-snap-hk-001"]').trigger("click");
+    await flushPromises();
+    const confirmDialog = document.body.querySelector('[data-testid="vault-confirm-dialog"]');
+    expect(confirmDialog).toBeTruthy();
+    confirmDialog!
+      .querySelector<HTMLButtonElement>('[data-testid="vault-confirm-proceed-btn"]')!
+      .click();
+    await flushPromises();
+
+    expect(mockCtrl.invocations.some((i) => i.cmd === "vault_restore_snapshot")).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("guards against fast game switching race conditions using loadGeneration", async () => {
+    let resolveGameA!: (val: unknown) => void;
+    const delayedGameA = new Promise((res) => {
+      resolveGameA = res;
+    });
+
+    mockCtrl.handlers.vault_get_workbench = (args) => {
+      const id = String(args?.gameId ?? "");
+      if (id === "hollow_knight") return delayedGameA;
+      return makeSampleWorkbench(id);
+    };
+
+    const pinia = createPinia();
+    const vault = useVaultStore(pinia);
+
+    const pA = vault.loadWorkbench("hollow_knight");
+    const pB = vault.loadWorkbench("elden_ring");
+    await pB;
+    expect(vault.loadedGameId).toBe("elden_ring");
+
+    resolveGameA(makeSampleWorkbench("hollow_knight"));
+    await pA;
+    expect(vault.loadedGameId).toBe("elden_ring");
+    expect(vault.game?.display_name).toBe("Elden Ring");
+  });
+
+  it("opens side-by-side ConflictResolveDialog and resolves via SplitIntoIndependentBranch", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("elden_ring");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="banner-conflict"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="open-conflict-btn"]').trigger("click");
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[data-testid="conflict-resolve-dialog"]');
+    expect(dialog).toBeTruthy();
+    expect(dialog!.textContent).toContain("conflict/main-from-deck");
+
+    dialog!
+      .querySelector<HTMLButtonElement>('[data-testid="resolve-split-branch-btn"]')!
+      .click();
+    await flushPromises();
+
+    const resolveCall = mockCtrl.invocations.find((i) => i.cmd === "sync_resolve_conflict");
+    expect(resolveCall?.args?.choice).toEqual({
+      SplitIntoIndependentBranch: { new_branch_name: "alt-run" },
+    });
+    wrapper.unmount();
+  });
+
+  it("renders L3 RuleSuggestionSheet Chinese score factors and accepts rule", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("indie_mystery");
+    await flushPromises();
+
+    await wrapper.find('[data-testid="open-suggestion-btn"]').trigger("click");
+    await flushPromises();
+
+    const sheet = document.body.querySelector('[data-testid="rule-suggestion-sheet"]');
+    expect(sheet).toBeTruthy();
+    expect(sheet!.textContent).toContain("检测到游戏原子替换落盘");
+    expect(sheet!.textContent).toContain("已自动过滤 14 处日志 / Shader 缓存噪音");
+
+    sheet!.querySelector<HTMLButtonElement>('[data-testid="accept-suggestion-btn"]')!.click();
+    await flushPromises();
+
+    const applyCall = mockCtrl.invocations.find((i) => i.cmd === "vault_apply_rule");
+    expect(applyCall?.args?.suggestionId).toBe("sugg-indie-1");
+    wrapper.unmount();
+  });
+
+  it("displays persistent cloud sync status, in-flight loading state, snapshot badge, and detailed outcome", async () => {
+    let finishSync!: (val: unknown) => void;
+    mockCtrl.handlers.sync_run_game = () =>
+      new Promise((resolve) => {
+        finishSync = resolve;
+      });
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="sync-status-badge"]').text()).toContain("已与云端同步");
+    expect(wrapper.find('[data-testid="cloud-synced-pill-snap-hk-002"]').text()).toContain(
+      "云端最新 (NAS WebDAV)",
+    );
+
+    const syncBtn = wrapper.find('[data-testid="sync-branch-btn"]');
+    await syncBtn.trigger("click");
+    await flushPromises();
+    expect(syncBtn.text()).toContain("正在同步...");
+    expect((syncBtn.element as HTMLButtonElement).disabled).toBe(true);
+
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "t-1",
+      gameId: "hollow_knight",
+      direction: "push",
+      stage: "正在连接云端并比对分支快照...",
+      doneBytes: 0,
+      totalBytes: 0,
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="sync-status-badge"]').text()).toContain(
+      "正在连接云端并比对分支快照...",
+    );
+
+    finishSync({
+      game_id: "hollow_knight",
+      branch_name: "main",
+      outcome: {
+        Pushed: {
+          tip_snapshot_id: "snap-hk-002",
+          uploaded_packs: 1,
+          uploaded_objects: 29,
+          uploaded_manifests: 1,
+        },
+      },
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="sync-last-feedback"]').text()).toContain(
+      "上传 1 个打包分片、29 个对象、1 份清单",
+    );
+
+    await wrapper.find('[data-testid="inspect-cloud-btn"]').trigger("click");
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_inspect_game")).toBe(true);
+    expect(wrapper.find('[data-testid="sync-last-feedback"]').text()).toContain("已是最新");
+    wrapper.unmount();
+  });
+});

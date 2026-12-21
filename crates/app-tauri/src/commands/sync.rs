@@ -1,0 +1,351 @@
+use crate::commands::dto::{
+    RemoteConfigInput, RemoteHealthView, SyncRemoteSummary, UnlockE2eResult,
+};
+use crate::error::AppErrorPayload;
+use crate::events::{
+    emit_event, EVENT_SYNC_COMPLETED, EVENT_SYNC_CONFLICT_DETECTED, EVENT_SYNC_TRANSFER_PROGRESS,
+};
+use crate::state::{ActiveRemoteClient, DesktopAppState};
+use gamesaver_save_vault::SyncRemoteRecord;
+use gamesaver_sync_engine::{
+    init_or_open_remote_repo, ConflictComparisonView, ConflictResolutionChoice,
+    ConflictResolutionResult, KdfParams, RepoMetadata, SyncCoordinator, SyncExecutionOutcome,
+    SyncExecutionReport, SyncStatusReport,
+};
+use tauri::{AppHandle, State};
+
+#[tauri::command]
+pub fn sync_list_remotes(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<SyncRemoteSummary>, AppErrorPayload> {
+    let records = state.vault.list_sync_remotes()?;
+    let active = state.active_remotes.lock().unwrap();
+    Ok(records
+        .into_iter()
+        .map(|r| {
+            let unlocked = !r.e2e_enabled
+                || active
+                    .get(&r.remote_id)
+                    .map(|a| a.e2e_unlocked)
+                    .unwrap_or(false);
+            SyncRemoteSummary {
+                remote_id: r.remote_id,
+                name: r.name,
+                driver: r.driver,
+                e2e_enabled: r.e2e_enabled,
+                e2e_unlocked: unlocked,
+                enabled: r.enabled,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn sync_save_remote(
+    state: State<'_, DesktopAppState>,
+    input: RemoteConfigInput,
+) -> Result<SyncRemoteSummary, AppErrorPayload> {
+    let remote_id = input
+        .remote_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let sealed = state.seal_remote_config(&input.config)?;
+    let rec = SyncRemoteRecord {
+        remote_id: remote_id.clone(),
+        name: input.name.clone(),
+        driver: input.driver.clone(),
+        config_encrypted: sealed,
+        e2e_enabled: input.e2e_enabled,
+        enabled: input.enabled,
+    };
+    state.vault.upsert_sync_remote(&rec)?;
+    state.active_remotes.lock().unwrap().remove(&remote_id);
+
+    Ok(SyncRemoteSummary {
+        remote_id,
+        name: input.name,
+        driver: input.driver,
+        e2e_enabled: input.e2e_enabled,
+        e2e_unlocked: !input.e2e_enabled,
+        enabled: input.enabled,
+    })
+}
+
+
+#[tauri::command]
+pub fn sync_delete_remote(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+) -> Result<(), AppErrorPayload> {
+    state.vault.delete_sync_remote(&remote_id)?;
+    state.active_remotes.lock().unwrap().remove(&remote_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_test_remote(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+) -> Result<RemoteHealthView, AppErrorPayload> {
+    let rec = state
+        .vault
+        .list_sync_remotes()?
+        .into_iter()
+        .find(|r| r.remote_id == remote_id)
+        .ok_or_else(|| AppErrorPayload::validation(format!("远端 `{remote_id}` 不存在")))?;
+    let storage = state.build_storage_from_record(&rec)?;
+    let entries = storage.list("").await?;
+    let repo_path = "gamesaver-v2/repo.json";
+    if storage.head(repo_path).await?.is_some() {
+        let raw = storage.read(repo_path).await?;
+        let meta: RepoMetadata = serde_json::from_slice(&raw)
+            .map_err(|e| AppErrorPayload::internal(format!("远端 repo.json 解析失败：{e}")))?;
+        let mismatch = meta.e2e_enabled != rec.e2e_enabled;
+        let msg = if mismatch {
+            if meta.e2e_enabled {
+                "连接正常，但云端目录已有加密仓库标记 (repo.json)，与当前明文模式冲突；可点击「重置云端标记」切换为明文"
+            } else {
+                "连接正常，但云端目录已有明文仓库标记 (repo.json)，与当前加密模式冲突"
+            }
+        } else if meta.e2e_enabled {
+            "连接正常，云端 E2E 加密仓库已就绪"
+        } else {
+            "连接正常，云端明文仓库已就绪"
+        };
+        return Ok(RemoteHealthView {
+            reachable: true,
+            repo_initialized: true,
+            repo_e2e_enabled: Some(meta.e2e_enabled),
+            mode_mismatch: mismatch,
+            entry_count: entries.len(),
+            message: msg.to_string(),
+        });
+    }
+    Ok(RemoteHealthView {
+        reachable: true,
+        repo_initialized: false,
+        repo_e2e_enabled: None,
+        mode_mismatch: false,
+        entry_count: entries.len(),
+        message: "连接正常，远端目录尚未初始化仓库（首次同步时将自动创建）".to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn sync_reset_remote_repo(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+) -> Result<(), AppErrorPayload> {
+    let rec = state
+        .vault
+        .list_sync_remotes()?
+        .into_iter()
+        .find(|r| r.remote_id == remote_id)
+        .ok_or_else(|| AppErrorPayload::validation(format!("远端 `{remote_id}` 不存在")))?;
+    let storage = state.build_storage_from_record(&rec)?;
+    storage.delete("gamesaver-v2/repo.json").await?;
+    state.active_remotes.lock().unwrap().remove(&remote_id);
+    Ok(())
+}
+
+
+#[tauri::command]
+pub async fn sync_unlock_e2e(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+    passphrase: String,
+) -> Result<UnlockE2eResult, AppErrorPayload> {
+    let rec = state
+        .vault
+        .list_sync_remotes()?
+        .into_iter()
+        .find(|r| r.remote_id == remote_id)
+        .ok_or_else(|| AppErrorPayload::validation(format!("远端 `{remote_id}` 不存在")))?;
+    let storage = state.build_storage_from_record(&rec)?;
+    let handle = init_or_open_remote_repo(
+        storage.as_ref(),
+        if rec.e2e_enabled {
+            Some(passphrase.as_str())
+        } else {
+            None
+        },
+        KdfParams::production_default(),
+    )
+    .await?;
+
+    let recovery_key = handle.recovery_key.map(|rk| rk.to_grouped_string());
+    state.active_remotes.lock().unwrap().insert(
+        remote_id,
+        ActiveRemoteClient {
+            storage,
+            codec: handle.codec,
+            e2e_unlocked: true,
+        },
+    );
+    Ok(UnlockE2eResult {
+        unlocked: true,
+        recovery_key,
+    })
+}
+
+#[tauri::command]
+pub async fn sync_inspect_game(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+    game_id: String,
+    branch: String,
+) -> Result<SyncStatusReport, AppErrorPayload> {
+    let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let coord = SyncCoordinator::new(
+        remote_id,
+        state.vault.clone(),
+        storage,
+        codec,
+        state.device_identity(),
+    );
+    Ok(coord.inspect_sync_status(&game_id, &branch).await?)
+}
+
+#[tauri::command]
+pub async fn sync_run_game(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+    game_id: String,
+    branch: String,
+) -> Result<SyncExecutionReport, AppErrorPayload> {
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    emit_event(
+        &app,
+        EVENT_SYNC_TRANSFER_PROGRESS,
+        serde_json::json!({
+            "transferId": transfer_id,
+            "gameId": game_id,
+            "direction": "push",
+            "stage": "正在连接云端并比对分支快照...",
+            "doneBytes": 0,
+            "totalBytes": 0,
+        }),
+    );
+
+    let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let driver_name = storage.driver_name().to_string();
+    let e2e_enabled = state
+        .vault
+        .list_sync_remotes()?
+        .into_iter()
+        .find(|r| r.remote_id == remote_id)
+        .map(|r| r.e2e_enabled)
+        .unwrap_or(false);
+    let coord = SyncCoordinator::new(
+        remote_id.clone(),
+        state.vault.clone(),
+        storage,
+        codec,
+        state.device_identity(),
+    );
+    let report = coord.sync_game_auto(&game_id, &branch).await?;
+    match &report.outcome {
+        SyncExecutionOutcome::ConflictPreserved {
+            conflict_branches, ..
+        } => {
+            if let Some(first) = conflict_branches.first() {
+                emit_event(
+                    &app,
+                    EVENT_SYNC_CONFLICT_DETECTED,
+                    serde_json::json!({
+                        "gameId": game_id,
+                        "localBranch": branch,
+                        "conflictBranch": first,
+                    }),
+                );
+            }
+        }
+        SyncExecutionOutcome::Pushed { tip_snapshot_id, .. }
+        | SyncExecutionOutcome::PulledFastForward { tip_snapshot_id, .. } => {
+            emit_event(
+                &app,
+                EVENT_SYNC_COMPLETED,
+                serde_json::json!({
+                    "gameId": game_id,
+                    "remoteId": remote_id,
+                    "tipSnapshotId": tip_snapshot_id,
+                }),
+            );
+        }
+        SyncExecutionOutcome::UpToDate => {
+            if let Ok(game) = state.vault.get_game(&game_id) {
+                let _ = state.vault.upsert_sync_ref(
+                    &remote_id,
+                    &driver_name,
+                    e2e_enabled,
+                    &game_id,
+                    &branch,
+                    game.head_snapshot_id.as_deref(),
+                );
+                emit_event(
+                    &app,
+                    EVENT_SYNC_COMPLETED,
+                    serde_json::json!({
+                        "gameId": game_id,
+                        "remoteId": remote_id,
+                        "tipSnapshotId": game.head_snapshot_id,
+                    }),
+                );
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn sync_get_conflict_comparison(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+    game_id: String,
+    local_branch: String,
+    conflict_branch: String,
+) -> Result<ConflictComparisonView, AppErrorPayload> {
+    let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let coord = SyncCoordinator::new(
+        remote_id,
+        state.vault.clone(),
+        storage,
+        codec,
+        state.device_identity(),
+    );
+    Ok(coord.build_conflict_comparison(&game_id, &local_branch, &conflict_branch)?)
+}
+
+#[tauri::command]
+pub async fn sync_resolve_conflict(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+    game_id: String,
+    local_branch: String,
+    conflict_branch: String,
+    choice: ConflictResolutionChoice,
+) -> Result<ConflictResolutionResult, AppErrorPayload> {
+    let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let coord = SyncCoordinator::new(
+        remote_id.clone(),
+        state.vault.clone(),
+        storage,
+        codec,
+        state.device_identity(),
+    );
+    let res = coord
+        .resolve_conflict(&game_id, &local_branch, &conflict_branch, choice)
+        .await?;
+    emit_event(
+        &app,
+        EVENT_SYNC_COMPLETED,
+        serde_json::json!({
+            "gameId": game_id,
+            "remoteId": remote_id,
+            "tipSnapshotId": res.merged_snapshot_id,
+        }),
+    );
+    Ok(res)
+}
