@@ -1,5 +1,6 @@
 use gamesaver_app_lib::commands::{
-    bind_remote_game_inner, probe_paths_inner, probe_single_path, save_manual_rule_inner,
+    bind_remote_game_inner, get_cover_inner, probe_paths_inner, probe_single_path,
+    save_manual_rule_inner, set_cover_file_inner,
 };
 use gamesaver_app_lib::state::{DesktopAppState, StoredRemoteConfig};
 use gamesaver_rule_engine::{
@@ -326,5 +327,89 @@ async fn multi_machine_catalog_sync_transfers_manual_rule_and_saves_to_renamed_m
     assert_eq!(
         fs::read(game_b.join("SaveSlot/slot01.dat")).unwrap(),
         b"pc-a-chapter-5"
+    );
+}
+
+#[test]
+fn cover_auto_discovers_steam_cache_and_rpgm_title_and_persists_custom_override() {
+    let tmp = TempDir::new().unwrap();
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+
+    // 构造合法最小 JPEG / PNG 魔数载荷（> 4 KB 以通过缩略图标过滤阈值）
+    let mut fake_jpg = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+    fake_jpg.resize(5000, 0x11);
+    let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    fake_png.resize(5000, 0x22);
+
+    // 1. Steam 游戏：自动发现本机 Steam appcache/librarycache/<appid>/<hash>/library_header_schinese.jpg
+    let steam_root = tmp.path().join("Steam");
+    let steam_game = steam_root.join("steamapps/common/Probably Stolen");
+    fs::create_dir_all(&steam_game).unwrap();
+    fs::write(steam_game.join("Probably Stolen.exe"), b"MZ").unwrap();
+    let cache_dir = steam_root.join("appcache/librarycache/4348910/abc123");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join("library_header_schinese.jpg"), &fake_jpg).unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "steam-4348910".into(),
+            display_name: "Probably Stolen".into(),
+            install_root: steam_game.clone(),
+            executable_rel: "Probably Stolen.exe".into(),
+            platform_source: PlatformSource::Steam,
+            platform_app_id: Some("4348910".into()),
+        })
+        .unwrap();
+
+    let steam_cover = get_cover_inner(&state, "steam-4348910")
+        .unwrap()
+        .expect("should auto-discover Steam library_header cache");
+    assert_eq!(steam_cover.source, "steam_cache");
+    assert!(steam_cover.data_url.starts_with("data:image/jpeg;base64,"));
+
+    // 2. 冷门 RPG Maker 游戏：自动发现 img/titles1/*.png 标题图
+    let rpgm_dir = tmp.path().join("Games/ObscureRPG");
+    fs::create_dir_all(rpgm_dir.join("img/titles1")).unwrap();
+    fs::write(rpgm_dir.join("Game.exe"), b"MZ").unwrap();
+    fs::write(rpgm_dir.join("img/titles1/Castle.png"), &fake_png).unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "rpgm-obscure".into(),
+            display_name: "Obscure RPG".into(),
+            install_root: rpgm_dir,
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    let rpgm_cover = get_cover_inner(&state, "rpgm-obscure")
+        .unwrap()
+        .expect("should auto-discover RPGM title image");
+    assert_eq!(rpgm_cover.source, "game_dir");
+    assert!(rpgm_cover.data_url.starts_with("data:image/png;base64,"));
+
+    // 3. 用户设置自定义封面 -> 覆盖自动识别并持久化，且拒绝非法非图片文件
+    let custom_src = tmp.path().join("my-custom.png");
+    fs::write(&custom_src, &fake_png).unwrap();
+    let custom = set_cover_file_inner(&state, "steam-4348910", &custom_src.to_string_lossy()).unwrap();
+    assert_eq!(custom.source, "custom");
+    assert!(custom.data_url.starts_with("data:image/png;base64,"));
+
+    // 原图删除后，持久化在 data_root/covers/ 里的封面依然完好可读
+    fs::remove_file(&custom_src).unwrap();
+    let reloaded = get_cover_inner(&state, "steam-4348910").unwrap().unwrap();
+    assert_eq!(reloaded.source, "custom");
+
+    let bad_file = tmp.path().join("not-image.txt");
+    fs::write(&bad_file, b"plain text not image").unwrap();
+    assert_eq!(
+        set_cover_file_inner(&state, "steam-4348910", &bad_file.to_string_lossy())
+            .unwrap_err()
+            .code,
+        "VALIDATION_ERROR"
     );
 }

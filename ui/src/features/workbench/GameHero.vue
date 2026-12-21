@@ -13,6 +13,7 @@ import {
   CloudUpload,
   FileCode2,
   GitBranch,
+  ImagePlus,
   Loader2,
   Play,
   Radio,
@@ -22,6 +23,7 @@ import {
   Sparkles,
 } from "lucide-vue-next";
 import { computed, ref } from "vue";
+import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useLibraryStore } from "../../stores/library";
 import { useSessionStore } from "../../stores/session";
 import { formatSyncOutcome, useSyncStore } from "../../stores/sync";
@@ -44,6 +46,9 @@ const launching = ref(false);
 const snapshotting = ref(false);
 
 const game = computed(() => vault.game);
+const heroCover = computed(() =>
+  game.value ? library.coversByGameId[game.value.game_id] ?? null : null,
+);
 const activeSession = computed(() =>
   game.value ? session.activeSessions[game.value.game_id] ?? null : null,
 );
@@ -142,9 +147,40 @@ async function handleQuickSync() {
 <template>
   <section
     v-if="game"
-    class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-surface p-5"
+    class="relative overflow-hidden rounded-xl border border-slate-800 bg-surface p-5"
   >
-    <div class="min-w-0 flex-1 space-y-2">
+    <!-- 封面柔光氛围背景 -->
+    <img
+      v-if="heroCover?.dataUrl"
+      :src="heroCover.dataUrl"
+      alt=""
+      aria-hidden="true"
+      class="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-15 blur-2xl"
+    />
+
+    <div class="relative flex flex-wrap items-center justify-between gap-4">
+      <div class="flex min-w-0 flex-1 items-center gap-4">
+        <button
+          type="button"
+          data-testid="hero-cover-edit-btn"
+          title="点击设置或更换游戏封面"
+          class="group/cover relative h-[86px] w-[184px] shrink-0 overflow-hidden rounded-lg border border-slate-700/80 shadow-lg cursor-pointer"
+          @click="library.openCoverPicker(game.game_id)"
+        >
+          <GameCoverThumb
+            :game-id="game.game_id"
+            :display-name="game.display_name"
+            size="hero"
+          />
+          <div
+            class="absolute inset-0 flex items-center justify-center gap-1 bg-slate-950/65 text-[11px] font-medium text-white opacity-0 transition group-hover/cover:opacity-100"
+          >
+            <ImagePlus :size="13" />
+            更换封面
+          </div>
+        </button>
+
+        <div class="min-w-0 flex-1 space-y-2">
       <div class="flex flex-wrap items-center gap-2.5">
         <h1 class="truncate text-xl font-semibold text-white">{{ game.display_name }}</h1>
         <span
@@ -204,12 +240,13 @@ async function handleQuickSync() {
         </span>
       </div>
 
-      <p class="truncate font-mono text-xs text-slate-500">
+      <p class="truncate font-mono text-xs text-slate-400/80">
         {{ game.install_root }} \ {{ game.executable_rel }}
       </p>
-    </div>
+        </div>
+      </div>
 
-    <div class="flex shrink-0 items-center gap-2">
+      <div class="flex shrink-0 items-center gap-2">
       <button
         type="button"
         :disabled="launching || Boolean(activeSession)"
@@ -259,6 +296,13 @@ async function handleQuickSync() {
           >
             <DropdownMenuItem
               class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
+              @select="library.openCoverPicker(game.game_id)"
+            >
+              <ImagePlus :size="14" class="text-amber-300" />
+              设置 / 更换游戏封面
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
               @select="handleQuickSync"
             >
               <CloudUpload :size="14" class="text-live" />
@@ -282,6 +326,7 @@ async function handleQuickSync() {
           </DropdownMenuContent>
         </DropdownMenuPortal>
       </DropdownMenuRoot>
+      </div>
     </div>
   </section>
 </template>

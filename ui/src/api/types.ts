@@ -73,6 +73,11 @@ export interface GameListItem {
   updatedAt: number;
 }
 
+export interface CoverAssetView {
+  dataUrl: string;
+  source: "custom" | "steam_cache" | "game_dir";
+}
+
 export interface GameRecord {
   game_id: string;
   display_name: string;

@@ -385,4 +385,45 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
     );
     wrapper.unmount();
   });
+
+  it("renders auto-loaded game cover and updates/clears custom cover via CoverPickerDialog", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    // 1. Steam 缓存封面已自动加载并展示
+    expect(wrapper.find('[data-testid="game-cover-img-hollow_knight"]').exists()).toBe(true);
+
+    // 2. 点击工作台封面打开封面设置弹窗，通过 URL 应用自定义封面
+    await wrapper.find('[data-testid="hero-cover-edit-btn"]').trigger("click");
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[data-testid="cover-picker-dialog"]');
+    expect(dialog).toBeTruthy();
+    const urlInput = dialog!.querySelector<HTMLInputElement>('[data-testid="cover-url-input"]')!;
+    urlInput.value = "https://example.com/hk-cover.jpg";
+    urlInput.dispatchEvent(new Event("input"));
+    await flushPromises();
+
+    dialog!.querySelector<HTMLButtonElement>('[data-testid="fetch-cover-url-btn"]')!.click();
+    await flushPromises();
+
+    const setUrlCall = mockCtrl.invocations.find((i) => i.cmd === "library_set_cover_url");
+    expect(setUrlCall?.args).toEqual({
+      gameId: "hollow_knight",
+      imageUrl: "https://example.com/hk-cover.jpg",
+    });
+
+    // 3. 此时可点击「恢复自动识别」清除自定义封面
+    dialog!.querySelector<HTMLButtonElement>('[data-testid="clear-cover-btn"]')!.click();
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "library_clear_cover")).toBe(true);
+    wrapper.unmount();
+  });
 });

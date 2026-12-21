@@ -7,6 +7,7 @@ import type {
   ConflictComparisonView,
   ConflictResolutionChoice,
   ConflictResolutionResult,
+  CoverAssetView,
   DaemonStatusView,
   GameListItem,
   GameRecord,
@@ -46,6 +47,14 @@ export const libraryRegisterGames = (items: RegisterGameInput[]) =>
   invoke<GameRecord[]>("library_register_games", { items });
 export const libraryUpdateInstallRoot = (gameId: string, newRoot: string) =>
   invoke<void>("library_update_install_root", { gameId, newRoot });
+export const libraryGetCover = (gameId: string) =>
+  invoke<CoverAssetView | null>("library_get_cover", { gameId });
+export const librarySetCoverFile = (gameId: string, filePath: string) =>
+  invoke<CoverAssetView>("library_set_cover_file", { gameId, filePath });
+export const librarySetCoverUrl = (gameId: string, imageUrl: string) =>
+  invoke<CoverAssetView>("library_set_cover_url", { gameId, imageUrl });
+export const libraryClearCover = (gameId: string) =>
+  invoke<CoverAssetView | null>("library_clear_cover", { gameId });
 
 // --- Vault & Workbench ---
 export const vaultGetWorkbench = (gameId: string) =>

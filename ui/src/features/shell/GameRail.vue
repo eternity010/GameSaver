@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { AlertTriangle, LayoutGrid, Search, ShieldCheck, Sparkles } from "lucide-vue-next";
+import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useLibraryStore, type LibraryFilter } from "../../stores/library";
 import { useSessionStore } from "../../stores/session";
 
@@ -88,19 +89,28 @@ function filterClass(mode: LibraryFilter) {
         "
         @click="library.selectGame(item.gameId)"
       >
-        <div class="min-w-0 flex-1">
-          <div class="truncate font-medium">{{ item.displayName }}</div>
-          <div class="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
-            <span>{{ item.activeBranch }}</span>
-            <span
-              v-if="session.activeSessions[item.gameId]?.mode === 'FullLearning'"
-              class="font-semibold text-warn"
-            >
-              · 学习中
-            </span>
-            <span v-else-if="session.isGameRunning(item.gameId)" class="font-semibold text-guard">
-              · 运行中
-            </span>
+        <div class="flex min-w-0 flex-1 items-center gap-2.5">
+          <div class="h-6 w-11 shrink-0 overflow-hidden rounded border border-slate-700/70">
+            <GameCoverThumb
+              :game-id="item.gameId"
+              :display-name="item.displayName"
+              size="rail"
+            />
+          </div>
+          <div class="min-w-0 flex-1">
+            <div class="truncate font-medium">{{ item.displayName }}</div>
+            <div class="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+              <span>{{ item.activeBranch }}</span>
+              <span
+                v-if="session.activeSessions[item.gameId]?.mode === 'FullLearning'"
+                class="font-semibold text-warn"
+              >
+                · 学习中
+              </span>
+              <span v-else-if="session.isGameRunning(item.gameId)" class="font-semibold text-guard">
+                · 运行中
+              </span>
+            </div>
           </div>
         </div>
 

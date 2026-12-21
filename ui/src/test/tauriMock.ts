@@ -475,6 +475,20 @@ function createDefaultHandlers(): Record<
         updated_at: 1735003000,
       }));
     },
+    library_update_install_root: () => undefined,
+    library_get_cover: (args) =>
+      args?.gameId === "hollow_knight"
+        ? { dataUrl: "data:image/png;base64,iVBORw0KGgo=", source: "steam_cache" }
+        : null,
+    library_set_cover_file: () => ({
+      dataUrl: "data:image/png;base64,iVBORw0KGgoCustom==",
+      source: "custom",
+    }),
+    library_set_cover_url: () => ({
+      dataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+      source: "custom",
+    }),
+    library_clear_cover: () => null,
     vault_get_workbench: (args) => makeSampleWorkbench(String(args?.gameId ?? "hollow_knight")),
     vault_diff_snapshots: () => diff,
     vault_restore_snapshot: (args) => ({

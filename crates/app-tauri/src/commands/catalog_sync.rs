@@ -1,13 +1,72 @@
+use crate::commands::covers::{find_custom_cover_path, save_cover_bytes_inner};
 use crate::commands::library::infer_root_and_exe_rel;
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
+use bytes::Bytes;
 use gamesaver_rule_engine::inspect_single_game_dir;
 use gamesaver_sync_engine::{
-    ImportCatalogGameReport, MergedRemoteCatalogGame, SyncCoordinator,
+    ImportCatalogGameReport, MergedRemoteCatalogGame, RemoteStorage, SyncCoordinator,
 };
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::PathBuf;
 use tauri::State;
+
+const MAX_CLOUD_COVER_BYTES: usize = 2 * 1024 * 1024;
+const CLOUD_COVER_EXTS: &[&str] = &["jpg", "png", "webp", "jpeg"];
+
+async fn sync_local_custom_covers_up(state: &DesktopAppState, storage: &dyn RemoteStorage) {
+    let Ok(games) = state.vault.list_games() else {
+        return;
+    };
+    for g in games {
+        let Some(path) = find_custom_cover_path(state, &g.game_id) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_CLOUD_COVER_BYTES {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("jpg")
+            .to_ascii_lowercase();
+        let remote_path = format!("gamesaver-v2/covers/{}.{ext}", g.game_id);
+        let unchanged = storage
+            .head(&remote_path)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.size as usize == bytes.len());
+        if !unchanged {
+            let _ = storage.write(&remote_path, Bytes::from(bytes)).await;
+        }
+    }
+}
+
+async fn try_pull_remote_cover(
+    state: &DesktopAppState,
+    storage: &dyn RemoteStorage,
+    remote_game_id: &str,
+    local_game_id: &str,
+) {
+    if find_custom_cover_path(state, local_game_id).is_some() {
+        return;
+    }
+    for ext in CLOUD_COVER_EXTS {
+        let remote_path = format!("gamesaver-v2/covers/{remote_game_id}.{ext}");
+        if let Ok(Some(_)) = storage.head(&remote_path).await {
+            if let Ok(bytes) = storage.read(&remote_path).await {
+                if save_cover_bytes_inner(state, local_game_id, &bytes).is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +134,7 @@ pub async fn sync_publish_catalog(
     remote_id: String,
 ) -> Result<PublishCatalogReport, AppErrorPayload> {
     let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let storage_for_covers = storage.clone();
     let coord = SyncCoordinator::new(
         remote_id.clone(),
         state.vault.clone(),
@@ -83,6 +143,7 @@ pub async fn sync_publish_catalog(
         state.device_identity(),
     );
     let published_games = coord.publish_device_catalog().await?;
+    sync_local_custom_covers_up(&state, storage_for_covers.as_ref()).await;
     Ok(PublishCatalogReport {
         remote_id,
         published_games,
@@ -115,6 +176,7 @@ pub async fn bind_remote_game_inner(
     restore_saves: bool,
 ) -> Result<ImportCatalogGameReport, AppErrorPayload> {
     let (storage, codec) = state.get_or_open_plain_remote(remote_id)?;
+    let storage_for_covers = storage.clone();
     let coord = SyncCoordinator::new(
         remote_id.to_string(),
         state.vault.clone(),
@@ -171,6 +233,13 @@ pub async fn bind_remote_game_inner(
         )
         .await?;
 
+    try_pull_remote_cover(
+        state,
+        storage_for_covers.as_ref(),
+        &remote_game.game_id,
+        &report.game_id,
+    )
+    .await;
     state.sync_daemon_watchlist();
     Ok(report)
 }

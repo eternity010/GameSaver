@@ -1,14 +1,23 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import {
+  libraryClearCover,
+  libraryGetCover,
   libraryListGames,
   libraryProbePaths,
   libraryProbeSingle,
   libraryRegisterGames,
   libraryScanDirectory,
+  librarySetCoverFile,
+  librarySetCoverUrl,
   libraryUpdateInstallRoot,
 } from "../api/commands";
-import type { GameListItem, RegisterGameInput, ScannedGamePreview } from "../api/types";
+import type {
+  CoverAssetView,
+  GameListItem,
+  RegisterGameInput,
+  ScannedGamePreview,
+} from "../api/types";
 
 export type LibraryFilter = "all" | "guarded" | "attention";
 export type MainNavView = "library" | "sync" | "settings" | "body_ext";
@@ -22,6 +31,8 @@ export const useLibraryStore = defineStore("library", () => {
   const loading = ref(false);
   const scanDialogOpen = ref(false);
   const pendingDroppedPaths = ref<string[]>([]);
+  const coversByGameId = ref<Record<string, CoverAssetView | null>>({});
+  const coverPickerGameId = ref<string | null>(null);
 
   const attentionCount = computed(
     () =>
@@ -50,12 +61,55 @@ export const useLibraryStore = defineStore("library", () => {
     () => games.value.find((g) => g.gameId === selectedGameId.value) ?? null,
   );
 
+  async function loadCover(gameId: string, force = false) {
+    if (!force && gameId in coversByGameId.value) return coversByGameId.value[gameId];
+    try {
+      const cover = await libraryGetCover(gameId);
+      coversByGameId.value = { ...coversByGameId.value, [gameId]: cover };
+      return cover;
+    } catch {
+      coversByGameId.value = { ...coversByGameId.value, [gameId]: null };
+      return null;
+    }
+  }
+
+  function openCoverPicker(gameId: string) {
+    coverPickerGameId.value = gameId;
+  }
+
+  function closeCoverPicker() {
+    coverPickerGameId.value = null;
+  }
+
+  async function setCoverFile(gameId: string, filePath: string) {
+    const view = await librarySetCoverFile(gameId, filePath);
+    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    return view;
+  }
+
+  async function setCoverUrl(gameId: string, imageUrl: string) {
+    const view = await librarySetCoverUrl(gameId, imageUrl);
+    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    return view;
+  }
+
+  async function clearCover(gameId: string) {
+    const fallback = await libraryClearCover(gameId);
+    coversByGameId.value = { ...coversByGameId.value, [gameId]: fallback };
+    return fallback;
+  }
+
   async function loadGames() {
     loading.value = true;
     try {
       games.value = await libraryListGames();
       if (selectedGameId.value && !games.value.some((g) => g.gameId === selectedGameId.value)) {
         selectedGameId.value = null;
+      }
+      for (const g of games.value) {
+        if (!(g.gameId in coversByGameId.value)) {
+          void loadCover(g.gameId);
+        }
       }
     } finally {
       loading.value = false;
@@ -129,11 +183,19 @@ export const useLibraryStore = defineStore("library", () => {
     loading,
     scanDialogOpen,
     pendingDroppedPaths,
+    coversByGameId,
+    coverPickerGameId,
     attentionCount,
     guardedCount,
     filteredGames,
     selectedGame,
     loadGames,
+    loadCover,
+    openCoverPicker,
+    closeCoverPicker,
+    setCoverFile,
+    setCoverUrl,
+    clearCover,
     selectGame,
     setView,
     scanDirectory,

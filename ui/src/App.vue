@@ -12,6 +12,7 @@ import GameRail from "./features/shell/GameRail.vue";
 import ToastHost from "./features/shell/ToastHost.vue";
 import TopBar from "./features/shell/TopBar.vue";
 import SyncCenterPage from "./features/sync/SyncCenterPage.vue";
+import CoverPickerDialog from "./features/workbench/CoverPickerDialog.vue";
 import GameWorkbench from "./features/workbench/GameWorkbench.vue";
 import { useLibraryStore } from "./stores/library";
 import { useSessionStore } from "./stores/session";
@@ -112,6 +113,7 @@ onUnmounted(() => {
 
     <DaemonStatusBar />
     <AddOrScanDialog />
+    <CoverPickerDialog />
     <GlobalDropOverlay />
     <ToastHost />
   </div>

@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { AlertTriangle, FolderSearch, GitBranch, ShieldCheck, Sparkles } from "lucide-vue-next";
+import {
+  AlertTriangle,
+  FolderSearch,
+  GitBranch,
+  ImagePlus,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-vue-next";
+import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useLibraryStore } from "../../stores/library";
 import { useSessionStore } from "../../stores/session";
 
@@ -43,24 +51,44 @@ const session = useSessionStore();
       <article
         v-for="game in library.filteredGames"
         :key="game.gameId"
-        class="group flex flex-col justify-between rounded-xl border border-slate-800/90 bg-surface p-4 transition hover:border-blue-500/50 hover:bg-elevated/60 cursor-pointer"
+        class="group flex flex-col justify-between overflow-hidden rounded-xl border border-slate-800/90 bg-surface transition hover:border-blue-500/50 hover:bg-elevated/60 cursor-pointer"
         @click="library.selectGame(game.gameId)"
       >
         <div>
-          <div class="flex items-start justify-between gap-2">
-            <h3 class="truncate text-sm font-semibold text-white group-hover:text-blue-200">
-              {{ game.displayName }}
-            </h3>
+          <div class="relative aspect-[460/215] w-full overflow-hidden border-b border-slate-800/80">
+            <GameCoverThumb
+              :game-id="game.gameId"
+              :display-name="game.displayName"
+              size="card"
+            />
+            <div
+              class="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-surface/90 to-transparent"
+            />
             <span
-              class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-400"
+              class="absolute left-2.5 top-2.5 rounded bg-slate-950/75 px-1.5 py-0.5 text-[10px] font-medium uppercase text-slate-200 backdrop-blur-xs"
             >
               {{ game.platformSource }}
             </span>
+            <button
+              type="button"
+              :data-testid="`overview-edit-cover-${game.gameId}`"
+              class="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md bg-slate-950/75 px-2 py-1 text-[10px] font-medium text-slate-200 opacity-0 backdrop-blur-xs transition hover:bg-brand hover:text-white group-hover:opacity-100 cursor-pointer"
+              @click.stop="library.openCoverPicker(game.gameId)"
+            >
+              <ImagePlus :size="11" />
+              换封面
+            </button>
           </div>
-          <p class="mt-1 truncate text-[11px] text-slate-500">{{ game.installRoot }}</p>
+
+          <div class="px-4 pt-3">
+            <h3 class="truncate text-sm font-semibold text-white group-hover:text-blue-200">
+              {{ game.displayName }}
+            </h3>
+            <p class="mt-0.5 truncate text-[11px] text-slate-500">{{ game.installRoot }}</p>
+          </div>
         </div>
 
-        <div class="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs">
+        <div class="mt-3 flex items-center justify-between border-t border-slate-800/80 px-4 py-3 text-xs">
           <span class="flex items-center gap-1 text-slate-400">
             <GitBranch :size="12" />
             {{ game.activeBranch }}
