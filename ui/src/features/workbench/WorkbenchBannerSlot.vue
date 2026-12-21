@@ -32,6 +32,9 @@ const activeSession = computed(() =>
 );
 const isLearningActive = computed(() => activeSession.value?.mode === "FullLearning");
 const hasWorkspaceDiff = computed(() => Boolean(vault.workspaceDiff?.has_changes));
+const changedRegistryCount = computed(
+  () => vault.workspaceDiff?.diff.changed_registries.length ?? 0,
+);
 const needsRuleGuidance = computed(
   () => Boolean(vault.game && !vault.activeRule && !topSuggestion.value && !isLearningActive.value),
 );
@@ -138,7 +141,9 @@ async function quickCommitDiff() {
         检测到工作区存在未提交存档改动（新增
         {{ vault.workspaceDiff?.diff.added_files.length ?? 0 }} / 修改
         {{ vault.workspaceDiff?.diff.modified_files.length ?? 0 }} / 删除
-        {{ vault.workspaceDiff?.diff.removed_files.length ?? 0 }}）。
+        {{ vault.workspaceDiff?.diff.removed_files.length ?? 0
+        }}<template v-if="changedRegistryCount > 0"> / 注册表 {{ changedRegistryCount }}</template
+        >）。
       </span>
     </div>
     <button

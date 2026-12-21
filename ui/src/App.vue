@@ -15,6 +15,7 @@ import SyncCenterPage from "./features/sync/SyncCenterPage.vue";
 import CoverPickerDialog from "./features/workbench/CoverPickerDialog.vue";
 import GameWorkbench from "./features/workbench/GameWorkbench.vue";
 import { useLibraryStore } from "./stores/library";
+import { useNotificationsStore } from "./stores/notifications";
 import { useSessionStore } from "./stores/session";
 import { useSettingsStore } from "./stores/settings";
 import { useSyncStore } from "./stores/sync";
@@ -22,6 +23,7 @@ import { useToastStore } from "./stores/toast";
 import { useVaultStore } from "./stores/vault";
 
 const library = useLibraryStore();
+const notifications = useNotificationsStore();
 const session = useSessionStore();
 const vault = useVaultStore();
 const sync = useSyncStore();
@@ -63,8 +65,17 @@ onMounted(async () => {
       if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
     }),
     await onAppEvent(APP_EVENTS.SYNC_TRANSFER_PROGRESS, (p) => {
-      sync.setTransferStage(p.gameId, p.stage);
-      session.pushFeed(p.gameId, p.stage, "live");
+      notifications.applyTransferProgress(p);
+      if (p.status === "done" || p.status === "error") {
+        sync.clearTransferStage(p.gameId);
+      } else {
+        sync.setTransferStage(p.gameId, p.stage);
+      }
+      session.pushFeed(
+        p.gameId,
+        p.stage,
+        p.status === "error" ? "warn" : p.status === "done" ? "guard" : "live",
+      );
     }),
     await onAppEvent(APP_EVENTS.SYNC_CONFLICT_DETECTED, (p) => {
       library.markConflict(p.gameId, true);
@@ -74,6 +85,7 @@ onMounted(async () => {
     }),
     await onAppEvent(APP_EVENTS.SYNC_COMPLETED, (p) => {
       sync.clearTransferStage(p.gameId);
+      notifications.markGameTasksCompleted(p.gameId, "save_sync", "云端同步已完成");
       session.pushFeed(p.gameId, "云端同步已完成", "guard");
       void library.loadGames();
       if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);

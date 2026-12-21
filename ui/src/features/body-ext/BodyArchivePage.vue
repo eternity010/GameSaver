@@ -13,7 +13,9 @@ import { computed, onMounted, ref, watch } from "vue";
 import { bodyExtListStore, bodyExtPackageGame } from "../../api/commands";
 import type { StoreBodyCardView } from "../../api/types";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
+import TransferProgressCard from "../../components/TransferProgressCard.vue";
 import { useLibraryStore } from "../../stores/library";
+import { useNotificationsStore } from "../../stores/notifications";
 import { useSettingsStore } from "../../stores/settings";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
@@ -21,6 +23,7 @@ import { extractErrorMessage, formatBytes } from "../../utils/format";
 import BodyStoreDetailDialog from "./BodyStoreDetailDialog.vue";
 
 const library = useLibraryStore();
+const notifications = useNotificationsStore();
 const settings = useSettingsStore();
 const sync = useSyncStore();
 const toast = useToastStore();
@@ -36,6 +39,8 @@ const detailOpen = ref(false);
 const activeCard = computed(
   () => cards.value.find((c) => c.gameId === activeCardId.value) ?? null,
 );
+const activeUploadTask = computed(() => notifications.activeTaskByKind("body_upload"));
+const isUploading = computed(() => uploading.value || Boolean(activeUploadTask.value));
 
 const filteredCards = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -171,13 +176,19 @@ watch(
         <button
           type="button"
           data-testid="store-upload-body-btn"
-          :disabled="!uploadGameId || !sync.primaryRemote || uploading"
+          :disabled="!uploadGameId || !sync.primaryRemote || isUploading"
           class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 font-semibold text-white hover:bg-blue-500 disabled:opacity-45 cursor-pointer"
           @click="handleQuickUpload"
         >
-          <Loader2 v-if="uploading" :size="13" class="animate-spin" />
+          <Loader2 v-if="isUploading" :size="13" class="animate-spin" />
           <Upload v-else :size="13" />
-          {{ uploading ? "正在打包上传..." : "上传纯净本体" }}
+          {{
+            isUploading
+              ? activeUploadTask
+                ? `打包上传中 (${activeUploadTask.percent}%)`
+                : "正在打包上传..."
+              : "上传纯净本体"
+          }}
         </button>
 
         <button
@@ -191,6 +202,12 @@ watch(
           刷新商店
         </button>
       </div>
+
+      <TransferProgressCard
+        v-if="activeUploadTask"
+        :task="activeUploadTask"
+        test-id="store-upload-progress"
+      />
 
       <!-- 未配置远端状态 -->
       <div

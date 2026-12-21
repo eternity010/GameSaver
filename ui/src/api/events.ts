@@ -51,10 +51,16 @@ export interface AppEventPayloads {
   "sync://transfer-progress": {
     transferId: string;
     gameId: string;
+    gameName?: string;
     direction: "push" | "pull";
+    kind?: "save_sync" | "body_upload" | "body_install";
     stage: string;
     doneBytes: number;
     totalBytes: number;
+    doneFiles?: number;
+    totalFiles?: number;
+    percent?: number;
+    status?: "running" | "done" | "error";
   };
   "sync://conflict-detected": {
     gameId: string;

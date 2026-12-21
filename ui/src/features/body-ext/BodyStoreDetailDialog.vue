@@ -23,7 +23,9 @@ import { computed, ref, watch } from "vue";
 import { bodyExtDeleteVersion, bodyExtInstall } from "../../api/commands";
 import type { StoreBodyCardView } from "../../api/types";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
+import TransferProgressCard from "../../components/TransferProgressCard.vue";
 import { useLibraryStore } from "../../stores/library";
+import { useNotificationsStore } from "../../stores/notifications";
 import { useSettingsStore } from "../../stores/settings";
 import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage, formatBytes, formatUnixTime } from "../../utils/format";
@@ -41,6 +43,7 @@ const emit = defineEmits<{
 }>();
 
 const library = useLibraryStore();
+const notifications = useNotificationsStore();
 const settings = useSettingsStore();
 const toast = useToastStore();
 
@@ -49,6 +52,11 @@ const customTargetDir = ref("");
 const installing = ref(false);
 const deletingVersionId = ref<string | null>(null);
 const confirmDeleteVersionId = ref<string | null>(null);
+
+const installTask = computed(() =>
+  props.card ? notifications.activeTaskForGame(props.card.gameId, "body_install") : null,
+);
+const isInstalling = computed(() => installing.value || Boolean(installTask.value));
 
 watch(
   () => [props.card, props.open] as const,
@@ -313,6 +321,11 @@ async function handleDeleteVersion(versionId: string) {
               </button>
             </div>
           </div>
+          <TransferProgressCard
+            v-if="installTask"
+            :task="installTask"
+            test-id="body-install-progress"
+          />
         </div>
 
         <!-- 底部安装操作栏 -->
@@ -323,15 +336,17 @@ async function handleDeleteVersion(versionId: string) {
           <button
             type="button"
             data-testid="store-install-body-btn"
-            :disabled="installing || !selectedVersionId"
+            :disabled="isInstalling || !selectedVersionId"
             class="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-guard px-4 py-2 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             @click="handleInstall"
           >
-            <Loader2 v-if="installing" :size="14" class="animate-spin" />
+            <Loader2 v-if="isInstalling" :size="14" class="animate-spin" />
             <Download v-else :size="14" />
             {{
-              installing
-                ? "正在下载校验并安装..."
+              isInstalling
+                ? installTask
+                  ? `下载安装中 (${installTask.percent}%)`
+                  : "正在下载校验并安装..."
                 : card.localBodyPresent
                   ? "下载并替换本地本体（保留存档）"
                   : "下载并安装到统一库"

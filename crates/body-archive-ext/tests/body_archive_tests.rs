@@ -1,4 +1,4 @@
-use gamesaver_body_archive_ext::BodyArchiveService;
+use gamesaver_body_archive_ext::{BodyArchiveService, BodyTransferProgress};
 use gamesaver_rule_engine::{
     DefaultPathResolver, FileScopePolicy, FileScopeRule, MachinePathContext, PlatformSource,
     RuleSource, SaveRuleDocument, ScopeRule, RULE_SCHEMA_VERSION,
@@ -9,7 +9,7 @@ use gamesaver_sync_engine::{
     VaultBodyExclusionProvider,
 };
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -176,4 +176,78 @@ async fn list_all_remote_bodies_groups_multiple_games_and_delete_version_cleans_
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].game_id, "beta-game");
     assert_eq!(remaining[0].latest_version_id, m_b.version_id);
+}
+
+#[tokio::test]
+async fn package_and_install_with_progress_emits_monotonic_stage_updates() {
+    let tmp = TempDir::new().unwrap();
+    let game_dir = tmp.path().join("Games/ProgressGame");
+    fs::create_dir_all(game_dir.join("assets")).unwrap();
+    fs::write(game_dir.join("ProgressGame.exe"), vec![b'M'; 4096]).unwrap();
+    fs::write(game_dir.join("assets/pack.bin"), vec![b'A'; 16384]).unwrap();
+
+    let resolver = Arc::new(DefaultPathResolver::new(MachinePathContext::default()));
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver,
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    let storage: Arc<dyn RemoteStorage> =
+        Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+    let service = BodyArchiveService::new(
+        storage.clone(),
+        repo.codec,
+        Arc::new(VaultBodyExclusionProvider::new(vault)),
+    );
+
+    let upload_events: Arc<Mutex<Vec<BodyTransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let upload_sink = upload_events.clone();
+    let manifest = service
+        .package_and_upload_with_progress(
+            "progress-game",
+            "Progress Game",
+            &game_dir,
+            "ProgressGame.exe",
+            Some(Arc::new(move |p| {
+                upload_sink.lock().unwrap().push(p);
+            })),
+        )
+        .await
+        .unwrap();
+
+    let ups = upload_events.lock().unwrap().clone();
+    assert!(ups.iter().any(|p| p.phase == "scanning"));
+    assert!(ups.iter().any(|p| p.phase == "packaging" && p.done_files > 0));
+    assert!(ups.iter().any(|p| p.phase == "hashing"));
+    assert!(ups.iter().any(|p| p.phase == "uploading" && p.total_bytes > 0));
+    assert!(ups.iter().any(|p| p.phase == "finalizing"));
+    assert!(ups.windows(2).all(|w| w[1].percent >= w[0].percent));
+
+    let install_events: Arc<Mutex<Vec<BodyTransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let install_sink = install_events.clone();
+    let target = tmp.path().join("Installed/ProgressGame");
+    let report = service
+        .install_remote_body_with_progress(
+            "progress-game",
+            &manifest.version_id,
+            &target,
+            Some(Arc::new(move |p| {
+                install_sink.lock().unwrap().push(p);
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.extracted_files, 2);
+
+    let downs = install_events.lock().unwrap().clone();
+    assert!(downs.iter().any(|p| p.phase == "downloading" && p.total_bytes > 0));
+    assert!(downs.iter().any(|p| p.phase == "verifying"));
+    assert!(downs.iter().any(|p| p.phase == "extracting" && p.done_files == 2));
+    assert!(downs.windows(2).all(|w| w[1].percent >= w[0].percent));
 }

@@ -2,6 +2,7 @@
 import { Cloud, FolderArchive, Gamepad2, Plus, Settings } from "lucide-vue-next";
 import { useLibraryStore, type MainNavView } from "../../stores/library";
 import { useSettingsStore } from "../../stores/settings";
+import NotificationCenter from "./NotificationCenter.vue";
 
 const library = useLibraryStore();
 const settings = useSettingsStore();
@@ -59,6 +60,7 @@ function navClass(view: MainNavView) {
     </div>
 
     <div class="flex items-center gap-2">
+      <NotificationCenter />
       <button
         type="button"
         class="flex items-center gap-1.5 rounded-md bg-brand px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-500 cursor-pointer"

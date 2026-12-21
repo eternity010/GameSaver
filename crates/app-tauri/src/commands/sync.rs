@@ -215,20 +215,50 @@ pub async fn sync_run_game(
     branch: String,
 ) -> Result<SyncExecutionReport, AppErrorPayload> {
     let transfer_id = uuid::Uuid::new_v4().to_string();
+    let game_name = state
+        .vault
+        .get_game(&game_id)
+        .map(|g| g.display_name)
+        .unwrap_or_else(|_| game_id.clone());
     emit_event(
         &app,
         EVENT_SYNC_TRANSFER_PROGRESS,
         serde_json::json!({
             "transferId": transfer_id,
             "gameId": game_id,
+            "gameName": game_name,
             "direction": "push",
+            "kind": "save_sync",
             "stage": "正在连接云端并比对分支快照...",
             "doneBytes": 0,
             "totalBytes": 0,
+            "percent": 15,
+            "status": "running",
         }),
     );
 
-    let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let (storage, codec) = match state.get_or_open_plain_remote(&remote_id) {
+        Ok(pair) => pair,
+        Err(err) => {
+            emit_event(
+                &app,
+                EVENT_SYNC_TRANSFER_PROGRESS,
+                serde_json::json!({
+                    "transferId": transfer_id,
+                    "gameId": game_id,
+                    "gameName": game_name,
+                    "direction": "push",
+                    "kind": "save_sync",
+                    "stage": format!("存档同步失败：{}", err.message),
+                    "doneBytes": 0,
+                    "totalBytes": 0,
+                    "percent": 0,
+                    "status": "error",
+                }),
+            );
+            return Err(err);
+        }
+    };
     let driver_name = storage.driver_name().to_string();
     let e2e_enabled = state
         .vault
@@ -244,7 +274,69 @@ pub async fn sync_run_game(
         codec,
         state.device_identity(),
     );
-    let report = coord.sync_game_auto(&game_id, &branch).await?;
+    let report = match coord.sync_game_auto(&game_id, &branch).await {
+        Ok(r) => r,
+        Err(err) => {
+            let payload: AppErrorPayload = err.into();
+            emit_event(
+                &app,
+                EVENT_SYNC_TRANSFER_PROGRESS,
+                serde_json::json!({
+                    "transferId": transfer_id,
+                    "gameId": game_id,
+                    "gameName": game_name,
+                    "direction": "push",
+                    "kind": "save_sync",
+                    "stage": format!("存档同步失败：{}", payload.message),
+                    "doneBytes": 0,
+                    "totalBytes": 0,
+                    "percent": 0,
+                    "status": "error",
+                }),
+            );
+            return Err(payload);
+        }
+    };
+    let (done_dir, done_stage) = match &report.outcome {
+        SyncExecutionOutcome::ConflictPreserved { .. } => {
+            ("pull", "检测到云端分叉冲突，已保留双边分支".to_string())
+        }
+        SyncExecutionOutcome::Pushed {
+            uploaded_packs,
+            uploaded_objects,
+            ..
+        } => (
+            "push",
+            format!("已推送 {uploaded_objects} 个存档对象（{uploaded_packs} 个增量包）"),
+        ),
+        SyncExecutionOutcome::PulledFastForward {
+            workspace_updated, ..
+        } => (
+            "pull",
+            if *workspace_updated {
+                "已拉取云端最新存档并更新本地工作区".to_string()
+            } else {
+                "已拉取云端最新快照到本地金库".to_string()
+            },
+        ),
+        SyncExecutionOutcome::UpToDate => ("push", "云端与本地存档已是最新".to_string()),
+    };
+    emit_event(
+        &app,
+        EVENT_SYNC_TRANSFER_PROGRESS,
+        serde_json::json!({
+            "transferId": transfer_id,
+            "gameId": game_id,
+            "gameName": game_name,
+            "direction": done_dir,
+            "kind": "save_sync",
+            "stage": done_stage,
+            "doneBytes": 0,
+            "totalBytes": 0,
+            "percent": 100,
+            "status": "done",
+        }),
+    );
     match &report.outcome {
         SyncExecutionOutcome::ConflictPreserved {
             conflict_branches, ..

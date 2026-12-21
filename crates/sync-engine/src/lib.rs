@@ -32,5 +32,5 @@ pub use pack::{
 };
 pub use storage::{
     FaultInjectableMemoryStorage, OpenDalDriverConfig, OpenDalStorage, RemoteCapabilities,
-    RemoteEntry, RemoteStorage, DEFAULT_TARGET_PACK_BYTES,
+    RemoteEntry, RemoteStorage, TransferProgressFn, DEFAULT_TARGET_PACK_BYTES,
 };

@@ -6,9 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_TARGET_PACK_BYTES: usize = 16 * 1024 * 1024;
+
+/// 远端读写进度回调：`(done_bytes, total_bytes)`（当 `total_bytes == 0` 时表示总长未知）
+pub type TransferProgressFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RemoteCapabilities {
@@ -35,8 +38,36 @@ pub trait RemoteStorage: Send + Sync {
     async fn list(&self, prefix: &str) -> Result<Vec<RemoteEntry>, SyncError>;
     async fn head(&self, path: &str) -> Result<Option<RemoteEntry>, SyncError>;
     async fn read(&self, path: &str) -> Result<Bytes, SyncError>;
+    async fn read_with_progress(
+        &self,
+        path: &str,
+        on_progress: Option<TransferProgressFn>,
+    ) -> Result<Bytes, SyncError> {
+        let data = self.read(path).await?;
+        let total = data.len() as u64;
+        if let Some(cb) = on_progress {
+            cb(total, total);
+        }
+        Ok(data)
+    }
     async fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Bytes, SyncError>;
     async fn write(&self, path: &str, data: Bytes) -> Result<(), SyncError>;
+    async fn write_with_progress(
+        &self,
+        path: &str,
+        data: Bytes,
+        on_progress: Option<TransferProgressFn>,
+    ) -> Result<(), SyncError> {
+        let total = data.len() as u64;
+        if let Some(cb) = &on_progress {
+            cb(0, total);
+        }
+        self.write(path, data).await?;
+        if let Some(cb) = &on_progress {
+            cb(total, total);
+        }
+        Ok(())
+    }
     async fn delete(&self, path: &str) -> Result<(), SyncError>;
 }
 

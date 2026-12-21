@@ -1,5 +1,6 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
+import { useNotificationsStore } from "./notifications";
 
 export interface ToastItem {
   id: string;
@@ -13,6 +14,7 @@ export const useToastStore = defineStore("toast", () => {
   function push(message: string, tone: ToastItem["tone"] = "info", durationMs = 3600) {
     const id = `${Date.now()}-${Math.random()}`;
     items.value = [...items.value, { id, message, tone }].slice(-3);
+    useNotificationsStore().recordNotification(message, tone);
     if (durationMs > 0) {
       setTimeout(() => dismiss(id), durationMs);
     }

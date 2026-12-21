@@ -20,7 +20,9 @@ import {
 } from "lucide-vue-next";
 import { computed, ref, watch } from "vue";
 import { bodyExtPackageGame } from "../../api/commands";
+import TransferProgressCard from "../../components/TransferProgressCard.vue";
 import { useLibraryStore } from "../../stores/library";
+import { useNotificationsStore } from "../../stores/notifications";
 import { useSettingsStore } from "../../stores/settings";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
@@ -28,6 +30,7 @@ import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes } from "../../utils/format";
 
 const library = useLibraryStore();
+const notifications = useNotificationsStore();
 const vault = useVaultStore();
 const settings = useSettingsStore();
 const sync = useSyncStore();
@@ -47,6 +50,10 @@ const isOfficialPlatform = computed(() =>
 );
 const isManagedBody = computed(() => vault.game?.platform_source === "managed_body");
 const isLocalStandalone = computed(() => vault.game?.platform_source === "local");
+const uploadTask = computed(() =>
+  vault.game ? notifications.activeTaskForGame(vault.game.game_id, "body_upload") : null,
+);
+const isUploadingBody = computed(() => packaging.value || Boolean(uploadTask.value));
 
 const storageModeLabel = computed(() => {
   if (isManagedBody.value) return "统一单机托管库（副本集中管理）";
@@ -272,13 +279,25 @@ async function handleQuickPackageBody() {
         </div>
         <button
           type="button"
-          :disabled="packaging"
+          :disabled="isUploadingBody"
           class="rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
           @click="handleQuickPackageBody"
         >
-          {{ packaging ? "正在排除存档并上传..." : "上传纯净本体包" }}
+          {{
+            isUploadingBody
+              ? uploadTask
+                ? `正在上传 (${uploadTask.percent}%)...`
+                : "正在排除存档并上传..."
+              : "上传纯净本体包"
+          }}
         </button>
       </div>
+      <TransferProgressCard
+        v-if="uploadTask"
+        :task="uploadTask"
+        test-id="body-upload-progress"
+        class="mt-3"
+      />
     </div>
 
     <!-- 卸载本地托管本体确认框 -->

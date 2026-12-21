@@ -2,17 +2,20 @@ use crate::commands::catalog_sync::{sync_local_custom_covers_up, try_pull_remote
 use crate::commands::covers::{get_cover_inner, CoverAssetView};
 use crate::commands::managed_library::{require_managed_library_root, safe_managed_folder_name};
 use crate::error::AppErrorPayload;
+use crate::events::{emit_event, EVENT_SYNC_TRANSFER_PROGRESS};
 use crate::state::DesktopAppState;
 use gamesaver_body_archive_ext::{
-    BodyArchiveService, BodyInstallReport, RemoteBodyGameGroup, RemoteBodyManifest,
+    BodyArchiveService, BodyInstallReport, BodyProgressFn, BodyTransferProgress,
+    RemoteBodyGameGroup, RemoteBodyManifest,
 };
 use gamesaver_rule_engine::{PlatformSource, SaveRuleDocument};
 use gamesaver_save_vault::{CommitSnapshotRequest, RegisterGameRequest, SnapshotKind};
 use gamesaver_sync_engine::{SyncCoordinator, VaultBodyExclusionProvider};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
-use tauri::State;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,10 +82,69 @@ fn enrich_store_cards(
     out
 }
 
+fn build_throttled_body_progress(
+    app: AppHandle,
+    transfer_id: String,
+    game_id: String,
+    game_name: String,
+    direction: &'static str,
+    kind: &'static str,
+) -> BodyProgressFn {
+    let gate = Arc::new(Mutex::new((
+        Instant::now() - Duration::from_secs(1),
+        String::new(),
+        255u8,
+    )));
+    Arc::new(move |p: BodyTransferProgress| {
+        let should_emit = {
+            let mut st = gate.lock().unwrap();
+            let now = Instant::now();
+            let phase_changed = st.1 != p.phase;
+            let pct_changed = p.percent != st.2;
+            let elapsed_ok = now.duration_since(st.0) >= Duration::from_millis(120);
+            if phase_changed || pct_changed || elapsed_ok || p.percent >= 97 {
+                *st = (now, p.phase.clone(), p.percent);
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            emit_event(
+                &app,
+                EVENT_SYNC_TRANSFER_PROGRESS,
+                serde_json::json!({
+                    "transferId": transfer_id,
+                    "gameId": game_id,
+                    "gameName": game_name,
+                    "direction": direction,
+                    "kind": kind,
+                    "stage": p.stage,
+                    "doneBytes": p.done_bytes,
+                    "totalBytes": p.total_bytes,
+                    "doneFiles": p.done_files,
+                    "totalFiles": p.total_files,
+                    "percent": p.percent,
+                    "status": "running",
+                }),
+            );
+        }
+    })
+}
+
 pub async fn package_game_inner(
     state: &DesktopAppState,
     remote_id: &str,
     game_id: &str,
+) -> Result<RemoteBodyManifest, AppErrorPayload> {
+    package_game_with_progress(state, remote_id, game_id, None).await
+}
+
+pub async fn package_game_with_progress(
+    state: &DesktopAppState,
+    remote_id: &str,
+    game_id: &str,
+    on_progress: Option<BodyProgressFn>,
 ) -> Result<RemoteBodyManifest, AppErrorPayload> {
     let game = state.vault.get_game(game_id)?;
     let (storage, codec) = state.get_or_open_plain_remote(remote_id)?;
@@ -92,13 +154,26 @@ pub async fn package_game_inner(
         Arc::new(VaultBodyExclusionProvider::new(state.vault.clone())),
     );
     let manifest = svc
-        .package_and_upload(
+        .package_and_upload_with_progress(
             &game.game_id,
             &game.display_name,
             &game.install_root,
             &game.executable_rel.to_string_lossy(),
+            on_progress.clone(),
         )
         .await?;
+
+    if let Some(cb) = &on_progress {
+        cb(BodyTransferProgress {
+            phase: "finalizing".to_string(),
+            stage: "正在同步跨机目录与游戏封面...".to_string(),
+            done_bytes: manifest.archive_bytes,
+            total_bytes: manifest.archive_bytes,
+            done_files: manifest.file_count,
+            total_files: manifest.file_count,
+            percent: 98,
+        });
+    }
 
     // 上传纯净本体后顺手发布跨机目录与自定义封面，让新机在本体商店里直接带封面与规则展示
     let coord = SyncCoordinator::new(
@@ -115,11 +190,85 @@ pub async fn package_game_inner(
 
 #[tauri::command]
 pub async fn body_ext_package_game(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     remote_id: String,
     game_id: String,
 ) -> Result<RemoteBodyManifest, AppErrorPayload> {
-    package_game_inner(&state, &remote_id, &game_id).await
+    let game_name = state
+        .vault
+        .get_game(&game_id)
+        .map(|g| g.display_name)
+        .unwrap_or_else(|_| game_id.clone());
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    emit_event(
+        &app,
+        EVENT_SYNC_TRANSFER_PROGRESS,
+        serde_json::json!({
+            "transferId": transfer_id,
+            "gameId": game_id,
+            "gameName": game_name,
+            "direction": "push",
+            "kind": "body_upload",
+            "stage": "正在准备排除存档并扫描游戏本体...",
+            "doneBytes": 0,
+            "totalBytes": 0,
+            "doneFiles": 0,
+            "totalFiles": 0,
+            "percent": 1,
+            "status": "running",
+        }),
+    );
+    let cb = build_throttled_body_progress(
+        app.clone(),
+        transfer_id.clone(),
+        game_id.clone(),
+        game_name.clone(),
+        "push",
+        "body_upload",
+    );
+    match package_game_with_progress(&state, &remote_id, &game_id, Some(cb)).await {
+        Ok(manifest) => {
+            emit_event(
+                &app,
+                EVENT_SYNC_TRANSFER_PROGRESS,
+                serde_json::json!({
+                    "transferId": transfer_id,
+                    "gameId": game_id,
+                    "gameName": game_name,
+                    "direction": "push",
+                    "kind": "body_upload",
+                    "stage": format!("纯净本体上传完成（{} 个文件）", manifest.file_count),
+                    "doneBytes": manifest.archive_bytes,
+                    "totalBytes": manifest.archive_bytes,
+                    "doneFiles": manifest.file_count,
+                    "totalFiles": manifest.file_count,
+                    "percent": 100,
+                    "status": "done",
+                }),
+            );
+            Ok(manifest)
+        }
+        Err(err) => {
+            emit_event(
+                &app,
+                EVENT_SYNC_TRANSFER_PROGRESS,
+                serde_json::json!({
+                    "transferId": transfer_id,
+                    "gameId": game_id,
+                    "gameName": game_name,
+                    "direction": "push",
+                    "kind": "body_upload",
+                    "stage": format!("本体上传失败：{}", err.message),
+                    "doneBytes": 0,
+                    "totalBytes": 0,
+                    "percent": 0,
+                    "status": "error",
+                }),
+            );
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -197,6 +346,17 @@ pub async fn install_remote_body_inner(
     version_id: &str,
     target_dir: Option<&str>,
 ) -> Result<StoreBodyInstallResult, AppErrorPayload> {
+    install_remote_body_with_progress(state, remote_id, game_id, version_id, target_dir, None).await
+}
+
+pub async fn install_remote_body_with_progress(
+    state: &DesktopAppState,
+    remote_id: &str,
+    game_id: &str,
+    version_id: &str,
+    target_dir: Option<&str>,
+    on_progress: Option<BodyProgressFn>,
+) -> Result<StoreBodyInstallResult, AppErrorPayload> {
     let existing_game = state.vault.get_game(game_id).ok();
 
     let resolved_target = match target_dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -248,8 +408,20 @@ pub async fn install_remote_body_inner(
     let manifest_meta = versions.iter().find(|v| v.version_id == version_id).cloned();
 
     let install = svc
-        .install_remote_body(game_id, version_id, &resolved_target)
+        .install_remote_body_with_progress(game_id, version_id, &resolved_target, on_progress.clone())
         .await?;
+
+    if let Some(cb) = &on_progress {
+        cb(BodyTransferProgress {
+            phase: "finalizing".to_string(),
+            stage: "正在同步云端存档规则、最新存档与封面...".to_string(),
+            done_bytes: manifest_meta.as_ref().map(|m| m.archive_bytes).unwrap_or(0),
+            total_bytes: manifest_meta.as_ref().map(|m| m.archive_bytes).unwrap_or(0),
+            done_files: install.extracted_files,
+            total_files: install.extracted_files,
+            percent: 96,
+        });
+    }
 
     let mut registered_in_library = false;
     if existing_game.is_none() {
@@ -325,18 +497,94 @@ pub async fn install_remote_body_inner(
 
 #[tauri::command]
 pub async fn body_ext_install(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     remote_id: String,
     game_id: String,
     version_id: String,
     target_dir: Option<String>,
 ) -> Result<StoreBodyInstallResult, AppErrorPayload> {
-    install_remote_body_inner(
+    let game_name = state
+        .vault
+        .get_game(&game_id)
+        .map(|g| g.display_name)
+        .unwrap_or_else(|_| game_id.clone());
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    emit_event(
+        &app,
+        EVENT_SYNC_TRANSFER_PROGRESS,
+        serde_json::json!({
+            "transferId": transfer_id,
+            "gameId": game_id,
+            "gameName": game_name,
+            "direction": "pull",
+            "kind": "body_install",
+            "stage": "正在连接云端并准备下载游戏本体...",
+            "doneBytes": 0,
+            "totalBytes": 0,
+            "doneFiles": 0,
+            "totalFiles": 0,
+            "percent": 1,
+            "status": "running",
+        }),
+    );
+    let cb = build_throttled_body_progress(
+        app.clone(),
+        transfer_id.clone(),
+        game_id.clone(),
+        game_name.clone(),
+        "pull",
+        "body_install",
+    );
+    match install_remote_body_with_progress(
         &state,
         &remote_id,
         &game_id,
         &version_id,
         target_dir.as_deref(),
+        Some(cb),
     )
     .await
+    {
+        Ok(res) => {
+            emit_event(
+                &app,
+                EVENT_SYNC_TRANSFER_PROGRESS,
+                serde_json::json!({
+                    "transferId": transfer_id,
+                    "gameId": game_id,
+                    "gameName": game_name,
+                    "direction": "pull",
+                    "kind": "body_install",
+                    "stage": format!("纯净本体安装完成（{} 个文件）", res.install.extracted_files),
+                    "doneBytes": 0,
+                    "totalBytes": 0,
+                    "doneFiles": res.install.extracted_files,
+                    "totalFiles": res.install.extracted_files,
+                    "percent": 100,
+                    "status": "done",
+                }),
+            );
+            Ok(res)
+        }
+        Err(err) => {
+            emit_event(
+                &app,
+                EVENT_SYNC_TRANSFER_PROGRESS,
+                serde_json::json!({
+                    "transferId": transfer_id,
+                    "gameId": game_id,
+                    "gameName": game_name,
+                    "direction": "pull",
+                    "kind": "body_install",
+                    "stage": format!("本体安装失败：{}", err.message),
+                    "doneBytes": 0,
+                    "totalBytes": 0,
+                    "percent": 0,
+                    "status": "error",
+                }),
+            );
+            Err(err)
+        }
+    }
 }
