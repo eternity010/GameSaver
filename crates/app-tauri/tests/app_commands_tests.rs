@@ -392,6 +392,65 @@ fn cover_auto_discovers_steam_cache_and_rpgm_title_and_persists_custom_override(
     assert_eq!(rpgm_cover.source, "game_dir");
     assert!(rpgm_cover.data_url.starts_with("data:image/png;base64,"));
 
+    // 2b. 加密资源的 RPG Maker MZ 游戏：读取 data/System.json 的 title1Name + encryptionKey，
+    //     精准解码 `title.png_` 而绝不误抓体积更大的 `titleTrueEnd.png_` 剧透图！
+    let enc_rpgm = tmp.path().join("Games/EncryptedRpgmMz");
+    fs::create_dir_all(enc_rpgm.join("data")).unwrap();
+    fs::create_dir_all(enc_rpgm.join("img/titles1")).unwrap();
+    fs::write(enc_rpgm.join("Game.exe"), b"MZ").unwrap();
+    let enc_key_hex = "e2900616a041e37ec08c44a5e638659a";
+    let enc_key: [u8; 16] = [
+        0xe2, 0x90, 0x06, 0x16, 0xa0, 0x41, 0xe3, 0x7e, 0xc0, 0x8c, 0x44, 0xa5, 0xe6, 0x38, 0x65,
+        0x9a,
+    ];
+    fs::write(
+        enc_rpgm.join("data/System.json"),
+        format!(
+            "\u{feff}{{\"gameTitle\":\"EncryptedMZ\",\"title1Name\":\"title\",\"hasEncryptedImages\":true,\"encryptionKey\":\"{enc_key_hex}\"}}"
+        ),
+    )
+    .unwrap();
+    let make_rpgmv_png = |fill_byte: u8, total_len: usize| -> Vec<u8> {
+        let mut plain = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        plain.resize(total_len, fill_byte);
+        let mut encrypted = b"RPGMV\x00\x00\x00\x00\x03\x01\x00\x00\x00\x00\x00".to_vec();
+        for (i, b) in plain.iter().enumerate() {
+            encrypted.push(if i < 16 { *b ^ enc_key[i] } else { *b });
+        }
+        encrypted
+    };
+    fs::write(
+        enc_rpgm.join("img/titles1/title.png_"),
+        make_rpgmv_png(0x33, 5000),
+    )
+    .unwrap();
+    fs::write(
+        enc_rpgm.join("img/titles1/titleTrueEnd.png_"),
+        make_rpgmv_png(0x99, 9000),
+    )
+    .unwrap();
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "rpgm-enc-mz".into(),
+            display_name: "Encrypted MZ".into(),
+            install_root: enc_rpgm,
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    let enc_cover = get_cover_inner(&state, "rpgm-enc-mz")
+        .unwrap()
+        .expect("should decrypt RPG Maker MZ .png_ title cover");
+    assert_eq!(enc_cover.source, "game_dir");
+    assert!(enc_cover.data_url.starts_with("data:image/png;base64,"));
+    // 5000 字节 PNG 的 base64 长度约 6668，绝非 9000 字节的 titleTrueEnd.png_（~12000）
+    assert!(
+        enc_cover.data_url.len() < 8000,
+        "must pick System.json title1Name (title.png_) rather than larger titleTrueEnd.png_"
+    );
+
     // 3. 用户设置自定义封面 -> 覆盖自动识别并持久化，且拒绝非法非图片文件
     let custom_src = tmp.path().join("my-custom.png");
     fs::write(&custom_src, &fake_png).unwrap();

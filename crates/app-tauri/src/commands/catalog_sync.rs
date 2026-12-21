@@ -1,4 +1,6 @@
-use crate::commands::covers::{find_custom_cover_path, write_cover_bytes_unchecked};
+use crate::commands::covers::{
+    find_custom_cover_path, resolve_cover_bytes, write_cover_bytes_unchecked,
+};
 use crate::commands::library::infer_root_and_exe_rel;
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
@@ -8,7 +10,6 @@ use gamesaver_sync_engine::{
     ImportCatalogGameReport, MergedRemoteCatalogGame, RemoteStorage, SyncCoordinator,
 };
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 use tauri::State;
 
@@ -23,20 +24,15 @@ pub(crate) async fn sync_local_custom_covers_up(
         return;
     };
     for g in games {
-        let Some(path) = find_custom_cover_path(state, &g.game_id) else {
+        let Some((ext, bytes, source)) = resolve_cover_bytes(state, &g) else {
             continue;
         };
-        let Ok(bytes) = fs::read(&path) else {
+        if source != "custom" && source != "game_dir" {
             continue;
-        };
+        }
         if bytes.is_empty() || bytes.len() > MAX_CLOUD_COVER_BYTES {
             continue;
         }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("jpg")
-            .to_ascii_lowercase();
         let remote_path = format!("gamesaver-v2/covers/{}.{ext}", g.game_id);
         let unchanged = storage
             .head(&remote_path)

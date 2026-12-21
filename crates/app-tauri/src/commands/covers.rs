@@ -79,17 +79,160 @@ fn to_data_url(bytes: &[u8]) -> Option<String> {
     Some(format!("data:{mime};base64,{}", encode_base64(bytes)))
 }
 
-fn read_cover_file_as_view(path: &Path, source: &str) -> Option<CoverAssetView> {
+fn read_cover_bytes_from_file(path: &Path) -> Option<(&'static str, Vec<u8>)> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() == 0 || meta.len() as usize > MAX_COVER_BYTES {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    let data_url = to_data_url(&bytes)?;
+    let (_, ext) = detect_image_mime_and_ext(&bytes)?;
+    Some((ext, bytes))
+}
+
+fn bytes_to_cover_view(bytes: &[u8], source: &str) -> Option<CoverAssetView> {
+    let data_url = to_data_url(bytes)?;
     Some(CoverAssetView {
         data_url,
         source: source.to_string(),
     })
+}
+
+fn parse_hex_key_16(hex: &str) -> Option<[u8; 16]> {
+    let clean = hex.trim();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (idx, chunk) in clean.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn decode_rpgm_encrypted_png(raw: &[u8], key: Option<&[u8; 16]>) -> Option<Vec<u8>> {
+    if raw.len() < 32 || !raw.starts_with(b"RPGMV") {
+        return None;
+    }
+    let mut out = raw[16..].to_vec();
+    if let Some(k) = key {
+        for (dst, kb) in out.iter_mut().take(16).zip(k.iter()) {
+            *dst ^= *kb;
+        }
+        if detect_image_mime_and_ext(&out).is_some() {
+            return Some(out);
+        }
+        // Key didn't match; restore payload for standard PNG+IHDR fallback check below.
+        out[..16].copy_from_slice(&raw[16..32]);
+    }
+    const RPGMV_HEADER: &[u8; 16] = b"RPGMV\x00\x00\x00\x00\x03\x01\x00\x00\x00\x00\x00";
+    const PNG_IHDR_16: &[u8; 16] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+    if &raw[..16] == RPGMV_HEADER && out.len() >= 24 {
+        let w = u32::from_be_bytes([out[16], out[17], out[18], out[19]]);
+        let h = u32::from_be_bytes([out[20], out[21], out[22], out[23]]);
+        if (16..=8192).contains(&w) && (16..=8192).contains(&h) {
+            out[..16].copy_from_slice(PNG_IHDR_16);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn read_rpgm_title_candidate(
+    path: &Path,
+    encryption_key: Option<&[u8; 16]>,
+) -> Option<(&'static str, Vec<u8>)> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() < 4096 || meta.len() as usize > MAX_COVER_BYTES {
+        return None;
+    }
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if lower.ends_with(".png_") || lower.ends_with(".rpgmvp") {
+        let raw = fs::read(path).ok()?;
+        let png = decode_rpgm_encrypted_png(&raw, encryption_key)?;
+        return Some(("png", png));
+    }
+    if COVER_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+    {
+        return read_cover_bytes_from_file(path);
+    }
+    None
+}
+
+fn load_rpgm_title_cover_bytes(root: &Path) -> Option<(&'static str, Vec<u8>)> {
+    for (sys_rel, titles_rel) in [
+        ("data/System.json", "img/titles1"),
+        ("www/data/System.json", "www/img/titles1"),
+    ] {
+        let titles_dir = root.join(titles_rel);
+        if !titles_dir.is_dir() {
+            continue;
+        }
+        let (title1_name, enc_key) = fs::read_to_string(root.join(sys_rel))
+            .ok()
+            .and_then(|txt| {
+                serde_json::from_str::<serde_json::Value>(txt.trim_start_matches('\u{feff}')).ok()
+            })
+            .map(|v| {
+                let t1 = v
+                    .get("title1Name")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let key = v
+                    .get("encryptionKey")
+                    .and_then(|x| x.as_str())
+                    .and_then(parse_hex_key_16);
+                (t1, key)
+            })
+            .unwrap_or((None, None));
+
+        // 优先匹配 System.json 声明的 title1Name（既精准又是首屏标题图，避免误抓 TrueEnd 剧透图）
+        if let Some(stem) = title1_name {
+            for ext in ["png", "jpg", "jpeg", "webp", "png_", "rpgmvp"] {
+                let candidate = titles_dir.join(format!("{stem}.{ext}"));
+                if candidate.is_file() {
+                    if let Some(decoded) = read_rpgm_title_candidate(&candidate, enc_key.as_ref()) {
+                        return Some(decoded);
+                    }
+                }
+            }
+        }
+
+        // 回退：扫描 titles1 下最大有效图像（含加密 `.png_` / `.rpgmvp`）
+        let Ok(entries) = fs::read_dir(&titles_dir) else {
+            continue;
+        };
+        let mut candidates: Vec<(u64, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if size >= 4096 && (size as usize) <= MAX_COVER_BYTES {
+                    Some((size, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
+        for (_, p) in candidates {
+            if let Some(decoded) = read_rpgm_title_candidate(&p, enc_key.as_ref()) {
+                return Some(decoded);
+            }
+        }
+    }
+    None
 }
 
 fn collect_candidate_steam_roots(state: &DesktopAppState, game: &GameRecord) -> Vec<PathBuf> {
@@ -203,8 +346,8 @@ fn collect_steam_cache_images(dir: &Path, depth: usize, out: &mut Vec<(i32, u64,
     }
 }
 
-/// 扫描本地/冷门游戏目录自带封面或标题画面（含 RPG Maker `img/titles1`、Ren'Py `main_menu` 等）
-fn find_game_dir_cover(game: &GameRecord) -> Option<PathBuf> {
+/// 扫描本地/冷门游戏目录自带封面或标题画面（含根目录显式封面、Ren'Py `main_menu`、RPG Maker MV/MZ 明文及加密标题图）
+fn load_game_dir_cover_bytes(game: &GameRecord) -> Option<(&'static str, Vec<u8>)> {
     let root = &game.install_root;
     if !root.is_dir() {
         return None;
@@ -215,7 +358,9 @@ fn find_game_dir_cover(game: &GameRecord) -> Option<PathBuf> {
         for ext in COVER_EXTENSIONS {
             let p = root.join(format!("{stem}.{ext}"));
             if p.is_file() {
-                return Some(p);
+                if let Some(res) = read_cover_bytes_from_file(&p) {
+                    return Some(res);
+                }
             }
         }
     }
@@ -228,45 +373,34 @@ fn find_game_dir_cover(game: &GameRecord) -> Option<PathBuf> {
     ] {
         let p = root.join(rel);
         if p.is_file() {
-            return Some(p);
-        }
-    }
-
-    // 3. RPG Maker MV / MZ 标题画面（取最大清晰图）
-    for titles_rel in ["img/titles1", "www/img/titles1"] {
-        let dir = root.join(titles_rel);
-        if let Ok(entries) = fs::read_dir(&dir) {
-            let mut best: Option<(u64, PathBuf)> = None;
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let lower = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !COVER_EXTENSIONS
-                    .iter()
-                    .any(|ext| lower.ends_with(&format!(".{ext}")))
-                {
-                    continue;
-                }
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if size >= 4096
-                    && (size as usize) <= MAX_COVER_BYTES
-                    && best.as_ref().map(|(s, _)| size > *s).unwrap_or(true)
-                {
-                    best = Some((size, p));
-                }
-            }
-            if let Some((_, p)) = best {
-                return Some(p);
+            if let Some(res) = read_cover_bytes_from_file(&p) {
+                return Some(res);
             }
         }
     }
 
+    // 3. RPG Maker MV / MZ 标题画面（支持 System.json title1Name 优先匹配与 `.png_` / `.rpgmvp` 标准解码）
+    load_rpgm_title_cover_bytes(root)
+}
+
+/// 按 `custom` → `steam_cache` → `game_dir` 优先级解析游戏封面原始字节 `(ext, bytes, source)`。
+pub(crate) fn resolve_cover_bytes(
+    state: &DesktopAppState,
+    game: &GameRecord,
+) -> Option<(&'static str, Vec<u8>, &'static str)> {
+    if let Some(custom_path) = find_custom_cover_path(state, &game.game_id) {
+        if let Some((ext, bytes)) = read_cover_bytes_from_file(&custom_path) {
+            return Some((ext, bytes, "custom"));
+        }
+    }
+    if let Some(steam_path) = find_steam_cached_cover(state, game) {
+        if let Some((ext, bytes)) = read_cover_bytes_from_file(&steam_path) {
+            return Some((ext, bytes, "steam_cache"));
+        }
+    }
+    if let Some((ext, bytes)) = load_game_dir_cover_bytes(game) {
+        return Some((ext, bytes, "game_dir"));
+    }
     None
 }
 
@@ -274,29 +408,19 @@ pub fn get_cover_inner(
     state: &DesktopAppState,
     game_id: &str,
 ) -> Result<Option<CoverAssetView>, AppErrorPayload> {
-    // 1. 优先读取用户持久化自定义封面
     if let Some(custom_path) = find_custom_cover_path(state, game_id) {
-        if let Some(view) = read_cover_file_as_view(&custom_path, "custom") {
-            return Ok(Some(view));
+        if let Some((_, bytes)) = read_cover_bytes_from_file(&custom_path) {
+            if let Some(view) = bytes_to_cover_view(&bytes, "custom") {
+                return Ok(Some(view));
+            }
         }
     }
-
     let game = state.vault.get_game(game_id)?;
-
-    // 2. Steam 本机缓存零延迟直读
-    if let Some(steam_path) = find_steam_cached_cover(state, &game) {
-        if let Some(view) = read_cover_file_as_view(&steam_path, "steam_cache") {
+    if let Some((_, bytes, source)) = resolve_cover_bytes(state, &game) {
+        if let Some(view) = bytes_to_cover_view(&bytes, source) {
             return Ok(Some(view));
         }
     }
-
-    // 3. 本地/冷门游戏目录自带封面或标题画面
-    if let Some(dir_cover) = find_game_dir_cover(&game) {
-        if let Some(view) = read_cover_file_as_view(&dir_cover, "game_dir") {
-            return Ok(Some(view));
-        }
-    }
-
     Ok(None)
 }
 
