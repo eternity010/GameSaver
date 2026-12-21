@@ -437,6 +437,7 @@ fn desktop_state_recovers_interrupted_body_transfers_enforces_lock_and_discards_
             percent: 60,
             done_bytes: 2048,
             total_bytes: 4096,
+            speed_bytes_per_sec: 0,
             done_files: 10,
             total_files: 10,
             source_dir: None,
@@ -485,4 +486,66 @@ fn desktop_state_recovers_interrupted_body_transfers_enforces_lock_and_discards_
     assert!(disc.reclaimed_bytes >= 4096);
     assert!(!staged_zip.exists());
     assert!(list_transfers_inner(&state).is_empty());
+}
+
+#[test]
+fn desktop_state_auto_migrates_legacy_unity_player_session_registry_exclusion() {
+    use gamesaver_rule_engine::{RegistryScopeRule, RuleSource, SaveRuleDocument, RULE_SCHEMA_VERSION};
+
+    let tmp = TempDir::new().unwrap();
+    let data_root = tmp.path().join("app-data");
+    let game_dir = tmp.path().join("UnityGame");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    // 先写入带旧版 `unity.player_session_*` 排除项的激活规则
+    {
+        let state1 = DesktopAppState::initialize(data_root.clone()).unwrap();
+        state1
+            .vault
+            .register_game(gamesaver_save_vault::RegisterGameRequest {
+                game_id: "unity-legacy".into(),
+                display_name: "Unity Legacy".into(),
+                install_root: game_dir.clone(),
+                executable_rel: "Game.exe".into(),
+                platform_source: PlatformSource::Local,
+                platform_app_id: None,
+            })
+            .unwrap();
+        state1
+            .vault
+            .set_active_rule(
+                "unity-legacy",
+                SaveRuleDocument {
+                    schema_version: RULE_SCHEMA_VERSION,
+                    game_id: "unity-legacy".into(),
+                    source: RuleSource::EnginePlugin,
+                    confidence: 88,
+                    steam_id_format: None,
+                    scopes: vec![ScopeRule::Registry(RegistryScopeRule {
+                        id: "unity-player-prefs".into(),
+                        root: "<hkcu>\\Software\\Studio\\Game".into(),
+                        include_values: vec![],
+                        exclude_values: vec![
+                            "Screenmanager *".into(),
+                            "unity.player_session_*".into(),
+                        ],
+                        exclude_subkeys: vec![],
+                    })],
+                    notes: vec![],
+                },
+            )
+            .unwrap();
+    }
+
+    // 重启初始化：自动收口为 `unity.player_session*`（同时覆盖 session_count 与 sessionid）
+    let state2 = DesktopAppState::initialize(data_root).unwrap();
+    let migrated = state2.vault.get_active_rule("unity-legacy").unwrap();
+    match &migrated.scopes[0] {
+        ScopeRule::Registry(reg) => {
+            assert!(reg.exclude_values.iter().any(|v| v == "unity.player_session*"));
+            assert!(!reg.exclude_values.iter().any(|v| v == "unity.player_session_*"));
+        }
+        other => panic!("expected registry scope, got {other:?}"),
+    }
 }

@@ -297,6 +297,7 @@ async fn staged_upload_failure_preserves_archive_retry_skips_repackaging_and_aut
         percent: 0,
         done_bytes: 0,
         total_bytes: 0,
+        speed_bytes_per_sec: 0,
         done_files: 0,
         total_files: 0,
         source_dir: Some(game_dir.clone()),
@@ -410,6 +411,7 @@ async fn staged_install_recovers_interrupted_skips_download_and_swaps_atomically
         percent: 20,
         done_bytes: 0,
         total_bytes: 0,
+        speed_bytes_per_sec: 0,
         done_files: 0,
         total_files: 0,
         source_dir: None,
@@ -553,6 +555,7 @@ async fn multi_volume_upload_failure_resumes_remaining_volumes_and_installs_clea
         percent: 0,
         done_bytes: 0,
         total_bytes: 0,
+        speed_bytes_per_sec: 0,
         done_files: 0,
         total_files: 0,
         source_dir: Some(game_dir.clone()),
@@ -587,10 +590,28 @@ async fn multi_volume_upload_failure_resumes_remaining_volumes_and_installs_clea
 
     // 续传重试：必须跳过打包、跳过第 0 卷，仅上传剩余分卷 + manifest
     let writes_before_retry = fault_storage.write_count();
+    let stages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stage_sink = stages.clone();
     let manifest = service
-        .run_staged_upload(&store, &mut rec, None, Arc::new(AtomicBool::new(false)), None)
+        .run_staged_upload(
+            &store,
+            &mut rec,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::new(move |r| {
+                stage_sink.lock().unwrap().push(r.stage.clone());
+            })),
+        )
         .await
         .unwrap();
+    assert!(
+        stages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("分卷") && s.contains("上传")),
+        "分卷上传文案应清晰标注分卷号与本阶段上传进度"
+    );
     assert!(manifest.volumes.len() >= 3, "大归档应自动拆分为多个分卷");
     let retry_writes = fault_storage.write_count() - writes_before_retry;
     assert_eq!(

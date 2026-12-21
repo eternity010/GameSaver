@@ -11,7 +11,7 @@ import {
 } from "lucide-vue-next";
 import { computed } from "vue";
 import type { TaskProgressItem } from "../stores/notifications";
-import { formatBytes } from "../utils/format";
+import { formatBytes, formatEtaSeconds, formatSpeed } from "../utils/format";
 
 const props = defineProps<{
   task: TaskProgressItem;
@@ -76,6 +76,19 @@ const showDiscard = computed(
     props.task.status !== "running" &&
     (props.task.stagingBytes > 0 || props.task.status !== "done"),
 );
+
+const speedLabel = computed(() =>
+  props.task.status === "running" && props.task.speedBytesPerSec > 0
+    ? formatSpeed(props.task.speedBytesPerSec)
+    : "",
+);
+
+const etaLabel = computed(() => {
+  if (props.task.status !== "running" || props.task.speedBytesPerSec <= 0) return "";
+  const remaining = props.task.totalBytes - props.task.doneBytes;
+  if (remaining <= 0) return "";
+  return formatEtaSeconds(remaining / props.task.speedBytesPerSec);
+});
 </script>
 
 <template>
@@ -96,7 +109,7 @@ const showDiscard = computed(
         <span class="truncate">{{ task.stage }}</span>
       </div>
       <span class="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-white">
-        {{ task.percent }}%
+        总进度 {{ task.percent }}%
       </span>
     </div>
 
@@ -146,12 +159,24 @@ const showDiscard = computed(
     </div>
 
     <div
-      v-if="task.totalBytes > 0 || task.totalFiles > 0 || task.stagingBytes > 0 || task.totalParts > 1"
+      v-if="
+        task.totalBytes > 0 ||
+        task.totalFiles > 0 ||
+        task.stagingBytes > 0 ||
+        task.totalParts > 1 ||
+        speedLabel
+      "
       class="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-400"
     >
       <div class="flex flex-wrap items-center gap-2">
         <span v-if="task.totalBytes > 0">
           {{ formatBytes(task.doneBytes) }} / {{ formatBytes(task.totalBytes) }}
+        </span>
+        <span v-if="speedLabel" data-testid="task-speed-label" class="font-semibold text-live">
+          {{ speedLabel }}
+        </span>
+        <span v-if="etaLabel" data-testid="task-eta-label" class="text-slate-300">
+          {{ etaLabel }}
         </span>
         <span v-if="task.totalFiles > 0">
           {{ task.doneFiles }} / {{ task.totalFiles }} 文件

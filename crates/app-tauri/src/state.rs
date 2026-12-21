@@ -203,6 +203,7 @@ impl DesktopAppState {
         let engine = Arc::new(RecognitionEngine::with_defaults(resolver.clone())?);
         let vault = Arc::new(Vault::open(data_root.join("vault"), resolver.clone())?);
         let _ = vault.recover_incomplete_operations();
+        migrate_legacy_unity_session_rules(&vault);
 
         let orchestrator = SessionOrchestrator::new(
             vault.clone(),
@@ -348,5 +349,46 @@ impl DesktopAppState {
             },
         );
         Ok((storage, codec))
+    }
+}
+
+/// 存量 Unity 规则自迁移：旧规则 `unity.player_session_*` 漏掉了无下划线的 `unity.player_sessionid_*`，
+/// 启动时自动收口为 `unity.player_session*`（幂等，仅触发一次）。
+fn migrate_legacy_unity_session_rules(vault: &Vault) {
+    let Ok(games) = vault.list_games() else {
+        return;
+    };
+    for game in games {
+        let Ok(mut rule) = vault.get_active_rule(&game.game_id) else {
+            continue;
+        };
+        let mut changed = false;
+        for scope in &mut rule.scopes {
+            if let gamesaver_rule_engine::ScopeRule::Registry(reg) = scope {
+                let mut has_broad = reg
+                    .exclude_values
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case("unity.player_session*"));
+                for val in &mut reg.exclude_values {
+                    if val.eq_ignore_ascii_case("unity.player_session_*") {
+                        *val = "unity.player_session*".to_string();
+                        changed = true;
+                        has_broad = true;
+                    }
+                }
+                if changed && has_broad {
+                    let mut dedup = Vec::with_capacity(reg.exclude_values.len());
+                    for v in reg.exclude_values.drain(..) {
+                        if !dedup.iter().any(|x: &String| x.eq_ignore_ascii_case(&v)) {
+                            dedup.push(v);
+                        }
+                    }
+                    reg.exclude_values = dedup;
+                }
+            }
+        }
+        if changed {
+            let _ = vault.set_active_rule(&game.game_id, rule);
+        }
     }
 }

@@ -93,6 +93,7 @@ impl BodyArchiveService {
             percent: 0,
             done_bytes: 0,
             total_bytes: 0,
+            speed_bytes_per_sec: 0,
             done_files: 0,
             total_files: 0,
             source_dir: Some(install_root.to_path_buf()),
@@ -236,6 +237,7 @@ impl BodyArchiveService {
             percent: 0,
             done_bytes: 0,
             total_bytes: 0,
+            speed_bytes_per_sec: 0,
             done_files: 0,
             total_files: 0,
             source_dir: None,
@@ -285,6 +287,7 @@ pub(crate) fn finalize_error_record(
     on_update: &Option<RecordUpdateFn>,
 ) {
     rec.staging_bytes = compute_record_staging_bytes(rec);
+    rec.speed_bytes_per_sec = 0;
     rec.updated_at = now_unix();
     match err {
         BodyArchiveError::Cancelled => {

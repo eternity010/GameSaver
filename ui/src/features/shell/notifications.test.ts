@@ -80,6 +80,7 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
       stage: "正在上传到云端（分片传输中）...",
       doneBytes: 26 * 1024 * 1024,
       totalBytes: 40 * 1024 * 1024,
+      speedBytesPerSec: 10 * 1024 * 1024,
       doneFiles: 120,
       totalFiles: 120,
       percent: 65,
@@ -87,12 +88,14 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     });
     await flushPromises();
 
-    // 1. GameEnvTab 内联进度条实时展示进度与字节数
+    // 1. GameEnvTab 内联进度条实时展示进度、字节数、实时网速与预计剩余时间
     const inlineBar = wrapper.find('[data-testid="body-upload-progress"]');
     expect(inlineBar.exists()).toBe(true);
-    expect(inlineBar.text()).toContain("65%");
+    expect(inlineBar.text()).toContain("总进度 65%");
     expect(inlineBar.text()).toContain("正在上传到云端");
     expect(inlineBar.text()).toContain("26.0 MB / 40.0 MB");
+    expect(inlineBar.find('[data-testid="task-speed-label"]').text()).toContain("10.0 MB/s");
+    expect(inlineBar.find('[data-testid="task-eta-label"]').text()).toContain("剩余约");
 
     // 2. TopBar 通知中心按钮切换为实时进度胶囊
     const topBtn = wrapper.find('[data-testid="notification-center-btn"]');
@@ -224,6 +227,7 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
         percent: 65,
         doneBytes: 26 * 1024 * 1024,
         totalBytes: 40 * 1024 * 1024,
+        speedBytesPerSec: 0,
         doneFiles: 120,
         totalFiles: 120,
         versionId: "v-rec-1",

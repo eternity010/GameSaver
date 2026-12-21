@@ -32,6 +32,7 @@ pub struct BodyTransferRecordView {
     pub percent: u8,
     pub done_bytes: u64,
     pub total_bytes: u64,
+    pub speed_bytes_per_sec: u64,
     pub done_files: usize,
     pub total_files: usize,
     pub version_id: Option<String>,
@@ -105,6 +106,11 @@ pub fn record_to_view(rec: &BodyTransferRecord, actively_running: bool) -> BodyT
         percent: rec.percent,
         done_bytes: rec.done_bytes,
         total_bytes: rec.total_bytes,
+        speed_bytes_per_sec: if actively_running {
+            rec.speed_bytes_per_sec
+        } else {
+            0
+        },
         done_files: rec.done_files,
         total_files: rec.total_files,
         version_id: rec.version_id.clone(),
@@ -137,6 +143,7 @@ pub fn emit_transfer_record(app: &AppHandle, rec: &BodyTransferRecord, actively_
             "stage": view.stage,
             "doneBytes": view.done_bytes,
             "totalBytes": view.total_bytes,
+            "speedBytesPerSec": view.speed_bytes_per_sec,
             "doneFiles": view.done_files,
             "totalFiles": view.total_files,
             "percent": view.percent,

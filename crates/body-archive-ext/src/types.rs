@@ -180,6 +180,8 @@ pub struct BodyTransferRecord {
     pub percent: u8,
     pub done_bytes: u64,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub speed_bytes_per_sec: u64,
     pub done_files: usize,
     pub total_files: usize,
     #[serde(default)]

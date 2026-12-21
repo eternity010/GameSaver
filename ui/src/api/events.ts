@@ -59,6 +59,7 @@ export interface AppEventPayloads {
     stage: string;
     doneBytes: number;
     totalBytes: number;
+    speedBytesPerSec?: number;
     doneFiles?: number;
     totalFiles?: number;
     percent?: number;

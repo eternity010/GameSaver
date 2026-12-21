@@ -13,6 +13,7 @@ use gamesaver_sync_engine::{
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use uuid::Uuid;
 
 impl BodyArchiveService {
@@ -252,6 +253,7 @@ impl BodyArchiveService {
         // 3. 写入云端版本清单（原子对外可见）
         rec.phase = BodyTransferPhase::Finalizing;
         rec.percent = 96;
+        rec.speed_bytes_per_sec = 0;
         rec.stage = "正在写入云端版本清单...".to_string();
         rec.updated_at = now_unix();
         store.save_record(rec)?;
@@ -418,26 +420,51 @@ impl BodyArchiveService {
         on_update: &Option<RecordUpdateFn>,
     ) -> Result<(), BodyArchiveError> {
         let shared_rec = Arc::new(Mutex::new(rec.clone()));
+        let meter = Arc::new(Mutex::new((Instant::now(), base_bytes, 0u64)));
         let upload_progress: Option<TransferProgressFn> = {
             let live = shared_rec.clone();
             let upd = on_update.clone();
+            let meter = meter.clone();
             Some(Arc::new(move |done: u64, total: u64| {
-                let overall_done = base_bytes.saturating_add(done).min(overall_total_bytes.max(total));
+                let overall_done = base_bytes
+                    .saturating_add(done)
+                    .min(overall_total_bytes.max(total));
                 let denom = overall_total_bytes.max(total).max(overall_done);
                 let ratio = if denom > 0 {
                     (overall_done as f64 / denom as f64).min(1.0)
                 } else {
                     1.0
                 };
+                let stage_pct = (ratio * 100.0).round().clamp(0.0, 100.0) as u8;
                 let pct = (45 + (ratio * 50.0) as u8).min(95);
+                let speed_bps = {
+                    let mut m = meter.lock().unwrap();
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(m.0).as_secs_f64();
+                    if elapsed >= 0.35 && overall_done >= m.1 {
+                        let inst = ((overall_done - m.1) as f64 / elapsed) as u64;
+                        let smoothed = if m.2 == 0 {
+                            inst
+                        } else {
+                            (m.2.saturating_mul(7).saturating_add(inst.saturating_mul(3))) / 10
+                        };
+                        *m = (now, overall_done, smoothed);
+                        smoothed
+                    } else {
+                        m.2
+                    }
+                };
                 let mut guard = live.lock().unwrap();
                 guard.phase = BodyTransferPhase::Uploading;
                 guard.stage = match vol_label {
-                    Some((cur, all)) => format!("正在分卷上传纯净本体（分卷 {cur}/{all} · {pct}%）"),
-                    None => format!("正在分片上传纯净本体归档 ({pct}%)"),
+                    Some((cur, all)) => {
+                        format!("正在分卷上传纯净本体（分卷 {cur}/{all} · 上传 {stage_pct}%）")
+                    }
+                    None => format!("正在分片上传纯净本体（上传 {stage_pct}%）"),
                 };
                 guard.done_bytes = overall_done;
                 guard.total_bytes = denom;
+                guard.speed_bytes_per_sec = speed_bps;
                 guard.percent = pct;
                 guard.updated_at = now_unix();
                 if let Some(cb) = &upd {

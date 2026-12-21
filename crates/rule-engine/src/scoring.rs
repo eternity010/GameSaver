@@ -699,7 +699,7 @@ fn is_display_only_reg_value(name: &str) -> bool {
     lower.starts_with("screenmanager ")
         || lower.starts_with("unityselectmonitor")
         || lower.starts_with("unity.cloud_userid")
-        || lower.starts_with("unity.player_session_")
+        || lower.starts_with("unity.player_session")
         || lower.starts_with("unitygraphicsquality")
         || lower.contains("windowpos")
 }

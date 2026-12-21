@@ -50,5 +50,5 @@ candidate_scopes:
       - "Screenmanager *"
       - "UnitySelectMonitor*"
       - "unity.cloud_userid*"
-      - "unity.player_session_*"
+      - "unity.player_session*"
       - "UnityGraphicsQuality*"

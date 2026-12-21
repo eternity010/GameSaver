@@ -24,6 +24,7 @@ export interface TaskProgressItem {
   stage: string;
   doneBytes: number;
   totalBytes: number;
+  speedBytesPerSec: number;
   doneFiles: number;
   totalFiles: number;
   percent: number;
@@ -69,6 +70,7 @@ function viewToTaskItem(v: BodyTransferRecordView): TaskProgressItem {
     stage: v.stage,
     doneBytes: v.doneBytes,
     totalBytes: v.totalBytes,
+    speedBytesPerSec: v.speedBytesPerSec ?? 0,
     doneFiles: v.doneFiles,
     totalFiles: v.totalFiles,
     percent: v.percent,
@@ -174,6 +176,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
       stage: payload.stage,
       doneBytes: payload.doneBytes,
       totalBytes: payload.totalBytes,
+      speedBytesPerSec: status === "running" ? (payload.speedBytesPerSec ?? prev?.speedBytesPerSec ?? 0) : 0,
       doneFiles: payload.doneFiles ?? prev?.doneFiles ?? 0,
       totalFiles: payload.totalFiles ?? prev?.totalFiles ?? 0,
       percent: clampedPercent,

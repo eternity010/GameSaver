@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 impl BodyArchiveService {
     /// 带持久化状态机、磁盘流式下载（支持单包与 512 MiB 多分卷续传）、校验跳过与原子目录替换的本体安装
@@ -302,6 +303,7 @@ impl BodyArchiveService {
 
         rec.phase = BodyTransferPhase::Verifying;
         rec.percent = 67;
+        rec.speed_bytes_per_sec = 0;
         rec.done_bytes = manifest.archive_bytes;
         rec.total_bytes = manifest.archive_bytes;
         rec.stage = "正在流式校验本体包 BLAKE3 完整性...".to_string();
@@ -393,6 +395,7 @@ impl BodyArchiveService {
 
         rec.phase = BodyTransferPhase::Verifying;
         rec.percent = 67;
+        rec.speed_bytes_per_sec = 0;
         rec.done_bytes = manifest.archive_bytes;
         rec.total_bytes = manifest.archive_bytes;
         rec.stage = format!("正在合并 {total_vols} 个分卷并校验整包 BLAKE3...");
@@ -455,9 +458,11 @@ impl BodyArchiveService {
         on_update: &Option<RecordUpdateFn>,
     ) -> Result<(), BodyArchiveError> {
         let shared_rec = Arc::new(Mutex::new(rec.clone()));
+        let meter = Arc::new(Mutex::new((Instant::now(), base_bytes, 0u64)));
         let dl_cb: Option<TransferProgressFn> = {
             let live = shared_rec.clone();
             let upd = on_update.clone();
+            let meter = meter.clone();
             Some(Arc::new(move |done: u64, total: u64| {
                 let overall_done = base_bytes.saturating_add(done);
                 let denom = overall_total_bytes.max(total).max(overall_done);
@@ -466,15 +471,34 @@ impl BodyArchiveService {
                 } else {
                     1.0
                 };
+                let stage_pct = (ratio * 100.0).round().clamp(0.0, 100.0) as u8;
                 let pct = (5 + (ratio * 60.0) as u8).min(65);
+                let speed_bps = {
+                    let mut m = meter.lock().unwrap();
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(m.0).as_secs_f64();
+                    if elapsed >= 0.35 && overall_done >= m.1 {
+                        let inst = ((overall_done - m.1) as f64 / elapsed) as u64;
+                        let smoothed = if m.2 == 0 {
+                            inst
+                        } else {
+                            (m.2.saturating_mul(7).saturating_add(inst.saturating_mul(3))) / 10
+                        };
+                        *m = (now, overall_done, smoothed);
+                        smoothed
+                    } else {
+                        m.2
+                    }
+                };
                 let mut guard = live.lock().unwrap();
                 guard.phase = BodyTransferPhase::Downloading;
                 guard.stage = match vol_label {
-                    Some((cur, all)) => format!("正在流式下载分卷 {cur}/{all} ({pct}%)"),
-                    None => format!("正在流式下载云端本体压缩包 ({pct}%)"),
+                    Some((cur, all)) => format!("正在流式下载分卷 {cur}/{all}（下载 {stage_pct}%）"),
+                    None => format!("正在流式下载云端本体（下载 {stage_pct}%）"),
                 };
                 guard.done_bytes = overall_done;
                 guard.total_bytes = denom;
+                guard.speed_bytes_per_sec = speed_bps;
                 guard.percent = pct;
                 guard.updated_at = now_unix();
                 if let Some(cb) = &upd {

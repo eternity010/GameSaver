@@ -498,6 +498,7 @@ export interface BodyTransferRecordView {
   percent: number;
   doneBytes: number;
   totalBytes: number;
+  speedBytesPerSec: number;
   doneFiles: number;
   totalFiles: number;
   versionId: string | null;
