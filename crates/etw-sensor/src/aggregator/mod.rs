@@ -15,6 +15,9 @@ use process_filter::normalize_dos_lower;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+const MAX_OPEN_FILE_HANDLES: usize = 16_384;
+pub(super) const MAX_EVENTS_PER_IPC_BATCH: usize = 256;
+
 #[derive(Debug, Clone)]
 pub struct AggregatorConfig {
     /// 进程总存活时长低于此阈值即退出时，进入 Launcher Handoff 宽限态
@@ -294,6 +297,18 @@ impl TelemetryAggregator {
                     return out;
                 }
                 let dos_path = self.mapper.nt_to_dos(&nt_path);
+                if self.open_files.len() >= MAX_OPEN_FILE_HANDLES
+                    && !self.open_files.contains_key(&(pid, file_obj))
+                {
+                    if let Some(oldest_key) = self
+                        .open_files
+                        .iter()
+                        .min_by_key(|(_, st)| st.last_ts_ms)
+                        .map(|(k, _)| *k)
+                    {
+                        self.open_files.remove(&oldest_key);
+                    }
+                }
                 self.open_files.insert(
                     (pid, file_obj),
                     OpenFileState {
@@ -445,18 +460,24 @@ impl TelemetryAggregator {
                 if !sess.pending_files.is_empty() {
                     let count = sess.pending_files.len();
                     self.buffered_event_count = self.buffered_event_count.saturating_sub(count);
-                    out.push(DaemonToAgent::FileActivityBatch {
-                        session_id: sid.clone(),
-                        events: std::mem::take(&mut sess.pending_files),
-                    });
+                    let all_files = std::mem::take(&mut sess.pending_files);
+                    for chunk in all_files.chunks(MAX_EVENTS_PER_IPC_BATCH) {
+                        out.push(DaemonToAgent::FileActivityBatch {
+                            session_id: sid.clone(),
+                            events: chunk.to_vec(),
+                        });
+                    }
                 }
                 if !sess.pending_regs.is_empty() {
                     let count = sess.pending_regs.len();
                     self.buffered_event_count = self.buffered_event_count.saturating_sub(count);
-                    out.push(DaemonToAgent::RegistryActivityBatch {
-                        session_id: sid.clone(),
-                        events: std::mem::take(&mut sess.pending_regs),
-                    });
+                    let all_regs = std::mem::take(&mut sess.pending_regs);
+                    for chunk in all_regs.chunks(MAX_EVENTS_PER_IPC_BATCH) {
+                        out.push(DaemonToAgent::RegistryActivityBatch {
+                            session_id: sid.clone(),
+                            events: chunk.to_vec(),
+                        });
+                    }
                 }
                 sess.last_flush_ms = now_ms;
             }

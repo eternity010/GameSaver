@@ -383,3 +383,112 @@ fn path_starts_with_ci_resolves_parent_traversal_and_unreal_engine_product_never
         "distinct Unreal Engine games must never collide on generic PE ProductName"
     );
 }
+
+#[test]
+fn wave2_matcher_scoring_portable_and_steam_id_hardening() {
+    use gamesaver_rule_engine::{
+        discover_portable_relative_scopes, CompiledFileScopeMatcher, FileScopePolicy, FileScopeRule,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Matcher allows `..` inside filename (`save..1.dat`) while rejecting `../escape.dat` & computes max_walk_depth
+    let root = tmp.path().join("Game/saves");
+    let top_glob_rule = FileScopeRule {
+        id: "top-sav".into(),
+        root: "<gameRoot>/saves".into(),
+        policy: FileScopePolicy::IncludeGlobs,
+        include: vec!["*.sav".into(), "save..1.dat".into()],
+        exclude: vec![],
+        max_file_bytes: 64 * 1024 * 1024,
+        max_file_count: 1000,
+    };
+    let matcher = CompiledFileScopeMatcher::new(root, &top_glob_rule);
+    assert_eq!(matcher.max_walk_depth(), Some(1));
+    assert!(matcher.matches_rel_path("save..1.dat"));
+    assert!(!matcher.matches_rel_path("../escape.sav"));
+
+    // 2. L3 scoring: dialog.txt / prologue.txt NOT vetoed; poisoned <gameRoot>/bin with .dll downgraded to ExplicitFiles
+    let resolver = make_resolver(&tmp);
+    let game_root = tmp.path().join("Games/ScoredGame");
+    let bin_dir = game_root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("engine.dll"), b"MZ").unwrap();
+    let dialog_file = bin_dir.join("dialog.txt");
+    let save_file = bin_dir.join("slot1.sav");
+    fs::write(&dialog_file, br#"{"seen":[1,2,3]}"#).unwrap();
+    fs::write(&save_file, br#"{"hp":99}"#).unwrap();
+
+    let trace = LearningTraceSession {
+        game_id: "scored-game".into(),
+        install_root: game_root.clone(),
+        started_at_ms: 1_000,
+        ended_at_ms: 120_000,
+        prior_hint_roots: vec![],
+        file_events: vec![
+            NormalizedFileEvent {
+                ts_ms: 80_000,
+                pid: 42,
+                dos_path: dialog_file.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 16,
+                was_read_before_write: true,
+            },
+            NormalizedFileEvent {
+                ts_ms: 85_000,
+                pid: 42,
+                dos_path: save_file.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 10,
+                was_read_before_write: true,
+            },
+        ],
+        registry_events: vec![],
+    };
+    let proposal = score_learning_session(&trace, resolver.as_ref());
+    let bin_scope = proposal
+        .suggested_rule
+        .scopes
+        .iter()
+        .find_map(|s| match s {
+            ScopeRule::File(f) if f.root == "<gameRoot>/bin" => Some(f),
+            _ => None,
+        })
+        .expect("<gameRoot>/bin scope should be proposed");
+    assert_eq!(
+        bin_scope.policy,
+        FileScopePolicy::ExplicitFiles,
+        "subdir containing .dll binaries must downgrade to ExplicitFiles"
+    );
+    assert!(
+        bin_scope.include.iter().any(|f| f == "dialog.txt"),
+        "dialog.txt must NOT be vetoed as a log file: {:?}",
+        bin_scope.include
+    );
+
+    // 3. Portable save discovery: secondary dir `profiles` with only config.ini is ignored; with slot1.sav is discovered
+    let portable_only_cfg = tmp.path().join("PortableCfgOnly");
+    fs::create_dir_all(portable_only_cfg.join("profiles")).unwrap();
+    fs::write(portable_only_cfg.join("profiles/config.ini"), b"vol=1").unwrap();
+    assert!(discover_portable_relative_scopes(&portable_only_cfg).scopes.is_empty());
+
+    let portable_with_sav = tmp.path().join("PortableWithSav");
+    fs::create_dir_all(portable_with_sav.join("profiles")).unwrap();
+    fs::write(portable_with_sav.join("profiles/slot1.sav"), b"save").unwrap();
+    assert!(!discover_portable_relative_scopes(&portable_with_sav).scopes.is_empty());
+
+    // 4. SteamID resolution: rejects 1-digit folder `1`, and refuses emulator fallback when multiple real accounts exist
+    let steam_userdata = tmp.path().join("Steam/userdata");
+    fs::create_dir_all(steam_userdata.join("1")).unwrap();
+    fs::create_dir_all(steam_userdata.join("11111111")).unwrap();
+    fs::create_dir_all(steam_userdata.join("22222222")).unwrap();
+    let multi_resolver = DefaultPathResolver::new(
+        MachinePathContext::default().with_root(PathVar::SteamUserData, steam_userdata),
+    );
+    assert!(
+        multi_resolver
+            .resolve_file_template("<steamUserId>/12345/remote", &game_root, None)
+            .is_err(),
+        "ambiguous multi-account Steam userdata without override must NOT silently fall back to an emulator ID"
+    );
+}

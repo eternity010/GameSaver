@@ -1,4 +1,4 @@
-use super::{LiveSessionRecord, SessionNotification, SessionOrchestrator};
+use super::{ExitedSessionTask, SessionNotification, SessionOrchestrator};
 use crate::error::SessionError;
 use crate::lock_check::{
     find_locking_processes, probe_file_readable_non_exclusive, FileLockProbe,
@@ -6,9 +6,9 @@ use crate::lock_check::{
 use gamesaver_ipc_proto::SessionCaptureMode;
 use gamesaver_rule_engine::{
     merge_unique_scopes, normalize_for_compare, score_learning_session, CompiledFileScopeMatcher,
-    LearningTraceSession,
+    LearningTraceSession, PathResolver,
 };
-use gamesaver_save_vault::{CommitSnapshotRequest, SnapshotKind, SnapshotSummary};
+use gamesaver_save_vault::{CommitSnapshotRequest, SnapshotKind, SnapshotSummary, Vault};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -63,8 +63,9 @@ impl SessionOrchestrator {
                 .iter()
                 .any(|p| probe_file_readable_non_exclusive(p) == FileLockProbe::Locked)
             {
-                sess.debounce_first_dirty_ms = None;
-                sess.debounce_last_dirty_ms = None;
+                // 遇锁跳过本轮，但保留脏状态并后延防抖基准，待游戏释放锁后自动补录热备，不再永久漏备
+                sess.debounce_first_dirty_ms = Some(now_ms);
+                sess.debounce_last_dirty_ms = Some(now_ms);
                 notifications.push(SessionNotification::HotSnapshotSkippedLocked { game_id });
                 continue;
             }
@@ -110,12 +111,20 @@ impl SessionOrchestrator {
         Ok(notifications)
     }
 
-    pub(super) fn finalize_exited_session(
-        &mut self,
-        sess: LiveSessionRecord,
+    /// 无锁收尾已退出会话：可在释放全局 `SessionOrchestrator` 锁后执行，避免 15s 退避重试阻塞其他游戏操作。
+    pub fn finalize_exited_session_detached(
+        task: ExitedSessionTask,
         ended_at_ms: i64,
     ) -> Result<Vec<SessionNotification>, SessionError> {
+        let ExitedSessionTask {
+            session: sess,
+            vault,
+            resolver,
+            device_id,
+            exit_config,
+        } = task;
         let mut notifications = Vec::new();
+        let prior_hints = build_prior_hint_roots(&vault, resolver.as_ref(), &sess.game_id, &sess.install_root);
 
         match sess.mode {
             SessionCaptureMode::FullLearning => {
@@ -126,14 +135,14 @@ impl SessionOrchestrator {
                     install_root: sess.install_root,
                     started_at_ms: sess.started_at_ms,
                     ended_at_ms,
-                    prior_hint_roots: Vec::new(),
+                    prior_hint_roots: prior_hints,
                     file_events: sess.learning_files,
                     registry_events: sess.learning_regs,
                 };
-                let proposal = score_learning_session(&trace, self.resolver.as_ref());
+                let proposal = score_learning_session(&trace, resolver.as_ref());
                 if !proposal.suggested_rule.scopes.is_empty() {
                     let summary_json = serde_json::to_string(&proposal).unwrap_or_default();
-                    let suggestion_id = self.vault.insert_rule_suggestion(
+                    let suggestion_id = vault.insert_rule_suggestion(
                         &game_id,
                         &session_id,
                         &proposal.suggested_rule,
@@ -155,20 +164,19 @@ impl SessionOrchestrator {
                 });
             }
             SessionCaptureMode::GuardAndAdapt => {
-                // 1. 退出后指数退避校验受保护文件锁并提交正式 exit 快照；
-                //    若局内曾产生自动热备，强制晋升一条正式 exit 快照（CAS 零额外对象占用），
-                //    使最终进度清晰展示于时间线顶层并让下方 GC 折叠局内热备。
+                // 1. 退出后指数退避校验受保护文件锁 + 前后防撕裂双检并提交正式 exit 快照；
                 let skip_if_unchanged = sess.autosave_count == 0;
-                let snap = self.commit_exit_with_lock_retry(
+                let snap = commit_exit_with_lock_retry_detached(
+                    &vault,
+                    &device_id,
+                    &exit_config.retry_delays_ms,
                     &sess.game_id,
                     &sess.protected_file_scopes,
                     skip_if_unchanged,
                 )?;
 
                 // 2. 折叠多余的 autosave 过程快照（仅保留策略允许数）
-                let gc = self
-                    .vault
-                    .prune_and_gc(self.exit_config.retention_policy.clone())?;
+                let gc = vault.prune_and_gc(exit_config.retention_policy.clone())?;
                 notifications.push(SessionNotification::ExitSnapshotCommitted {
                     session_id: sess.session_id.clone(),
                     game_id: sess.game_id.clone(),
@@ -176,23 +184,22 @@ impl SessionOrchestrator {
                     pruned_autosaves: gc.pruned_snapshots,
                 });
 
-                // 3. 持续自适应发现：若受保护范围之外也出现了高置信新存档（如相对路径 GameSave 或新 DLC 目录），
-                //    安全合并进现有活跃规则后入队建议，绝不覆盖丢失原有保护范围
+                // 3. 持续自适应发现：安全合并进现有活跃规则后入队建议
                 if !sess.adaptive_extra_files.is_empty() || !sess.adaptive_extra_regs.is_empty() {
                     let trace = LearningTraceSession {
                         game_id: sess.game_id.clone(),
                         install_root: sess.install_root,
                         started_at_ms: sess.started_at_ms,
                         ended_at_ms,
-                        prior_hint_roots: Vec::new(),
+                        prior_hint_roots: prior_hints,
                         file_events: sess.adaptive_extra_files,
                         registry_events: sess.adaptive_extra_regs,
                     };
-                    let mut proposal = score_learning_session(&trace, self.resolver.as_ref());
+                    let mut proposal = score_learning_session(&trace, resolver.as_ref());
                     if proposal.overall_confidence >= 60 && !proposal.suggested_rule.scopes.is_empty()
                     {
                         let merged_rule = if let Ok(mut existing) =
-                            self.vault.get_active_rule(&sess.game_id)
+                            vault.get_active_rule(&sess.game_id)
                         {
                             let added =
                                 merge_unique_scopes(&mut existing, proposal.suggested_rule.scopes);
@@ -213,7 +220,7 @@ impl SessionOrchestrator {
                             let scope_count = final_rule.scopes.len();
                             proposal.suggested_rule = final_rule.clone();
                             let summary_json = serde_json::to_string(&proposal).unwrap_or_default();
-                            let suggestion_id = self.vault.insert_rule_suggestion(
+                            let suggestion_id = vault.insert_rule_suggestion(
                                 &sess.game_id,
                                 &sess.session_id,
                                 &final_rule,
@@ -234,65 +241,102 @@ impl SessionOrchestrator {
 
         Ok(notifications)
     }
+}
 
-    fn commit_exit_with_lock_retry(
-        &self,
-        game_id: &str,
-        protected_scopes: &[CompiledFileScopeMatcher],
-        skip_if_unchanged: bool,
-    ) -> Result<Option<SnapshotSummary>, SessionError> {
-        let mut attempts = 0usize;
-        let max_retries = self.exit_config.retry_delays_ms.len();
+fn build_prior_hint_roots(
+    vault: &Vault,
+    resolver: &dyn PathResolver,
+    game_id: &str,
+    install_root: &std::path::Path,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    if let Ok(rule) = vault.get_active_rule(game_id) {
+        for s in &rule.scopes {
+            if let gamesaver_rule_engine::ScopeRule::File(f) = s {
+                hints.push(f.root.clone());
+            }
+        }
+    }
+    if let Ok(game) = vault.get_game(game_id) {
+        if let Some(app_id) = game.platform_app_id.as_deref().filter(|s| !s.is_empty()) {
+            hints.push(format!("<steamUserData>/<steamId>/{app_id}"));
+        }
+    }
+    let _ = (resolver, install_root);
+    hints
+}
 
-        loop {
-            let files = collect_protected_files(protected_scopes);
-            let locked_files: Vec<PathBuf> = files
-                .into_iter()
-                .filter(|p| probe_file_readable_non_exclusive(p) == FileLockProbe::Locked)
-                .collect();
+fn commit_exit_with_lock_retry_detached(
+    vault: &Vault,
+    device_id: &str,
+    retry_delays_ms: &[u64],
+    game_id: &str,
+    protected_scopes: &[CompiledFileScopeMatcher],
+    skip_if_unchanged: bool,
+) -> Result<Option<SnapshotSummary>, SessionError> {
+    let mut attempts = 0usize;
+    let max_retries = retry_delays_ms.len();
 
-            if locked_files.is_empty() {
-                match self.vault.commit_snapshot(CommitSnapshotRequest {
-                    game_id: game_id.to_string(),
-                    kind: SnapshotKind::Exit,
-                    device_id: self.device_id.clone(),
-                    note: None,
-                    skip_if_unchanged,
-                    pinned: false,
-                }) {
-                    Ok(snap) => return Ok(snap),
-                    Err(e) if attempts < max_retries => {
-                        let _ = e;
+    loop {
+        let files = collect_protected_files(protected_scopes);
+        let locked_files: Vec<PathBuf> = files
+            .iter()
+            .filter(|p| probe_file_readable_non_exclusive(p) == FileLockProbe::Locked)
+            .cloned()
+            .collect();
+
+        if locked_files.is_empty() {
+            // 退出快照同样做前后元数据防撕裂校验，防止子进程退出尾写撕裂最终存档
+            let before_meta = capture_file_meta_map(&files);
+            match vault.commit_snapshot(CommitSnapshotRequest {
+                game_id: game_id.to_string(),
+                kind: SnapshotKind::Exit,
+                device_id: device_id.to_string(),
+                note: None,
+                skip_if_unchanged,
+                pinned: false,
+            }) {
+                Ok(snap) => {
+                    let after_files = collect_protected_files(protected_scopes);
+                    let after_meta = capture_file_meta_map(&after_files);
+                    if before_meta == after_meta || attempts >= max_retries {
+                        return Ok(snap);
                     }
-                    Err(e) => return Err(SessionError::Vault(e)),
+                    if let Some(torn) = snap {
+                        let _ = vault.discard_head_snapshot(game_id, &torn.snapshot_id);
+                    }
                 }
+                Err(e) if attempts < max_retries => {
+                    let _ = e;
+                }
+                Err(e) => return Err(SessionError::Vault(e)),
             }
+        }
 
-            if attempts >= max_retries {
-                let holders = find_locking_processes(&locked_files);
-                let holder_desc = if holders.is_empty() {
-                    locked_files
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                } else {
-                    holders
-                        .into_iter()
-                        .map(|h| format!("{} (PID {})", h.app_name, h.pid))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                return Err(SessionError::FilesPersistentlyLocked {
-                    holders: holder_desc,
-                });
-            }
+        if attempts >= max_retries {
+            let holders = find_locking_processes(&locked_files);
+            let holder_desc = if holders.is_empty() {
+                locked_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                holders
+                    .into_iter()
+                    .map(|h| format!("{} (PID {})", h.app_name, h.pid))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(SessionError::FilesPersistentlyLocked {
+                holders: holder_desc,
+            });
+        }
 
-            let delay_ms = self.exit_config.retry_delays_ms[attempts];
-            attempts += 1;
-            if delay_ms > 0 {
-                thread::sleep(Duration::from_millis(delay_ms));
-            }
+        let delay_ms = retry_delays_ms[attempts];
+        attempts += 1;
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
         }
     }
 }
@@ -304,7 +348,11 @@ fn collect_protected_files(scopes: &[CompiledFileScopeMatcher]) -> Vec<PathBuf> 
         if !root.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+        let mut walk = WalkDir::new(root).follow_links(false);
+        if let Some(depth) = scope.max_walk_depth() {
+            walk = walk.max_depth(depth);
+        }
+        for entry in walk.into_iter().flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }

@@ -32,6 +32,7 @@ pub struct RegistryValueItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegValueKind {
+    None,
     Sz,
     ExpandSz,
     Binary,
@@ -426,7 +427,7 @@ impl RegistryBackend for WindowsRegistryBackend {
             Self::clean_protected_values_recursive(&existing_rw, "", &filter)?;
         }
 
-        // 2. 写入目标快照键值
+        // 2. 写入目标快照键值；若目标为空且清理后根键也已无任何键值与子键，删除空根键避免永久脏状态
         if let Some(tree) = target {
             for node in &tree.keys {
                 if filter.is_subkey_excluded(&node.subkey_rel) {
@@ -458,6 +459,13 @@ impl RegistryBackend for WindowsRegistryBackend {
                         })?;
                 }
             }
+        } else if let Ok(root_ro) = hkcu.open_subkey(root_clean) {
+            let has_vals = root_ro.enum_values().next().is_some();
+            let has_subs = root_ro.enum_keys().next().is_some();
+            drop(root_ro);
+            if !has_vals && !has_subs {
+                let _ = hkcu.delete_subkey(root_clean);
+            }
         }
 
         Ok(())
@@ -468,6 +476,7 @@ impl RegistryBackend for WindowsRegistryBackend {
 fn from_winreg_type(vtype: &winreg::enums::RegType) -> Option<RegValueKind> {
     use winreg::enums::RegType;
     match vtype {
+        RegType::REG_NONE => Some(RegValueKind::None),
         RegType::REG_SZ => Some(RegValueKind::Sz),
         RegType::REG_EXPAND_SZ => Some(RegValueKind::ExpandSz),
         RegType::REG_BINARY => Some(RegValueKind::Binary),
@@ -483,6 +492,7 @@ fn from_winreg_type(vtype: &winreg::enums::RegType) -> Option<RegValueKind> {
 fn to_winreg_type(kind: RegValueKind) -> winreg::enums::RegType {
     use winreg::enums::RegType;
     match kind {
+        RegValueKind::None => RegType::REG_NONE,
         RegValueKind::Sz => RegType::REG_SZ,
         RegValueKind::ExpandSz => RegType::REG_EXPAND_SZ,
         RegValueKind::Binary => RegType::REG_BINARY,

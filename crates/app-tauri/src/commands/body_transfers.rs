@@ -222,13 +222,25 @@ pub async fn execute_staged_upload_record(
         emit_transfer_record(a, rec, true);
     }
 
-    let (storage, codec) = match state.get_or_open_plain_remote(&rec.remote_id) {
-        Ok(pair) => pair,
-        Err(err) => {
+    let res = execute_staged_upload_inner(app, state, rec, cancel).await;
+    if let Err(ref err) = res {
+        if !matches!(
+            rec.status,
+            BodyTransferStatus::Cancelled | BodyTransferStatus::Failed
+        ) {
             mark_record_failed(app, state, rec, &err.message);
-            return Err(err);
         }
-    };
+    }
+    res
+}
+
+async fn execute_staged_upload_inner(
+    app: Option<&AppHandle>,
+    state: &DesktopAppState,
+    rec: &mut BodyTransferRecord,
+    cancel: gamesaver_sync_engine::CancelFlag,
+) -> Result<RemoteBodyManifest, AppErrorPayload> {
+    let (storage, codec) = state.ensure_plain_remote_verified(&rec.remote_id).await?;
     let svc = BodyArchiveService::new(
         storage.clone(),
         codec.clone(),
@@ -301,6 +313,25 @@ pub async fn execute_staged_install_record(
         emit_transfer_record(a, rec, true);
     }
 
+    let _game_lock = state.lock_game_op_async(&rec.game_id).await;
+    let res = execute_staged_install_inner(app, state, rec, cancel).await;
+    if let Err(ref err) = res {
+        if !matches!(
+            rec.status,
+            BodyTransferStatus::Cancelled | BodyTransferStatus::Failed
+        ) {
+            mark_record_failed(app, state, rec, &err.message);
+        }
+    }
+    res
+}
+
+async fn execute_staged_install_inner(
+    app: Option<&AppHandle>,
+    state: &DesktopAppState,
+    rec: &mut BodyTransferRecord,
+    cancel: gamesaver_sync_engine::CancelFlag,
+) -> Result<StoreBodyInstallResult, AppErrorPayload> {
     let existing_game = state.vault.get_game(&rec.game_id).ok();
     if rec.target_dir.is_none() {
         let resolved = resolve_install_target(state, &rec.game_id, existing_game.as_ref())?;
@@ -310,14 +341,7 @@ pub async fn execute_staged_install_record(
     // 替换安装前自动保护已有工作区的未提交存档（diff 失败必须阻断，严禁盲目覆盖目录）
     let mut safety_snapshot_id = None;
     if existing_game.is_some() && state.vault.get_active_rule(&rec.game_id).is_ok() {
-        let diff = match state.vault.inspect_workspace_diff(&rec.game_id) {
-            Ok(d) => d,
-            Err(e) => {
-                let payload: AppErrorPayload = e.into();
-                mark_record_failed(app, state, rec, &payload.message);
-                return Err(payload);
-            }
-        };
+        let diff = state.vault.inspect_workspace_diff(&rec.game_id)?;
         if diff.has_changes {
             let device_id = state.device_identity().device_id;
             if let Some(snap) = state.vault.commit_snapshot(CommitSnapshotRequest {
@@ -333,13 +357,7 @@ pub async fn execute_staged_install_record(
         }
     }
 
-    let (storage, codec) = match state.get_or_open_plain_remote(&rec.remote_id) {
-        Ok(pair) => pair,
-        Err(err) => {
-            mark_record_failed(app, state, rec, &err.message);
-            return Err(err);
-        }
-    };
+    let (storage, codec) = state.ensure_plain_remote_verified(&rec.remote_id).await?;
     let svc = BodyArchiveService::new(
         storage.clone(),
         codec.clone(),

@@ -92,8 +92,9 @@ fn read_cover_file_as_view(path: &Path, source: &str) -> Option<CoverAssetView> 
     })
 }
 
-fn infer_steam_root(state: &DesktopAppState, game: &GameRecord) -> Option<PathBuf> {
-    // 1. 从游戏目录向上回溯寻找 steamapps 的父目录
+fn collect_candidate_steam_roots(state: &DesktopAppState, game: &GameRecord) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    // 1. 从游戏目录向上回溯寻找 steamapps 的父目录（支持主盘库）
     let mut cur = game.install_root.as_path();
     while let Some(parent) = cur.parent() {
         if cur
@@ -101,20 +102,27 @@ fn infer_steam_root(state: &DesktopAppState, game: &GameRecord) -> Option<PathBu
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))
         {
-            return Some(parent.to_path_buf());
+            roots.push(parent.to_path_buf());
+            break;
         }
         cur = parent;
     }
-    // 2. 从 PathResolver 的 SteamUserData 回溯（<SteamRoot>/userdata）
+    // 2. 从 PathResolver 的 SteamUserData 回溯（<Steam主安装目录>/userdata -> 兼容副盘 SteamLibrary 游戏！）
     if let Some(userdata) = state.resolver.context().known_roots.get(&PathVar::SteamUserData) {
         if let Some(parent) = userdata.parent() {
-            return Some(parent.to_path_buf());
+            let p = parent.to_path_buf();
+            if !roots
+                .iter()
+                .any(|r| r.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
+            {
+                roots.push(p);
+            }
         }
     }
-    None
+    roots
 }
 
-/// 从本机 Steam `appcache/librarycache` 零延迟定位高质量横版封面（优先 `library_header` / `header`）
+/// 从本机 Steam `appcache/librarycache` 零延迟定位高质量横版封面（兼容主盘与副盘 SteamLibrary）
 fn find_steam_cached_cover(state: &DesktopAppState, game: &GameRecord) -> Option<PathBuf> {
     if game.platform_source != "steam" {
         return None;
@@ -123,27 +131,28 @@ fn find_steam_cached_cover(state: &DesktopAppState, game: &GameRecord) -> Option
     if app_id.is_empty() {
         return None;
     }
-    let steam_root = infer_steam_root(state, game)?;
-    let cache_root = steam_root.join("appcache").join("librarycache");
-    if !cache_root.is_dir() {
-        return None;
-    }
-
+    let steam_roots = collect_candidate_steam_roots(state, game);
     let mut candidates: Vec<(i32, u64, PathBuf)> = Vec::new();
-    let app_dir = cache_root.join(app_id);
-    if app_dir.is_dir() {
-        collect_steam_cache_images(&app_dir, 0, &mut candidates);
-    }
-    // 兼容旧版 Steam 平铺缓存 `<appid>_header.jpg` / `<appid>_library_hero.jpg`
-    for (score, suffix) in [
-        (100, format!("{app_id}_header.jpg")),
-        (90, format!("{app_id}_library_hero.jpg")),
-        (80, format!("{app_id}_library_600x900.jpg")),
-    ] {
-        let p = cache_root.join(suffix);
-        if let Ok(meta) = fs::metadata(&p) {
-            if meta.is_file() && meta.len() > 2048 {
-                candidates.push((score, meta.len(), p));
+    for steam_root in steam_roots {
+        let cache_root = steam_root.join("appcache").join("librarycache");
+        if !cache_root.is_dir() {
+            continue;
+        }
+        let app_dir = cache_root.join(app_id);
+        if app_dir.is_dir() {
+            collect_steam_cache_images(&app_dir, 0, &mut candidates);
+        }
+        // 兼容旧版 Steam 平铺缓存 `<appid>_header.jpg` / `<appid>_library_hero.jpg`
+        for (score, suffix) in [
+            (100, format!("{app_id}_header.jpg")),
+            (90, format!("{app_id}_library_hero.jpg")),
+            (80, format!("{app_id}_library_600x900.jpg")),
+        ] {
+            let p = cache_root.join(suffix);
+            if let Ok(meta) = fs::metadata(&p) {
+                if meta.is_file() && meta.len() > 2048 {
+                    candidates.push((score, meta.len(), p));
+                }
             }
         }
     }

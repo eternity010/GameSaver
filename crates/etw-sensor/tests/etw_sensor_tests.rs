@@ -619,3 +619,57 @@ fn windows_etw_event_id_disposition_and_registry_handle_cache_regressions() {
     cache.on_close(0x200);
     assert_eq!(cache.resolve_for_value_op(0x200, ""), "");
 }
+
+#[test]
+fn large_file_burst_is_chunked_under_256_events_per_ipc_batch() {
+    let mut agg = TelemetryAggregator::new(
+        "S-1-5-21-1001",
+        test_mapper(),
+        AggregatorConfig {
+            batch_flush_interval_ms: 5_000,
+            max_buffered_events: 4_096,
+            ..AggregatorConfig::default()
+        },
+    );
+    let t0 = 1_700_000_000_000i64;
+    let _ = agg.attach_game_session("chunk-game", 5555, SessionCaptureMode::FullLearning, t0);
+
+    for i in 0..600u64 {
+        let ts = t0 + 10 + i as i64;
+        let _ = agg.ingest(RawKernelEvent::FileCreate {
+            ts_ms: ts,
+            pid: 5555,
+            file_obj: 1_000 + i,
+            nt_path: format!(r"\Device\HarddiskVolume3\Temp\burst_{i}.sav"),
+            create_disposition: 2,
+        });
+        let _ = agg.ingest(RawKernelEvent::FileWrite {
+            ts_ms: ts,
+            pid: 5555,
+            file_obj: 1_000 + i,
+            bytes: 128,
+        });
+        let _ = agg.ingest(RawKernelEvent::FileClose {
+            ts_ms: ts,
+            pid: 5555,
+            file_obj: 1_000 + i,
+        });
+    }
+
+    let msgs = agg.tick(t0 + 6_000);
+    let mut batches = 0usize;
+    let mut total = 0usize;
+    for msg in msgs {
+        if let DaemonToAgent::FileActivityBatch { events, .. } = msg {
+            assert!(
+                events.len() <= 256,
+                "IPC batch chunk must stay <= 256 events, got {}",
+                events.len()
+            );
+            batches += 1;
+            total += events.len();
+        }
+    }
+    assert_eq!(total, 600);
+    assert_eq!(batches, 3);
+}

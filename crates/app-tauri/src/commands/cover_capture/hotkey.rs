@@ -38,6 +38,7 @@ pub struct CoverCaptureFailedPayload {
     pub capture_id: String,
     pub game_id: String,
     pub message: String,
+    pub still_armed: bool,
 }
 
 struct PendingCapture {
@@ -274,6 +275,7 @@ fn handle_hotkey(app: &AppHandle) {
                         capture_id: cid,
                         game_id: gid,
                         message: "请先切换到游戏或目标窗口，再按 Ctrl + Alt + S 截屏".to_string(),
+                        still_armed: true,
                     },
                 );
                 return;
@@ -324,6 +326,7 @@ fn handle_hotkey(app: &AppHandle) {
                     capture_id,
                     game_id,
                     message: err.message,
+                    still_armed: false,
                 },
             );
         }
@@ -333,10 +336,10 @@ fn handle_hotkey(app: &AppHandle) {
 #[cfg(windows)]
 fn match_foreground_game(app: &AppHandle, pid: u32) -> Option<String> {
     let state = app.try_state::<DesktopAppState>()?;
-    // 1. 优先匹配当前 ETW 正在守护的活跃游戏会话 PID
+    // 1. 优先匹配当前 ETW 正在守护的活跃游戏会话进程树（含启动器转交后的子进程 PID）
     if let Ok(orch) = state.orchestrator.lock() {
-        if let Some(sess) = orch.list_active_sessions().into_iter().find(|s| s.root_pid == pid) {
-            return Some(sess.game_id);
+        if let Some(gid) = orch.find_game_by_tracked_pid(pid) {
+            return Some(gid);
         }
     }
     // 2. 回退通过进程完整路径匹配已纳管游戏目录（兼容多子进程或未挂会话的窗口）
@@ -398,6 +401,7 @@ fn expire_pending_if_needed(app: &AppHandle) {
                 game_id: session.game_id,
                 message: "快捷键截屏等待已超时，请重新点击预约或在游戏内直接按 Ctrl + Alt + S"
                     .to_string(),
+                still_armed: false,
             },
         );
     }

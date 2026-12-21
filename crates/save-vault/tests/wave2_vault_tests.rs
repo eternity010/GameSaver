@@ -1,0 +1,393 @@
+use gamesaver_rule_engine::{
+    DefaultPathResolver, FileScopePolicy, FileScopeRule, MachinePathContext, PathVar,
+    PlatformSource, RegistryScopeRule, RuleSource, SaveRuleDocument, ScopeRule,
+    RULE_SCHEMA_VERSION,
+};
+use gamesaver_save_vault::{
+    CasObjectKind, CommitSnapshotRequest, ConflictMergeRequest, InMemoryRegistryBackend,
+    ManifestFileEntry, ObjectStorageRef, RegValueKind, RegisterGameRequest, RegistryBackend,
+    RegistryKeyNode, RegistryTree, RegistryValueItem, RetentionPolicy, SnapshotKind,
+    SnapshotManifest, Vault, MANIFEST_FORMAT_VERSION,
+};
+use std::fs;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn make_resolver(tmp: &TempDir) -> Arc<DefaultPathResolver> {
+    Arc::new(DefaultPathResolver::new(
+        MachinePathContext::default().with_root(PathVar::WinAppData, tmp.path().join("AppData/Roaming")),
+    ))
+}
+
+fn simple_rule(game_id: &str) -> SaveRuleDocument {
+    SaveRuleDocument {
+        schema_version: RULE_SCHEMA_VERSION,
+        game_id: game_id.into(),
+        source: RuleSource::UserManual,
+        confidence: 100,
+        steam_id_format: None,
+        scopes: vec![ScopeRule::File(FileScopeRule {
+            id: "saves".into(),
+            root: "<gameRoot>/saves".into(),
+            policy: FileScopePolicy::WholeSubtree,
+            include: vec![],
+            exclude: vec![],
+            max_file_bytes: 64 * 1024 * 1024,
+            max_file_count: 1000,
+        })],
+        notes: vec![],
+    }
+}
+
+#[test]
+fn prune_and_gc_preserves_conflict_merge_second_parent_ancestry() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = make_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/MergePrune");
+    fs::create_dir_all(game_dir.join("saves")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    let vault = Vault::open_with_registry(
+        tmp.path().join("vault"),
+        resolver,
+        Box::new(InMemoryRegistryBackend::new()),
+    )
+    .unwrap();
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "merge-prune".into(),
+            display_name: "Merge Prune".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule("merge-prune", simple_rule("merge-prune"))
+        .unwrap();
+
+    // Base S0 -> S1 (main) and S2 (alt branch, kept as branch tip so S2 survives GC)
+    fs::write(game_dir.join("saves/slot.sav"), b"base").unwrap();
+    let s0 = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "merge-prune".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "pc-a".into(),
+            note: Some("s0".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+
+    fs::write(game_dir.join("saves/slot.sav"), b"branch-a").unwrap();
+    let s1 = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "merge-prune".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "pc-a".into(),
+            note: Some("s1".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+
+    // Import remote branch tip S2 whose parent is S0, pinned on branch "alt"
+    let m_s1 = vault.get_snapshot_manifest(&s1).unwrap();
+    let s2 = vault
+        .import_remote_snapshot_manifest(
+            SnapshotManifest {
+                format_version: MANIFEST_FORMAT_VERSION,
+                game_id: "merge-prune".into(),
+                parent_id: Some(s0.clone()),
+                second_parent_id: None,
+                branch_name: "alt".into(),
+                kind: SnapshotKind::Manual,
+                device_id: "pc-b".into(),
+                created_at: m_s1.created_at + 1,
+                files: m_s1.files.clone(),
+                registries: vec![],
+            },
+            None,
+        )
+        .unwrap();
+    vault.upsert_branch_tip("merge-prune", "alt", &s2, false).unwrap();
+
+    // Create dual-parent ConflictMerge M (parent = S1, second_parent = S2) via real API, then advance main twice (C1, C2)
+    let merge_id = vault
+        .commit_conflict_merge_snapshot(ConflictMergeRequest {
+            game_id: "merge-prune".into(),
+            branch_name: "main".into(),
+            parent_id: s1.clone(),
+            second_parent_id: s2.clone(),
+            content_source_snapshot_id: s1.clone(),
+            device_id: "pc-a".into(),
+            note: Some("merge-s1-s2".into()),
+        })
+        .unwrap()
+        .snapshot_id;
+    assert!(vault.is_ancestor(&s2, &merge_id).unwrap());
+
+    fs::write(game_dir.join("saves/slot.sav"), b"after-merge-1").unwrap();
+    let _c1 = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "merge-prune".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "pc-a".into(),
+            note: Some("c1".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+    fs::write(game_dir.join("saves/slot.sav"), b"after-merge-2").unwrap();
+    let c2 = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "merge-prune".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "pc-a".into(),
+            note: Some("c2".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+
+    // Aggressive prune (keep only 1 formal snapshot per branch): second_parent ancestry (S2 -> C2) MUST survive!
+    vault
+        .prune_and_gc(RetentionPolicy {
+            keep_versions_per_branch: 1,
+            keep_autosaves_per_game: 1,
+        })
+        .unwrap();
+    assert!(
+        vault.is_ancestor(&s2, &c2).unwrap(),
+        "prune_and_gc must preserve ConflictMerge second_parent_id ancestry so S2 remains an ancestor of C2"
+    );
+}
+
+#[test]
+fn scrub_verify_skips_non_tip_cloud_import_index_manifests_but_catches_bitrot() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = make_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/ScrubCloud");
+    fs::create_dir_all(game_dir.join("saves")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    let vault = Vault::open_with_registry(
+        tmp.path().join("vault"),
+        resolver,
+        Box::new(InMemoryRegistryBackend::new()),
+    )
+    .unwrap();
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "scrub-cloud".into(),
+            display_name: "Scrub Cloud".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule("scrub-cloud", simple_rule("scrub-cloud"))
+        .unwrap();
+
+    // 1. Metadata-only non-tip ancestor imported for DAG connectivity (CAS blob intentionally NOT downloaded)
+    let missing_hash = blake3::hash(b"remote-only-old-blob").to_hex().to_string();
+    let anc_id = vault
+        .import_remote_snapshot_manifest(
+            SnapshotManifest {
+                format_version: MANIFEST_FORMAT_VERSION,
+                game_id: "scrub-cloud".into(),
+                parent_id: None,
+                second_parent_id: None,
+                branch_name: "main".into(),
+                kind: SnapshotKind::CloudImport,
+                device_id: "pc-remote".into(),
+                created_at: 1_700_000_010,
+                files: vec![ManifestFileEntry {
+                    scope_id: "saves".into(),
+                    scope_root_template: "<gameRoot>/saves".into(),
+                    rel_path: "slot.sav".into(),
+                    size: 20,
+                    mtime_unix: 1_700_000_010,
+                    content_hash: missing_hash.clone(),
+                    storage: ObjectStorageRef::WholeFile {
+                        object_hash: missing_hash,
+                    },
+                }],
+                registries: vec![],
+            },
+            Some("cloud_import".to_string()),
+        )
+        .unwrap();
+
+    // 2. Active tip manifest whose CAS blob IS present locally
+    let tip_raw = b"present-tip-save";
+    let tip_hash = blake3::hash(tip_raw).to_hex().to_string();
+    let tip_zstd = zstd::encode_all(&tip_raw[..], 3).unwrap();
+    vault
+        .cas()
+        .put_raw_compressed_verified(CasObjectKind::WholeFile, &tip_hash, &tip_zstd)
+        .unwrap();
+    let tip_id = vault
+        .import_remote_snapshot_manifest(
+            SnapshotManifest {
+                format_version: MANIFEST_FORMAT_VERSION,
+                game_id: "scrub-cloud".into(),
+                parent_id: Some(anc_id),
+                second_parent_id: None,
+                branch_name: "main".into(),
+                kind: SnapshotKind::CloudImport,
+                device_id: "pc-remote".into(),
+                created_at: 1_700_000_020,
+                files: vec![ManifestFileEntry {
+                    scope_id: "saves".into(),
+                    scope_root_template: "<gameRoot>/saves".into(),
+                    rel_path: "slot.sav".into(),
+                    size: tip_raw.len() as u64,
+                    mtime_unix: 1_700_000_020,
+                    content_hash: tip_hash.clone(),
+                    storage: ObjectStorageRef::WholeFile {
+                        object_hash: tip_hash.clone(),
+                    },
+                }],
+                registries: vec![],
+            },
+            Some("cloud_import".to_string()),
+        )
+        .unwrap();
+    vault.upsert_branch_tip("scrub-cloud", "main", &tip_id, false).unwrap();
+
+    // Clean scrub: non-tip metadata-only cloud_import ancestor must NOT false-alarm missing_objects
+    let rep = vault.scrub_verify(Some("scrub-cloud")).unwrap();
+    assert!(
+        rep.missing_objects.is_empty() && rep.corrupted_objects.is_empty(),
+        "non-tip cloud_import index manifest should not fail scrub: {rep:?}"
+    );
+
+    // Corrupt tip blob on disk -> scrub MUST detect real bitrot
+    let blob_path = vault.cas().object_path(&tip_hash).unwrap();
+    fs::write(&blob_path, b"corrupted-garbage-bytes").unwrap();
+    let bad = vault.scrub_verify(Some("scrub-cloud")).unwrap();
+    assert!(
+        bad.corrupted_objects.iter().any(|h| h == &tip_hash),
+        "scrub must still detect bitrot on present CAS objects: {bad:?}"
+    );
+}
+
+#[test]
+fn restore_clears_readonly_files_clean_switch_skips_pre_restore_and_reg_none_roundtrips() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = make_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/ReadOnlyGame");
+    fs::create_dir_all(game_dir.join("saves")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    let vault = Vault::open_with_registry(
+        tmp.path().join("vault"),
+        resolver,
+        Box::new(InMemoryRegistryBackend::new()),
+    )
+    .unwrap();
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "ro-game".into(),
+            display_name: "RO Game".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault.set_active_rule("ro-game", simple_rule("ro-game")).unwrap();
+
+    let slot = game_dir.join("saves/slot.sav");
+    fs::write(&slot, b"v1-main").unwrap();
+    let s1 = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "ro-game".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "dev-real".into(),
+            note: Some("s1".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+
+    // Create alt branch while clean, switch to it using switch_branch_for_device -> should NOT emit duplicate PreRestore
+    vault.create_branch("ro-game", "alt", Some(&s1)).unwrap();
+    let count_before_switch = vault.list_snapshots("ro-game", Some("main"), 50).unwrap().len();
+    let sw = vault
+        .switch_branch_for_device("ro-game", "alt", "dev-real")
+        .unwrap();
+    assert_eq!(
+        sw.pre_restore_snapshot_id, s1,
+        "clean switch_branch should reuse current head instead of creating a duplicate PreRestore snapshot"
+    );
+    assert_eq!(
+        vault.list_snapshots("ro-game", Some("main"), 50).unwrap().len(),
+        count_before_switch
+    );
+
+    // Modify save on alt branch and set read-only flag on disk -> restore s1 MUST clear readonly & overwrite!
+    fs::write(&slot, b"v2-readonly-dirty").unwrap();
+    let mut perms = fs::metadata(&slot).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&slot, perms).unwrap();
+
+    let restored = vault
+        .restore_snapshot_for_device("ro-game", &s1, "dev-real")
+        .unwrap();
+    assert_eq!(fs::read(&slot).unwrap(), b"v1-main");
+    let pre_manifest = vault
+        .get_snapshot_manifest(&restored.pre_restore_snapshot_id)
+        .unwrap();
+    assert_eq!(pre_manifest.device_id, "dev-real");
+
+    // Registry P1-9: RegValueKind::None round-trip & target: None cleanup
+    let reg = InMemoryRegistryBackend::new();
+    let reg_rule = RegistryScopeRule {
+        id: "r1".into(),
+        root: r"<hkcu>\Software\TestStudio\NoneGame".into(),
+        include_values: vec![],
+        exclude_values: vec![],
+        exclude_subkeys: vec![],
+    };
+    let tree = RegistryTree {
+        root_subkey: r"Software\TestStudio\NoneGame".into(),
+        keys: vec![RegistryKeyNode {
+            subkey_rel: String::new(),
+            values: vec![RegistryValueItem {
+                name: "Marker".into(),
+                value_type: RegValueKind::None,
+                raw_bytes: vec![0xDE, 0xAD],
+            }],
+        }],
+    };
+    reg.restore_subtree(r"Software\TestStudio\NoneGame", Some(&tree), &reg_rule)
+        .unwrap();
+    let captured = reg
+        .capture_subtree(r"Software\TestStudio\NoneGame", &reg_rule)
+        .unwrap()
+        .expect("captured tree");
+    assert_eq!(captured.keys[0].values[0].value_type, RegValueKind::None);
+    assert_eq!(captured.keys[0].values[0].raw_bytes, vec![0xDE, 0xAD]);
+
+    reg.restore_subtree(r"Software\TestStudio\NoneGame", None, &reg_rule)
+        .unwrap();
+    assert!(reg
+        .capture_subtree(r"Software\TestStudio\NoneGame", &reg_rule)
+        .unwrap()
+        .is_none());
+}

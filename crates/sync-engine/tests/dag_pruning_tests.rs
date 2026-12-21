@@ -314,3 +314,190 @@ async fn behind_with_dirty_workspace_does_not_advance_branch_tip_or_remote_ref()
         status_b.relation
     );
 }
+
+#[tokio::test]
+async fn split_into_independent_branch_converges_without_reconflict_loop_and_non_main_pull_keeps_workspace() {
+    use gamesaver_sync_engine::{
+        BodyExclusionProvider, ConflictResolutionChoice, VaultBodyExclusionProvider,
+    };
+
+    let storage: Arc<dyn RemoteStorage> =
+        Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+    let game_id = "wave2-sync-game";
+    let pc_a = TestMachine::new(game_id);
+    let pc_b = TestMachine::new(game_id);
+
+    let sync_a = SyncCoordinator::new(
+        "remote-mem",
+        pc_a.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "pc-a".into(),
+            device_name: "PC A".into(),
+        },
+    );
+    let sync_b = SyncCoordinator::new(
+        "remote-mem",
+        pc_b.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "pc-b".into(),
+            device_name: "PC B".into(),
+        },
+    );
+
+    // 1. Common ancestor S1 -> diverge on A & B -> B pulls ConflictPreserved
+    pc_a.commit(game_id, b"base-v1", SnapshotKind::Manual, "pc-a");
+    sync_a.sync_game_auto(game_id, "main").await.unwrap();
+    sync_b.sync_game_auto(game_id, "main").await.unwrap();
+
+    pc_a.commit(game_id, b"pc-a-progress", SnapshotKind::Exit, "pc-a");
+    sync_a.sync_game_auto(game_id, "main").await.unwrap();
+    pc_b.commit(game_id, b"pc-b-progress", SnapshotKind::Exit, "pc-b");
+
+    let div = sync_b.sync_game_auto(game_id, "main").await.unwrap();
+    let conflict_branch = match div.outcome {
+        SyncExecutionOutcome::ConflictPreserved {
+            conflict_branches, ..
+        } => conflict_branches[0].clone(),
+        other => panic!("expected ConflictPreserved, got {other:?}"),
+    };
+
+    // 2. P1-4: Resolve via SplitIntoIndependentBranch -> subsequent sync MUST be UpToDate (no infinite re-conflict loop!)
+    sync_b
+        .resolve_conflict(
+            game_id,
+            "main",
+            &conflict_branch,
+            ConflictResolutionChoice::SplitIntoIndependentBranch {
+                new_branch_name: "alt-from-a".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let after = sync_b.sync_game_auto(game_id, "main").await.unwrap();
+    assert!(
+        matches!(after.outcome, SyncExecutionOutcome::UpToDate),
+        "next sync after SplitIntoIndependentBranch must converge as UpToDate, got {:?}",
+        after.outcome
+    );
+    assert_eq!(
+        fs::read(pc_b.game_root.join("saves/slot1.sav")).unwrap(),
+        b"pc-b-progress",
+        "local main workspace content must remain intact"
+    );
+    assert!(pc_b
+        .vault
+        .list_branches(game_id)
+        .unwrap()
+        .iter()
+        .any(|b| b.branch_name == "alt-from-a" && !b.is_conflict));
+
+    // 3. P1-6: Switch PC B to alt-from-a, PC A pushes main -> PC B pulls main => workspace_updated == false
+    pc_b.vault.switch_branch(game_id, "alt-from-a").unwrap();
+    assert_eq!(
+        fs::read(pc_b.game_root.join("saves/slot1.sav")).unwrap(),
+        b"pc-a-progress"
+    );
+    sync_a.sync_game_auto(game_id, "main").await.unwrap();
+    pc_a.commit(game_id, b"pc-a-newer-main", SnapshotKind::Exit, "pc-a");
+    sync_a.sync_game_auto(game_id, "main").await.unwrap();
+
+    let non_active = sync_b.sync_game_auto(game_id, "main").await.unwrap();
+    assert!(
+        matches!(
+            non_active.outcome,
+            SyncExecutionOutcome::PulledFastForward {
+                workspace_updated: false,
+                ..
+            }
+        ),
+        "pulling non-active branch main while active_branch == alt-from-a must report workspace_updated=false, got {:?}",
+        non_active.outcome
+    );
+    assert_eq!(
+        fs::read(pc_b.game_root.join("saves/slot1.sav")).unwrap(),
+        b"pc-a-progress",
+        "active branch workspace must not be clobbered by non-active branch pull"
+    );
+
+    // 4. P1-11: list_remote_catalog preserves rule_yaml from older device when newer device has no rule
+    let pc_c = TestMachine::new("catalog-only-game");
+    sync_a.publish_device_catalog().await.unwrap();
+    // Register game_id on pc_c WITHOUT an active rule and publish catalog later
+    pc_c.vault
+        .register_game(RegisterGameRequest {
+            game_id: game_id.into(),
+            display_name: "Test Game".into(),
+            install_root: pc_c.game_root.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Steam,
+            platform_app_id: Some("1001".into()),
+        })
+        .unwrap();
+    let sync_c = SyncCoordinator::new(
+        "remote-mem",
+        pc_c.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "pc-c".into(),
+            device_name: "PC C".into(),
+        },
+    );
+    sync_c.publish_device_catalog().await.unwrap();
+    let catalog = sync_c.list_remote_catalog().await.unwrap();
+    let entry = catalog
+        .iter()
+        .find(|e| e.game_id == game_id)
+        .expect("game in catalog");
+    assert!(
+        entry.rule_yaml.is_some(),
+        "newer rule-less device catalog entry must not erase existing rule_yaml"
+    );
+
+    // 5. P1-7: VaultBodyExclusionProvider handles bare relative roots and precise IncludeGlobs
+    pc_a.vault
+        .set_active_rule(
+            game_id,
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: game_id.into(),
+                source: RuleSource::UserManual,
+                confidence: 100,
+                steam_id_format: None,
+                scopes: vec![
+                    ScopeRule::File(FileScopeRule {
+                        id: "inc-sub".into(),
+                        root: "<gameRoot>/data".into(),
+                        policy: FileScopePolicy::IncludeGlobs,
+                        include: vec!["*.sav".into()],
+                        exclude: vec![],
+                        max_file_bytes: 64 * 1024 * 1024,
+                        max_file_count: 1000,
+                    }),
+                    ScopeRule::File(FileScopeRule {
+                        id: "bare-rel".into(),
+                        root: "GameSave".into(),
+                        policy: FileScopePolicy::WholeSubtree,
+                        include: vec![],
+                        exclude: vec![],
+                        max_file_bytes: 64 * 1024 * 1024,
+                        max_file_count: 1000,
+                    }),
+                ],
+                notes: vec![],
+            },
+        )
+        .unwrap();
+    let provider = VaultBodyExclusionProvider::new(pc_a.vault.clone());
+    let globs = provider.protected_relative_exclusions(game_id).unwrap();
+    assert!(globs.contains(&"data/*.sav".to_string()));
+    assert!(!globs.contains(&"data/**".to_string()));
+    assert!(globs.contains(&"GameSave/**".to_string()));
+}

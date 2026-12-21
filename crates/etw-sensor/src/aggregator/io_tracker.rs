@@ -1,9 +1,11 @@
 use super::process_filter::{is_obvious_sensor_noise, normalize_dos_lower, path_is_under};
-use super::{ActiveSessionState, OpenFileState, TelemetryAggregator};
+use super::{ActiveSessionState, OpenFileState, TelemetryAggregator, MAX_EVENTS_PER_IPC_BATCH};
 use gamesaver_ipc_proto::{
     DaemonToAgent, FileSemanticOp, GapReason, NormalizedFileEvent, NormalizedRegistryEvent,
     SessionCaptureMode,
 };
+
+const MAX_RECENT_WRITTEN_PATHS: usize = 8_192;
 
 impl TelemetryAggregator {
     pub(super) fn finalize_closed_file(
@@ -52,6 +54,9 @@ impl TelemetryAggregator {
         }
 
         let dos_lower = normalize_dos_lower(&st.dos_path);
+        if self.recent_written_paths.len() >= MAX_RECENT_WRITTEN_PATHS {
+            self.recent_written_paths.clear();
+        }
         self.recent_written_paths
             .insert((pid, dos_lower), (ts_ms, st.write_bytes, st.was_read_before_write));
 
@@ -153,19 +158,25 @@ impl TelemetryAggregator {
             self.buffered_event_count = self
                 .buffered_event_count
                 .saturating_sub(sess.pending_files.len());
-            out.push(DaemonToAgent::FileActivityBatch {
-                session_id: sess.session_id.clone(),
-                events: std::mem::take(&mut sess.pending_files),
-            });
+            let all_files = std::mem::take(&mut sess.pending_files);
+            for chunk in all_files.chunks(MAX_EVENTS_PER_IPC_BATCH) {
+                out.push(DaemonToAgent::FileActivityBatch {
+                    session_id: sess.session_id.clone(),
+                    events: chunk.to_vec(),
+                });
+            }
         }
         if !sess.pending_regs.is_empty() {
             self.buffered_event_count = self
                 .buffered_event_count
                 .saturating_sub(sess.pending_regs.len());
-            out.push(DaemonToAgent::RegistryActivityBatch {
-                session_id: sess.session_id.clone(),
-                events: std::mem::take(&mut sess.pending_regs),
-            });
+            let all_regs = std::mem::take(&mut sess.pending_regs);
+            for chunk in all_regs.chunks(MAX_EVENTS_PER_IPC_BATCH) {
+                out.push(DaemonToAgent::RegistryActivityBatch {
+                    session_id: sess.session_id.clone(),
+                    events: chunk.to_vec(),
+                });
+            }
         }
     }
 }

@@ -6,8 +6,8 @@ use gamesaver_rule_engine::{DefaultPathResolver, PathResolver, RecognitionEngine
 use gamesaver_save_vault::{RetentionPolicy, SyncRemoteRecord, Vault};
 use gamesaver_session_runtime::{ExitRetryConfig, HotSnapshotConfig, SessionOrchestrator};
 use gamesaver_sync_engine::{
-    BaiduAdapterConfig, BaiduNetdiskStorage, CancelFlag, DeviceIdentity, OpenDalDriverConfig,
-    OpenDalStorage, PayloadCodec, PlainCodec, RemoteStorage,
+    init_or_open_remote_repo, BaiduAdapterConfig, BaiduNetdiskStorage, CancelFlag, DeviceIdentity,
+    KdfParams, OpenDalDriverConfig, OpenDalStorage, PayloadCodec, PlainCodec, RemoteStorage,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -94,6 +94,7 @@ pub struct ActiveRemoteClient {
     pub storage: Arc<dyn RemoteStorage>,
     pub codec: Arc<dyn PayloadCodec>,
     pub e2e_unlocked: bool,
+    pub repo_verified: bool,
 }
 
 /// 本体传输运行时控制中心：维护持久化暂存状态库、单游戏防重入互斥锁与协作取消令牌。
@@ -169,6 +170,7 @@ pub struct DesktopAppState {
     pub daemon_tx: Mutex<Option<Sender<DaemonBridgeCommand>>>,
     pub active_remotes: Mutex<HashMap<String, ActiveRemoteClient>>,
     pub body_transfers: BodyTransferRuntime,
+    game_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DesktopAppState {
@@ -237,6 +239,7 @@ impl DesktopAppState {
             daemon_tx: Mutex::new(None),
             active_remotes: Mutex::new(HashMap::new()),
             body_transfers,
+            game_op_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -275,8 +278,21 @@ impl DesktopAppState {
             .map_err(|e| AppErrorPayload::internal(e.to_string()))?;
         fs::write(self.data_root.join("settings.json"), json)
             .map_err(|e| AppErrorPayload::internal(e.to_string()))?;
-        let mut guard = self.settings.lock().unwrap();
-        *guard = updated.clone();
+        {
+            let mut guard = self.settings.lock().unwrap();
+            *guard = updated.clone();
+        }
+        if let Ok(mut orch) = self.orchestrator.lock() {
+            orch.update_runtime_config(
+                HotSnapshotConfig {
+                    enabled: updated.hot_snapshot_enabled,
+                    cooldown_ms: (updated.hot_snapshot_cooldown_sec * 1000) as i64,
+                    ..HotSnapshotConfig::default()
+                },
+                updated.retention_policy.clone(),
+                updated.device_id.clone(),
+            );
+        }
         Ok(updated)
     }
 
@@ -372,9 +388,64 @@ impl DesktopAppState {
                 storage: storage.clone(),
                 codec: codec.clone(),
                 e2e_unlocked: true,
+                repo_verified: false,
             },
         );
         Ok((storage, codec))
+    }
+
+    /// 校验或初始化明文远端的 `repo.json` 标记，杜绝将明文数据混写进已启用端到端加密的云端仓库。
+    pub async fn ensure_plain_remote_verified(
+        &self,
+        remote_id: &str,
+    ) -> Result<RemoteClientPair, AppErrorPayload> {
+        let (storage, codec) = self.get_or_open_plain_remote(remote_id)?;
+        let already_verified = self
+            .active_remotes
+            .lock()
+            .unwrap()
+            .get(remote_id)
+            .map(|c| c.repo_verified)
+            .unwrap_or(false);
+        if !already_verified && !codec.is_encrypted() {
+            init_or_open_remote_repo(storage.as_ref(), None, KdfParams::production_default())
+                .await?;
+            if let Some(c) = self.active_remotes.lock().unwrap().get_mut(remote_id) {
+                c.repo_verified = true;
+            }
+        }
+        Ok((storage, codec))
+    }
+
+    /// 获取按 `game_id` 维度的全局操作互斥锁（串行化同步、恢复、切分支、本体重装与卸载）。
+    pub fn game_op_mutex(&self, game_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.game_op_locks
+            .lock()
+            .unwrap()
+            .entry(game_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn lock_game_op_async(&self, game_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.game_op_mutex(game_id).lock_owned().await
+    }
+
+    pub fn try_lock_game_op(
+        &self,
+        game_id: &str,
+        op_label: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppErrorPayload> {
+        self.game_op_mutex(game_id)
+            .try_lock_owned()
+            .map_err(|_| {
+                AppErrorPayload::new(
+                    "GAME_BUSY",
+                    format!("游戏 `{game_id}` 正在执行同步、恢复或本体安装，暂无法执行{op_label}，请稍候"),
+                    true,
+                    None,
+                )
+            })
     }
 }
 

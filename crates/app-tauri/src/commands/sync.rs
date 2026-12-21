@@ -181,6 +181,7 @@ pub async fn sync_unlock_e2e(
             storage,
             codec: handle.codec,
             e2e_unlocked: true,
+            repo_verified: true,
         },
     );
     Ok(UnlockE2eResult {
@@ -196,7 +197,7 @@ pub async fn sync_inspect_game(
     game_id: String,
     branch: String,
 ) -> Result<SyncStatusReport, AppErrorPayload> {
-    let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let (storage, codec) = state.ensure_plain_remote_verified(&remote_id).await?;
     let coord = SyncCoordinator::new(
         remote_id,
         state.vault.clone(),
@@ -216,6 +217,7 @@ pub async fn run_game_sync_inner(
     branch: &str,
     auto_triggered: bool,
 ) -> Result<SyncExecutionReport, AppErrorPayload> {
+    let _game_lock = state.lock_game_op_async(game_id).await;
     let transfer_id = uuid::Uuid::new_v4().to_string();
     let game_name = state
         .vault
@@ -246,7 +248,7 @@ pub async fn run_game_sync_inner(
         );
     }
 
-    let (storage, codec) = match state.get_or_open_plain_remote(remote_id) {
+    let (storage, codec) = match state.ensure_plain_remote_verified(remote_id).await {
         Ok(pair) => pair,
         Err(err) => {
             if let Some(a) = app {
@@ -533,7 +535,8 @@ pub async fn sync_resolve_conflict(
     conflict_branch: String,
     choice: ConflictResolutionChoice,
 ) -> Result<ConflictResolutionResult, AppErrorPayload> {
-    let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let _game_lock = state.lock_game_op_async(&game_id).await;
+    let (storage, codec) = state.ensure_plain_remote_verified(&remote_id).await?;
     let coord = SyncCoordinator::new(
         remote_id.clone(),
         state.vault.clone(),

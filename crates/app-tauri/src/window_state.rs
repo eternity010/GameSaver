@@ -60,16 +60,48 @@ pub fn persist_placement(data_dir: &Path, placement: &SavedPlacement) -> Result<
     Ok(())
 }
 
+/// 将恢复的窗口矩形钳位到目标显示器可见工作区内，防止拔掉副屏或分辨率切换后标题栏漂出屏幕上方无法拖回。
+pub fn clamp_placement_to_work_area(
+    saved: &SavedPlacement,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+) -> SavedPlacement {
+    let work_w = (work_right - work_left).max(320);
+    let work_h = (work_bottom - work_top).max(240);
+    let w = (saved.right - saved.left).clamp(100, work_w);
+    let h = (saved.bottom - saved.top).clamp(100, work_h);
+
+    let min_left = work_left - (w - 160).max(0);
+    let max_left = (work_right - 160).max(work_left);
+    let left = saved.left.clamp(min_left, max_left);
+    // 标题栏顶部严禁漂出工作区上方，且底部至少保留标题栏高度在可见区域内
+    let max_top = (work_bottom - 80).max(work_top);
+    let top = saved.top.clamp(work_top, max_top);
+
+    SavedPlacement {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+        maximized: saved.maximized,
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
-    use super::{load_placement, persist_placement, SavedPlacement};
+    use super::{clamp_placement_to_work_area, load_placement, persist_placement, SavedPlacement};
     use std::mem::size_of;
     use std::path::Path;
     use tauri::WebviewWindow;
     use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowPlacement, SetWindowPlacement, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
-        WINDOWPLACEMENT,
+        GetWindowPlacement, SetWindowPlacement, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+        SW_SHOWNORMAL, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     };
 
     pub(super) fn new_placement() -> WINDOWPLACEMENT {
@@ -81,12 +113,15 @@ mod win32 {
 
     pub(super) fn from_native(placement: WINDOWPLACEMENT) -> SavedPlacement {
         let bounds = placement.rcNormalPosition;
+        let maximized = placement.showCmd == SW_SHOWMAXIMIZED as u32
+            || (placement.showCmd == SW_SHOWMINIMIZED as u32
+                && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
         SavedPlacement {
             left: bounds.left,
             top: bounds.top,
             right: bounds.right,
             bottom: bounds.bottom,
-            maximized: placement.showCmd == SW_SHOWMAXIMIZED as u32,
+            maximized,
         }
     }
 
@@ -130,8 +165,27 @@ mod win32 {
         let Some(saved) = load_placement(data_dir)? else {
             return Ok(false);
         };
+        let raw_rect = RECT {
+            left: saved.left,
+            top: saved.top,
+            right: saved.right,
+            bottom: saved.bottom,
+        };
+        let clamped = unsafe {
+            let hmon = MonitorFromRect(&raw_rect, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..std::mem::zeroed()
+            };
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut info) != 0 {
+                let w = info.rcWork;
+                clamp_placement_to_work_area(&saved, w.left, w.top, w.right, w.bottom)
+            } else {
+                saved
+            }
+        };
         let hwnd = window_handle(window)?;
-        apply_saved_placement(&saved, |placement| {
+        apply_saved_placement(&clamped, |placement| {
             if unsafe { SetWindowPlacement(hwnd, placement) } == 0 {
                 return Err(format!(
                     "恢复主窗口位置失败：{}",
@@ -265,5 +319,32 @@ mod tests {
             .unwrap();
             assert_eq!(cmds, [SW_HIDE as u32, show_cmd as u32]);
         }
+
+        // P1-17: Closing while minimized from maximized preserves WPF_RESTORETOMAXIMIZED
+        use windows_sys::Win32::UI::WindowsAndMessaging::WPF_RESTORETOMAXIMIZED;
+        let mut min_from_max = win32::new_placement();
+        min_from_max.showCmd = SW_SHOWMINIMIZED as u32;
+        min_from_max.flags = WPF_RESTORETOMAXIMIZED;
+        min_from_max.rcNormalPosition = RECT {
+            left: 100,
+            top: 100,
+            right: 1380,
+            bottom: 920,
+        };
+        assert!(win32::from_native(min_from_max).maximized);
+
+        // P1-17: Off-screen placement from unplugged monitor gets clamped into visible work area
+        let offscreen = SavedPlacement {
+            left: -3000,
+            top: -500,
+            right: -1800,
+            bottom: 200,
+            maximized: false,
+        };
+        let clamped = clamp_placement_to_work_area(&offscreen, 0, 0, 1920, 1040);
+        assert!(clamped.top >= 0 && clamped.top <= 1040 - 80);
+        assert!(clamped.right > 0 && clamped.left < 1920);
+        assert_eq!(clamped.right - clamped.left, 1200);
+        assert_eq!(clamped.bottom - clamped.top, 700);
     }
 }

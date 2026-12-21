@@ -165,7 +165,7 @@ impl Vault {
         Ok(visited)
     }
 
-    /// 收集近期若干祖先快照 ID（供填充远端 `.ref` 加速首轮 DAG 判定）
+    /// 收集近期若干祖先快照 ID（沿 `parent_id` 与 `second_parent_id` 广度遍历，供远端 `.ref` 加速首轮 DAG 判定）
     pub fn recent_ancestors(
         &self,
         snapshot_id: &str,
@@ -173,24 +173,30 @@ impl Vault {
     ) -> Result<Vec<String>, VaultError> {
         let conn = self.conn.lock().unwrap();
         let mut out = Vec::new();
-        let mut curr = Some(snapshot_id.to_string());
-        while let Some(id) = curr {
+        let mut seen = HashSet::new();
+        let mut queue = std::collections::VecDeque::from([snapshot_id.to_string()]);
+        seen.insert(snapshot_id.to_string());
+        while let Some(id) = queue.pop_front() {
             if out.len() >= max_count {
                 break;
             }
-            let parent: Option<Option<String>> = conn
+            let parents: Option<(Option<String>, Option<String>)> = conn
                 .query_row(
-                    "SELECT parent_id FROM snapshots WHERE snapshot_id = ?1",
+                    "SELECT parent_id, second_parent_id FROM snapshots WHERE snapshot_id = ?1",
                     params![id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            match parent.flatten() {
-                Some(p) => {
-                    out.push(p.clone());
-                    curr = Some(p);
+            if let Some((p1, p2)) = parents {
+                for p in [p1, p2].into_iter().flatten() {
+                    if out.len() >= max_count {
+                        break;
+                    }
+                    if seen.insert(p.clone()) {
+                        out.push(p.clone());
+                        queue.push_back(p);
+                    }
                 }
-                None => break,
             }
         }
         Ok(out)

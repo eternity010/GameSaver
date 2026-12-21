@@ -10,8 +10,8 @@ pub use lock_check::{
     LockingProcessInfo,
 };
 pub use orchestrator::{
-    ActiveSessionView, ExitRetryConfig, HotSnapshotConfig, LaunchOptions, LaunchOutcome,
-    SessionNotification, SessionOrchestrator,
+    ActiveSessionView, ExitRetryConfig, ExitedSessionTask, HotSnapshotConfig, LaunchOptions,
+    LaunchOutcome, SessionNotification, SessionOrchestrator,
 };
 #[cfg(windows)]
 pub use pipe_client::DaemonPipeClient;

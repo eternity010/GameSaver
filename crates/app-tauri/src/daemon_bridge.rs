@@ -206,22 +206,16 @@ pub fn spawn_daemon_bridge(app: AppHandle, cmd_rx: Receiver<DaemonBridgeCommand>
 
                 let (mut reader, mut writer) = client.into_split();
 
-                // 连接成功后立即下发当前全量 Watchlist，并对账重连期间可能已退出的孤儿会话
+                // 连接成功后立即下发当前全量 Watchlist、无锁对账断线期间已退出会话、并为仍存活会话补发 AttachGameSession
                 {
                     let state = app.state::<DesktopAppState>();
-                    let (entries, reconciled) = {
+                    let (entries, dead_tasks, reattach_cmds) = {
                         let mut orch = state.orchestrator.lock().unwrap();
                         let entries = orch.build_watchlist().unwrap_or_default();
-                        let reconciled =
-                            orch.reconcile_dead_sessions(now_unix_ms(), is_process_alive);
-                        (entries, reconciled)
+                        let dead_tasks = orch.take_dead_sessions(is_process_alive);
+                        let reattach_cmds = orch.build_reattach_commands(is_process_alive);
+                        (entries, dead_tasks, reattach_cmds)
                     };
-                    for (sid, gid, res) in reconciled {
-                        match res {
-                            Ok(notifs) => emit_notifications(&app, notifs),
-                            Err(err) => emit_session_exit_error(&app, sid, gid, err.to_string()),
-                        }
-                    }
                     watchlist_rev += 1;
                     let _ = write_frame(
                         &mut writer,
@@ -230,6 +224,20 @@ pub fn spawn_daemon_bridge(app: AppHandle, cmd_rx: Receiver<DaemonBridgeCommand>
                             entries,
                         },
                     );
+                    for attach in reattach_cmds {
+                        let _ = write_frame(&mut writer, &attach);
+                    }
+                    for task in dead_tasks {
+                        let sid = task.session_id().to_string();
+                        let gid = task.game_id().to_string();
+                        match gamesaver_session_runtime::SessionOrchestrator::finalize_exited_session_detached(
+                            task,
+                            now_unix_ms(),
+                        ) {
+                            Ok(notifs) => emit_notifications(&app, notifs),
+                            Err(err) => emit_session_exit_error(&app, sid, gid, err.to_string()),
+                        }
+                    }
                 }
 
                 // 专用读线程，防止重叠管道读阻塞心跳、热快照滴答与控制指令发送
@@ -257,33 +265,49 @@ pub fn spawn_daemon_bridge(app: AppHandle, cmd_rx: Receiver<DaemonBridgeCommand>
                                 current_status.rss_bytes = rss_bytes;
                                 update_status(&app, current_status.clone());
                             }
+                            Ok(DaemonToAgent::GameSessionExited {
+                                session_id,
+                                game_id,
+                                ended_at_ms,
+                                ..
+                            }) => {
+                                // 先在极短锁窗口摘出退出任务，释放 orchestrator 锁后再执行最多 15s 的退避重试与 GC
+                                let state = app.state::<DesktopAppState>();
+                                let detached = state
+                                    .orchestrator
+                                    .lock()
+                                    .unwrap()
+                                    .take_exited_session(&session_id);
+                                if let Some(task) = detached {
+                                    let app_bg = app.clone();
+                                    std::thread::Builder::new()
+                                        .name(format!("exit-finalize-{}", &session_id[..session_id.len().min(8)]))
+                                        .spawn(move || {
+                                            match gamesaver_session_runtime::SessionOrchestrator::finalize_exited_session_detached(
+                                                task,
+                                                ended_at_ms,
+                                            ) {
+                                                Ok(notifs) => emit_notifications(&app_bg, notifs),
+                                                Err(err) => emit_session_exit_error(
+                                                    &app_bg,
+                                                    session_id,
+                                                    game_id,
+                                                    err.to_string(),
+                                                ),
+                                            }
+                                        })
+                                        .ok();
+                                }
+                            }
                             Ok(ev) => {
-                                let exited_ctx = match &ev {
-                                    DaemonToAgent::GameSessionExited {
-                                        session_id,
-                                        game_id,
-                                        ..
-                                    } => Some((session_id.clone(), game_id.clone())),
-                                    _ => None,
-                                };
                                 let state = app.state::<DesktopAppState>();
                                 let res = state
                                     .orchestrator
                                     .lock()
                                     .unwrap()
                                     .handle_daemon_event(ev, now_unix_ms());
-                                match res {
-                                    Ok(notifs) => emit_notifications(&app, notifs),
-                                    Err(err) => {
-                                        if let Some((sid, gid)) = exited_ctx {
-                                            emit_session_exit_error(
-                                                &app,
-                                                sid,
-                                                gid,
-                                                err.to_string(),
-                                            );
-                                        }
-                                    }
+                                if let Ok(notifs) = res {
+                                    emit_notifications(&app, notifs);
                                 }
                             }
                             Err(mpsc::TryRecvError::Empty) => break,

@@ -437,11 +437,11 @@ pub(super) fn collect_scope_files(
             }
         }
         FileScopePolicy::IncludeGlobs | FileScopePolicy::WholeSubtree => {
-            for entry in WalkDir::new(root)
-                .follow_links(false)
-                .into_iter()
-                .flatten()
-            {
+            let mut walk = WalkDir::new(root).follow_links(false);
+            if let Some(depth) = matcher.max_walk_depth() {
+                walk = walk.max_depth(depth);
+            }
+            for entry in walk.into_iter().flatten() {
                 if !entry.file_type().is_file() {
                     continue;
                 }

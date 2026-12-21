@@ -218,10 +218,25 @@ impl DefaultPathResolver {
         if let Some(id) = game_steam_id_override.filter(|s| !s.trim().is_empty()) {
             return Some(id.trim().to_string());
         }
-        // 如果父目录已存在且其中有唯一数字子目录，优先匹配本机真实存在的账号目录（如模拟层目录）
+        // 如果父目录已存在且其中有唯一合法 Steam 数字子目录，优先匹配本机真实存在的账号目录；
+        // 若存在多个真实 Steam 账号目录且无 primary ID，绝不退化到破解模拟器 ID，避免串号或建空目录。
         if let Some(dir) = parent_dir {
-            if let Some(existing) = detect_single_numeric_subdir(dir) {
-                return Some(existing);
+            let numeric_dirs = list_numeric_steam_subdirs(dir);
+            if numeric_dirs.len() == 1 {
+                return numeric_dirs.into_iter().next();
+            }
+            if numeric_dirs.len() > 1 {
+                if let Some(id) = self.context.steam_ids.primary_steam64_id.as_ref().filter(|id| {
+                    prefer_steam64 && numeric_dirs.iter().any(|d| d == *id)
+                }) {
+                    return Some(id.clone());
+                }
+                if let Some(id) = self.context.steam_ids.primary_steam3_id.as_ref().filter(|id| {
+                    numeric_dirs.iter().any(|d| d == *id)
+                }) {
+                    return Some(id.clone());
+                }
+                return None;
             }
         }
         if prefer_steam64 {
@@ -686,20 +701,28 @@ fn is_safe_single_segment(seg: &str) -> bool {
 }
 
 fn is_numeric_steam_id(seg: &str) -> bool {
-    !seg.is_empty() && seg.len() <= 20 && seg.bytes().all(|b| b.is_ascii_digit())
+    (5..=20).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn detect_single_numeric_subdir(parent: &Path) -> Option<String> {
-    let entries = std::fs::read_dir(parent).ok()?;
+fn list_numeric_steam_subdirs(parent: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
     let mut numeric = Vec::new();
     for entry in entries.flatten() {
         if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_numeric_steam_id(&name) && name != "0" {
+            if is_numeric_steam_id(&name) {
                 numeric.push(name);
             }
         }
     }
+    numeric.sort();
+    numeric
+}
+
+fn detect_single_numeric_subdir(parent: &Path) -> Option<String> {
+    let numeric = list_numeric_steam_subdirs(parent);
     if numeric.len() == 1 {
         numeric.into_iter().next()
     } else {

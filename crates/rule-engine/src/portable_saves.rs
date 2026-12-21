@@ -21,14 +21,18 @@ const PRIMARY_RELATIVE_SAVE_DIRS: &[&str] = &[
     "savegames",
     "steamdata",
     "steam_data",
+];
+
+/// 次级通用目录名（含泛名 `userdata`/`profiles`）：仅在目录内直接检出强存档文件且无二进制/引擎资源时才纳入保护
+const SECONDARY_RELATIVE_SAVE_DIRS: &[&str] = &[
+    "system",
+    "user",
+    "local",
     "userdata",
     "user_data",
     "profiles",
     "profile",
 ];
-
-/// 次级通用目录名：仅在目录内直接检出强存档文件且无二进制/引擎资源时才纳入保护
-const SECONDARY_RELATIVE_SAVE_DIRS: &[&str] = &["system", "user", "local"];
 
 /// 明确属于游戏存档而非资源/日志的扩展名（用于根级文件与次级目录精准判定）
 const UNAMBIGUOUS_SAVE_EXTS: &[&str] = &[

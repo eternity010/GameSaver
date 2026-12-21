@@ -32,7 +32,19 @@ pub fn library_discard_cover_capture(capture_id: String) -> Result<(), AppErrorP
     Ok(())
 }
 
-/// 直接抓取当前显示器画面供应用内 16:9 裁剪器框选（无需外部工具，自动隐藏片刻并无条件恢复主窗口）
+struct WindowRevealGuard(Option<tauri::WebviewWindow>);
+
+impl Drop for WindowRevealGuard {
+    fn drop(&mut self) {
+        if let Some(win) = self.0.take() {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+/// 直接抓取当前显示器画面供应用内 16:9 裁剪器框选（无需外部工具，自动隐藏片刻并借助 RAII 无条件恢复主窗口）
 #[tauri::command]
 pub async fn library_capture_screen_frame(
     app: AppHandle,
@@ -48,20 +60,12 @@ pub async fn library_capture_screen_frame(
     if let Some(win) = &main_win {
         let _ = win.hide();
     }
+    let _reveal_guard = WindowRevealGuard(main_win);
 
     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-    let captured =
-        tokio::task::spawn_blocking(move || gdi::capture_monitor_screen_png(anchor_hwnd))
-            .await
-            .map_err(|e| AppErrorPayload::internal(e.to_string()))?;
-
-    if let Some(win) = &main_win {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
-
-    captured
+    tokio::task::spawn_blocking(move || gdi::capture_monitor_screen_png(anchor_hwnd))
+        .await
+        .map_err(|e| AppErrorPayload::internal(e.to_string()))?
 }
 
 #[tauri::command]

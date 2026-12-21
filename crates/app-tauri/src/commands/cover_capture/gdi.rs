@@ -156,11 +156,32 @@ pub(crate) fn capture_screen_rect_png(
     })
 }
 
-/// 精准截取指定窗口（例如正在运行的前台游戏窗口）的屏幕矩形
+/// 精准截取指定窗口（例如正在运行的前台游戏窗口）的可见屏幕矩形：
+/// 优先使用 DWM `DWMWA_EXTENDED_FRAME_BOUNDS` 剔除 Windows 10/11 不可见阴影边框，并提前拦截最小化窗口。
 #[cfg(windows)]
 pub(crate) fn capture_hwnd_png(hwnd_raw: isize) -> Result<CapturedScreenFrame, AppErrorPayload> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
     use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+
+    let hwnd = hwnd_raw as HWND;
+    if unsafe { IsIconic(hwnd) } != 0 {
+        return Err(AppErrorPayload::validation(
+            "目标窗口当前处于最小化状态，请先还原游戏窗口再按快捷键截屏",
+        ));
+    }
 
     let mut rect = RECT {
         left: 0,
@@ -168,7 +189,17 @@ pub(crate) fn capture_hwnd_png(hwnd_raw: isize) -> Result<CapturedScreenFrame, A
         right: 0,
         bottom: 0,
     };
-    if unsafe { GetWindowRect(hwnd_raw as HWND, &mut rect) } == 0 {
+    let dwm_hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if (dwm_hr != 0 || rect.right <= rect.left || rect.bottom <= rect.top)
+        && unsafe { GetWindowRect(hwnd, &mut rect) } == 0
+    {
         return Err(AppErrorPayload::validation("无法读取前景窗口范围"));
     }
     capture_screen_rect_png(

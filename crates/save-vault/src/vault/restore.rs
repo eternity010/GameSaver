@@ -20,6 +20,15 @@ impl Vault {
         game_id: &str,
         target_branch: &str,
     ) -> Result<RestoreReport, VaultError> {
+        self.switch_branch_for_device(game_id, target_branch, "local")
+    }
+
+    pub fn switch_branch_for_device(
+        &self,
+        game_id: &str,
+        target_branch: &str,
+        device_id: &str,
+    ) -> Result<RestoreReport, VaultError> {
         let tip_id: String = {
             let conn = self.conn.lock().unwrap();
             conn.query_row(
@@ -33,7 +42,7 @@ impl Vault {
                 branch: target_branch.to_string(),
             })?
         };
-        self.restore_internal(game_id, &tip_id, Some(target_branch), "switch_branch")
+        self.restore_internal(game_id, &tip_id, Some(target_branch), "switch_branch", device_id)
     }
 
     pub fn restore_snapshot(
@@ -41,7 +50,16 @@ impl Vault {
         game_id: &str,
         snapshot_id: &str,
     ) -> Result<RestoreReport, VaultError> {
-        self.restore_internal(game_id, snapshot_id, None, "restore")
+        self.restore_snapshot_for_device(game_id, snapshot_id, "local")
+    }
+
+    pub fn restore_snapshot_for_device(
+        &self,
+        game_id: &str,
+        snapshot_id: &str,
+        device_id: &str,
+    ) -> Result<RestoreReport, VaultError> {
+        self.restore_internal(game_id, snapshot_id, None, "restore", device_id)
     }
 
     /// 严格 7 步原子恢复与异常回滚协议
@@ -51,6 +69,7 @@ impl Vault {
         target_snapshot_id: &str,
         switch_to_branch: Option<&str>,
         op_kind: &str,
+        device_id: &str,
     ) -> Result<RestoreReport, VaultError> {
         let game = self.get_game(game_id)?;
         let rule = self.get_active_rule(game_id)?;
@@ -59,22 +78,26 @@ impl Vault {
             return Err(VaultError::SnapshotNotFound(target_snapshot_id.to_string()));
         }
 
-        // Step 2: 强制写前保护（切换分支时将 pre_restore 保存为原分支最新 tip，防止切回来丢失进度）
+        // Step 2: 写前保护（切分支时若工作区相对原分支 head 无改动，复用当前 head 避免打重复快照）
         let advance_old_branch = switch_to_branch.is_some();
-        let pre_summary = self
-            .commit_snapshot_internal(
-                CommitSnapshotRequest {
-                    game_id: game_id.to_string(),
-                    kind: SnapshotKind::PreRestore,
-                    device_id: "local".to_string(),
-                    note: Some(format!("pre_{op_kind} before {target_snapshot_id}")),
-                    skip_if_unchanged: false,
-                    pinned: false,
-                },
-                advance_old_branch,
-            )?
-            .expect("skip_if_unchanged=false always yields summary");
-        let pre_restore_id = pre_summary.snapshot_id.clone();
+        let skip_unchanged = advance_old_branch && game.head_snapshot_id.is_some();
+        let pre_restore_id = match self.commit_snapshot_internal(
+            CommitSnapshotRequest {
+                game_id: game_id.to_string(),
+                kind: SnapshotKind::PreRestore,
+                device_id: device_id.to_string(),
+                note: Some(format!("pre_{op_kind} before {target_snapshot_id}")),
+                skip_if_unchanged: skip_unchanged,
+                pinned: false,
+            },
+            advance_old_branch,
+        )? {
+            Some(summary) => summary.snapshot_id,
+            None => game
+                .head_snapshot_id
+                .clone()
+                .expect("skip_unchanged only enabled when head_snapshot_id is Some"),
+        };
         let pre_manifest = self.get_snapshot_manifest(&pre_restore_id)?;
 
         // Step 3: 预解压并全量 BLAKE3 校验到 staging/<op_id>/（此步失败零污染工作区）
@@ -186,19 +209,53 @@ impl Vault {
         })
     }
 
-    /// 启动崩溃恢复：清扫未完成的 `pending_operations` 与残余 `staging/` 临时目录
+    /// 启动崩溃恢复：对未完成的 `pending_operations` 尝试按 `pre_snapshot_id` 自动回滚工作区，
+    /// 再清扫写前日志与残余 `staging/` 临时目录。
     pub fn recover_incomplete_operations(&self) -> Result<Vec<String>, VaultError> {
         let mut cleaned = Vec::new();
-        let rows: Vec<(String, String)> = {
+        let rows: Vec<(String, String, String, String, String)> = {
             let conn = self.conn.lock().unwrap();
-            let mut stmt = conn.prepare("SELECT op_id, staging_dir FROM pending_operations")?;
+            let mut stmt = conn.prepare(
+                "SELECT op_id, game_id, pre_snapshot_id, target_snapshot, staging_dir FROM pending_operations",
+            )?;
             let collected = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             collected
         };
 
-        for (op_id, stage_path) in rows {
+        for (op_id, game_id, pre_snap_id, target_snap_id, stage_path) in rows {
+            if let (Ok(game), Ok(rule), Ok(pre_manifest), Ok(target_manifest)) = (
+                self.get_game(&game_id),
+                self.get_active_rule(&game_id),
+                self.get_snapshot_manifest(&pre_snap_id),
+                self.get_snapshot_manifest(&target_snap_id),
+            ) {
+                let rb_stage = self.vault_root.join("staging").join(format!("{op_id}-crash-rb"));
+                if fs::create_dir_all(&rb_stage).is_ok() {
+                    if let (Ok(rb_files), Ok(rb_regs)) = (
+                        self.stage_manifest_files(&pre_manifest, &rb_stage),
+                        self.decode_manifest_registries(&pre_manifest),
+                    ) {
+                        self.rollback_workspace_best_effort(
+                            &game,
+                            &rule,
+                            &target_manifest,
+                            &rb_files,
+                            &rb_regs,
+                        );
+                    }
+                    let _ = fs::remove_dir_all(&rb_stage);
+                }
+            }
             let _ = fs::remove_dir_all(&stage_path);
             let conn = self.conn.lock().unwrap();
             conn.execute("DELETE FROM pending_operations WHERE op_id = ?1", params![op_id])?;
@@ -339,6 +396,7 @@ impl Vault {
             ) {
                 let stale = resolved.canonical_root.join(&safe_rel);
                 if stale.is_file() {
+                    clear_readonly_attr(&stale);
                     fs::remove_file(&stale)?;
                     files_removed += 1;
                 }
@@ -451,6 +509,7 @@ impl Vault {
                 game.steam_id_override.as_deref(),
             ) {
                 let extra = resolved.canonical_root.join(&safe_rel);
+                clear_readonly_attr(&extra);
                 let _ = fs::remove_file(&extra);
             }
         }
@@ -557,12 +616,32 @@ fn resolve_entry_root_template<'a>(
     Ok(trimmed)
 }
 
+fn clear_readonly_attr(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(perms.mode() | 0o200);
+            }
+            #[cfg(not(unix))]
+            {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+            }
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
 fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     match fs::rename(tmp, dest) {
         Ok(()) => Ok(()),
         Err(_) => {
-            // Windows 上 `fs::rename` 覆盖已存在文件有时需先删后重命名或覆盖写
+            // Windows 上 `fs::rename` 覆盖已存在或只读文件需先清只读属性并移除目标文件
             if dest.exists() {
+                clear_readonly_attr(dest);
                 fs::remove_file(dest)?;
             }
             fs::rename(tmp, dest)

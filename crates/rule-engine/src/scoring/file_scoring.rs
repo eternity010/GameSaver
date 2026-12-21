@@ -1,20 +1,14 @@
+use super::{is_shared_non_expandable_root, CandidateVerdict, EvaluatedPath, ScoreFactor};
 use crate::model::{
-    FileScopePolicy, FileScopeRule, RegistryScopeRule, RuleSource, SaveRuleDocument, ScopeRule,
-    SteamIdFormat, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILE_COUNT, RULE_SCHEMA_VERSION,
+    FileScopePolicy, FileScopeRule, ScopeRule, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILE_COUNT,
 };
-use crate::path_vars::PathResolver;
-use gamesaver_ipc_proto::{
-    FileSemanticOp, NormalizedFileEvent, NormalizedRegistryEvent, RegistrySemanticOp,
-};
+use gamesaver_ipc_proto::{FileSemanticOp, NormalizedFileEvent};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-const BOOT_PHASE_MAX_MS: i64 = 45_000;
-const SHORT_SESSION_MS: i64 = 20_000;
 const BURST_GAP_MS: i64 = 3_000;
 const MULTI_SAVE_GAP_MS: i64 = 15_000;
 const EXIT_FLUSH_WINDOW_MS: i64 = 10_000;
@@ -49,8 +43,15 @@ const NOISE_EXTENSIONS: &[&str] = &[
     "mkv", "avi", "wav", "ogg", "mp3", "pdb", "etl",
 ];
 
-const TXT_NOISE_STEM_HINTS: &[&str] = &[
-    "log", "debug", "error", "crash", "trace", "output", "console", "stdout", "stderr", "telemetry",
+const POISON_BINARY_EXTS: &[&str] = &[
+    "exe", "dll", "so", "dylib", "pak", "pck", "xp3", "unity3d", "assets", "ress", "resource",
+    "bundle", "asar", "msi",
+];
+
+/// 按词元边界匹配的 `.txt` 日志文件名特征（避免误杀 `dialog.txt`/`prologue.txt`/`catalog.txt`）
+const TXT_NOISE_TOKENS: &[&str] = &[
+    "log", "logs", "gamelog", "playerlog", "outputlog", "debug", "error", "crash", "trace",
+    "output", "console", "stdout", "stderr", "telemetry",
 ];
 
 const SAVE_DIR_HINTS: &[&str] = &[
@@ -93,261 +94,8 @@ const CONFIG_ONLY_FILENAMES: &[&str] = &[
     "keybinds.json",
 ];
 
-const SHARED_NON_EXPANDABLE_ROOTS: &[&str] = &[
-    "<gameroot>",
-    "<winappdata>",
-    "<winlocalappdata>",
-    "<winlocalappdatalow>",
-    "<windocuments>",
-    "<windocuments>/my games",
-    "<winpublicdocuments>",
-    "<winsavedgames>",
-    "<winprogramdata>",
-    "<steamuserdata>",
-    "<steamuserdata>/<steamid>",
-    "<winappdata>/gse saves",
-    "<winappdata>/goldberg steamemu saves",
-    "<winpublicdocuments>/steam",
-    "<winpublicdocuments>/steam/codex",
-    "<winpublicdocuments>/steam/rune",
-];
-
-#[derive(Debug, Clone)]
-pub struct LearningTraceSession {
-    pub game_id: String,
-    pub install_root: PathBuf,
-    pub started_at_ms: i64,
-    pub ended_at_ms: i64,
-    pub prior_hint_roots: Vec<String>,
-    pub file_events: Vec<NormalizedFileEvent>,
-    pub registry_events: Vec<NormalizedRegistryEvent>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CandidateVerdict {
-    ConfirmedSave,
-    Suspected,
-    ConfigOnly,
-    Noise,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScoreFactor {
-    pub code: String,
-    pub delta: i32,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvaluatedPath {
-    pub dos_path: String,
-    pub template_path: String,
-    pub score: i32,
-    pub verdict: CandidateVerdict,
-    pub factors: Vec<ScoreFactor>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvaluatedRegistryKey {
-    pub template_key_path: String,
-    pub values: Vec<String>,
-    pub score: i32,
-    pub verdict: CandidateVerdict,
-    pub factors: Vec<ScoreFactor>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScoredRuleProposal {
-    pub suggested_rule: SaveRuleDocument,
-    pub overall_confidence: u8,
-    pub file_evaluations: Vec<EvaluatedPath>,
-    pub registry_evaluations: Vec<EvaluatedRegistryKey>,
-    pub filtered_noise_count: usize,
-    pub shared_root_downgrades: Vec<String>,
-}
-
-/// L3 纯确定性多维行为打分引擎（零 AI 依赖、毫秒级执行、支持离线回放验证）
-pub fn score_learning_session(
-    session: &LearningTraceSession,
-    resolver: &dyn PathResolver,
-) -> ScoredRuleProposal {
-    let duration_ms = (session.ended_at_ms - session.started_at_ms).max(0);
-    let t_warm = if duration_ms < SHORT_SESSION_MS {
-        session.started_at_ms
-    } else {
-        session.started_at_ms + BOOT_PHASE_MAX_MS.min((duration_ms as f64 * 0.35) as i64)
-    };
-
-    let prior_lower: Vec<String> = session
-        .prior_hint_roots
-        .iter()
-        .map(|s| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase())
-        .collect();
-
-    let slot_re = Regex::new(
-        r"(?i)^(auto|quick|slot|save|profile|system|global|data|user|game|chapter)[_\-]?\d*",
-    )
-    .expect("valid slot regex");
-
-    // 1. 按规范化文件路径聚合事件
-    let mut by_file: BTreeMap<String, Vec<&NormalizedFileEvent>> = BTreeMap::new();
-    for ev in &session.file_events {
-        if ev.op == FileSemanticOp::Delete {
-            continue;
-        }
-        let key = ev.dos_path.replace('\\', "/").to_ascii_lowercase();
-        by_file.entry(key).or_default().push(ev);
-    }
-
-    let mut file_evaluations = Vec::new();
-    let mut filtered_noise_count = 0usize;
-    let mut uses_steam_id = false;
-
-    for events in by_file.values() {
-        let mut sorted = events.clone();
-        sorted.sort_by_key(|e| e.ts_ms);
-        let dos_path = sorted.last().unwrap().dos_path.clone();
-        let path_obj = Path::new(&dos_path);
-        let tpl_cand = resolver.canonicalize_to_template(path_obj, &session.install_root);
-        if tpl_cand.detected_steam_id.is_some() {
-            uses_steam_id = true;
-        }
-        let template_path = tpl_cand.template;
-
-        let eval = evaluate_file_candidate(
-            &dos_path,
-            &template_path,
-            &sorted,
-            session.started_at_ms,
-            t_warm,
-            session.ended_at_ms,
-            &prior_lower,
-            &slot_re,
-        );
-        if eval.verdict == CandidateVerdict::Noise {
-            filtered_noise_count += 1;
-        }
-        file_evaluations.push(eval);
-    }
-
-    // 2. 按注册表键路径聚合事件
-    let mut by_reg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for ev in &session.registry_events {
-        if ev.op == RegistrySemanticOp::DeleteValue {
-            continue;
-        }
-        if resolver
-            .resolve_registry_template(&ev.template_key_path)
-            .is_err()
-        {
-            filtered_noise_count += 1;
-            continue;
-        }
-        by_reg
-            .entry(ev.template_key_path.clone())
-            .or_default()
-            .insert(ev.value_name.clone());
-    }
-
-    let mut registry_evaluations = Vec::new();
-    for (key_path, val_set) in by_reg {
-        let values: Vec<String> = val_set.into_iter().collect();
-        let eval = evaluate_registry_candidate(&key_path, values);
-        if eval.verdict == CandidateVerdict::Noise {
-            filtered_noise_count += 1;
-        }
-        registry_evaluations.push(eval);
-    }
-
-    // 3. SharedRootGuard：把 ConfirmedSave 聚合成安全、防扩张的 ScopeRule
-    let (mut scopes, shared_root_downgrades) =
-        build_guarded_file_scopes(&file_evaluations);
-
-    let mut reg_idx = 1usize;
-    for r in &registry_evaluations {
-        if r.verdict == CandidateVerdict::ConfirmedSave {
-            scopes.push(ScopeRule::Registry(RegistryScopeRule {
-                id: format!("etw-reg-{reg_idx}"),
-                root: r.template_key_path.clone(),
-                include_values: Vec::new(),
-                exclude_values: vec![
-                    "Screenmanager *".to_string(),
-                    "UnitySelectMonitor*".to_string(),
-                    "unity.cloud_userid*".to_string(),
-                ],
-                exclude_subkeys: Vec::new(),
-            }));
-            reg_idx += 1;
-        }
-    }
-
-    // 计算整体置信度（有确认存档取其最高/加权平均，无确认存档则取疑似项最高分并压低上限）
-    let confirmed_scores: Vec<i32> = file_evaluations
-        .iter()
-        .filter(|e| e.verdict == CandidateVerdict::ConfirmedSave)
-        .map(|e| e.score)
-        .chain(
-            registry_evaluations
-                .iter()
-                .filter(|r| r.verdict == CandidateVerdict::ConfirmedSave)
-                .map(|r| r.score),
-        )
-        .collect();
-
-    let overall_confidence = if !confirmed_scores.is_empty() {
-        let max_s = *confirmed_scores.iter().max().unwrap_or(&50);
-        let avg_s = confirmed_scores.iter().sum::<i32>() / (confirmed_scores.len() as i32);
-        let raw = ((max_s * 6 + avg_s * 4) / 10).clamp(50, 98) as u8;
-        if shared_root_downgrades.is_empty() {
-            raw
-        } else {
-            raw.min(84) // 触发共享根降级时强制保留一次人工确认提示
-        }
-    } else {
-        file_evaluations
-            .iter()
-            .filter(|e| e.verdict == CandidateVerdict::Suspected)
-            .map(|e| e.score.clamp(0, 49) as u8)
-            .max()
-            .unwrap_or(0)
-    };
-
-    let mut notes = vec![format!(
-        "L3 行为打分已自动过滤 {filtered_noise_count} 项系统/着色器/日志噪声"
-    )];
-    for dg in &shared_root_downgrades {
-        notes.push(format!(
-            "共享根保护已触发：对 `{dg}` 强制采用显式文件白名单模式，防止误吞其他文件"
-        ));
-    }
-
-    let suggested_rule = SaveRuleDocument {
-        schema_version: RULE_SCHEMA_VERSION,
-        game_id: session.game_id.clone(),
-        source: RuleSource::EtwLearned,
-        confidence: overall_confidence,
-        steam_id_format: if uses_steam_id {
-            Some(SteamIdFormat::Steam64)
-        } else {
-            None
-        },
-        scopes,
-        notes,
-    };
-
-    ScoredRuleProposal {
-        suggested_rule,
-        overall_confidence,
-        file_evaluations,
-        registry_evaluations,
-        filtered_noise_count,
-        shared_root_downgrades,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn evaluate_file_candidate(
+pub(super) fn evaluate_file_candidate(
     dos_path: &str,
     template_path: &str,
     events: &[&NormalizedFileEvent],
@@ -370,13 +118,7 @@ fn evaluate_file_candidate(
             delta: -100,
             reason: format!("命中系统/引擎噪声目录 `{dir_seg}`，直接过滤"),
         });
-        return EvaluatedPath {
-            dos_path: dos_path.to_string(),
-            template_path: tpl_norm,
-            score: -100,
-            verdict: CandidateVerdict::Noise,
-            factors,
-        };
+        return noise_eval(dos_path, tpl_norm, factors);
     }
 
     // --- 硬否决 2：系统路径黑名单 ---
@@ -386,16 +128,10 @@ fn evaluate_file_candidate(
             delta: -100,
             reason: "位于 Windows 系统受保护目录，直接过滤".to_string(),
         });
-        return EvaluatedPath {
-            dos_path: dos_path.to_string(),
-            template_path: tpl_norm,
-            score: -100,
-            verdict: CandidateVerdict::Noise,
-            factors,
-        };
+        return noise_eval(dos_path, tpl_norm, factors);
     }
 
-    // --- 硬否决 3：噪声扩展名与日志 .txt ---
+    // --- 硬否决 3：噪声扩展名与日志 .txt（严格词元边界匹配，不误杀 dialog/prologue/catalog） ---
     let file_name = path_obj
         .file_name()
         .and_then(|s| s.to_str())
@@ -412,27 +148,22 @@ fn evaluate_file_candidate(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if NOISE_EXTENSIONS.contains(&ext.as_str())
-        || (ext == "txt" && TXT_NOISE_STEM_HINTS.iter().any(|h| stem.contains(h)))
-    {
+    if NOISE_EXTENSIONS.contains(&ext.as_str()) || (ext == "txt" && is_noise_txt_stem(&stem)) {
         factors.push(ScoreFactor {
             code: "noise_ext_veto".to_string(),
             delta: -100,
             reason: format!("命中日志/临时/媒体噪声文件类型 `{file_name}`"),
         });
-        return EvaluatedPath {
-            dos_path: dos_path.to_string(),
-            template_path: tpl_norm,
-            score: -100,
-            verdict: CandidateVerdict::Noise,
-            factors,
-        };
+        return noise_eval(dos_path, tpl_norm, factors);
     }
 
     // --- 硬否决 4：0 字节空文件与 512B 魔数/超大流式文件探针 ---
     let total_event_bytes: u64 = events.iter().map(|e| e.write_bytes).sum();
-    let disk_meta = std::fs::metadata(path_obj).ok();
-    let effective_size = disk_meta.as_ref().map(|m| m.len()).unwrap_or(total_event_bytes);
+    let disk_meta = fs::metadata(path_obj).ok();
+    let effective_size = disk_meta
+        .as_ref()
+        .map(|m| m.len())
+        .unwrap_or(total_event_bytes);
 
     if effective_size == 0 {
         factors.push(ScoreFactor {
@@ -440,13 +171,7 @@ fn evaluate_file_candidate(
             delta: -100,
             reason: "0 字节空文件，直接过滤".to_string(),
         });
-        return EvaluatedPath {
-            dos_path: dos_path.to_string(),
-            template_path: tpl_norm,
-            score: -100,
-            verdict: CandidateVerdict::Noise,
-            factors,
-        };
+        return noise_eval(dos_path, tpl_norm, factors);
     }
 
     let is_emu_memcard = matches!(ext.as_str(), "mcr" | "ps2" | "mcd" | "srm");
@@ -456,13 +181,7 @@ fn evaluate_file_candidate(
             delta: -100,
             reason: format!("单文件超过 200 MiB（{effective_size} B），疑似录屏/缓存包"),
         });
-        return EvaluatedPath {
-            dos_path: dos_path.to_string(),
-            template_path: tpl_norm,
-            score: -100,
-            verdict: CandidateVerdict::Noise,
-            factors,
-        };
+        return noise_eval(dos_path, tpl_norm, factors);
     }
 
     if let Some(probe) = probe_file_header(path_obj) {
@@ -472,13 +191,7 @@ fn evaluate_file_candidate(
                 delta: -100,
                 reason: format!("魔数探针命中非存档二进制（{}）", probe.label),
             });
-            return EvaluatedPath {
-                dos_path: dos_path.to_string(),
-                template_path: tpl_norm,
-                score: -100,
-                verdict: CandidateVerdict::Noise,
-                factors,
-            };
+            return noise_eval(dos_path, tpl_norm, factors);
         }
         if probe.is_structured_payload && (16..=64 * 1024 * 1024).contains(&effective_size) {
             score += 10;
@@ -491,10 +204,7 @@ fn evaluate_file_candidate(
     }
 
     // --- 维度 1：IO 行为与时间轴基线剥离 ---
-    let has_atomic_replace = events
-        .iter()
-        .any(|e| e.op == FileSemanticOp::AtomicReplace);
-    if has_atomic_replace {
+    if events.iter().any(|e| e.op == FileSemanticOp::AtomicReplace) {
         score += 35;
         factors.push(ScoreFactor {
             code: "atomic_replace".to_string(),
@@ -503,8 +213,7 @@ fn evaluate_file_candidate(
         });
     }
 
-    let has_rmw = events.iter().any(|e| e.was_read_before_write);
-    if has_rmw && events.len() < 20 {
+    if events.iter().any(|e| e.was_read_before_write) && events.len() < 20 {
         score += 25;
         factors.push(ScoreFactor {
             code: "read_modify_write".to_string(),
@@ -513,7 +222,6 @@ fn evaluate_file_candidate(
         });
     }
 
-    // 聚簇时间窗脉冲
     let bursts = cluster_bursts(events);
     let boot_events = events
         .iter()
@@ -548,10 +256,10 @@ fn evaluate_file_candidate(
             reason: "在稳定游玩期发生突发保存脉冲".to_string(),
         });
 
-        let has_spaced_multi = active_bursts
+        if active_bursts
             .windows(2)
-            .any(|w| w[1].0 - w[0].1 >= MULTI_SAVE_GAP_MS);
-        if has_spaced_multi {
+            .any(|w| w[1].0 - w[0].1 >= MULTI_SAVE_GAP_MS)
+        {
             score += 25;
             factors.push(ScoreFactor {
                 code: "multi_save_update".to_string(),
@@ -589,10 +297,7 @@ fn evaluate_file_candidate(
         .rsplit_once('/')
         .map(|(dir, _)| dir.split('/').collect())
         .unwrap_or_default();
-    if parent_segments
-        .iter()
-        .any(|seg| SAVE_DIR_HINTS.contains(seg))
-    {
+    if parent_segments.iter().any(|seg| SAVE_DIR_HINTS.contains(seg)) {
         score += 20;
         factors.push(ScoreFactor {
             code: "save_dir_hint".to_string(),
@@ -619,7 +324,6 @@ fn evaluate_file_candidate(
         });
     }
 
-    // 纯配置惩罚
     let is_config_only_name = CONFIG_ONLY_FILENAMES.contains(&file_name.as_str());
     if is_config_only_name {
         score -= 15;
@@ -650,62 +354,12 @@ fn evaluate_file_candidate(
     }
 }
 
-fn evaluate_registry_candidate(
-    template_key_path: &str,
-    values: Vec<String>,
-) -> EvaluatedRegistryKey {
-    let mut factors = Vec::new();
-    let gameplay_values: Vec<&String> = values
-        .iter()
-        .filter(|v| !is_display_only_reg_value(v))
-        .collect();
-
-    if gameplay_values.is_empty() {
-        factors.push(ScoreFactor {
-            code: "reg_display_only".to_string(),
-            delta: -10,
-            reason: "仅修改屏幕分辨率/窗口位置等纯显示配置键".to_string(),
-        });
-        return EvaluatedRegistryKey {
-            template_key_path: template_key_path.to_string(),
-            values,
-            score: 10,
-            verdict: CandidateVerdict::ConfigOnly,
-            factors,
-        };
-    }
-
-    let score = 60 + (gameplay_values.len().min(6) as i32) * 5;
-    factors.push(ScoreFactor {
-        code: "reg_gameplay_values".to_string(),
-        delta: score,
-        reason: format!(
-            "游戏自有 HKCU 子键下写入 {} 个非显示类进度/数据键值",
-            gameplay_values.len()
-        ),
-    });
-
-    EvaluatedRegistryKey {
-        template_key_path: template_key_path.to_string(),
-        values,
-        score: score.min(95),
-        verdict: CandidateVerdict::ConfirmedSave,
-        factors,
-    }
-}
-
-fn is_display_only_reg_value(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("screenmanager ")
-        || lower.starts_with("unityselectmonitor")
-        || lower.starts_with("unity.cloud_userid")
-        || lower.starts_with("unity.player_session")
-        || lower.starts_with("unitygraphicsquality")
-        || lower.contains("windowpos")
-}
-
-/// SharedRootGuard：严禁将多游戏共享根目录升级为全目录递归保护，散落顶层文件一律强制 ExplicitFiles
-fn build_guarded_file_scopes(evals: &[EvaluatedPath]) -> (Vec<ScopeRule>, Vec<String>) {
+/// SharedRootGuard + `<gameRoot>` 子目录二进制防毒：
+/// 严禁把共享根目录或含游戏二进制/资产包的 `<gameRoot>/<subdir>` 升级为 `WholeSubtree`。
+pub(super) fn build_guarded_file_scopes(
+    evals: &[EvaluatedPath],
+    install_root: &Path,
+) -> (Vec<ScopeRule>, Vec<String>) {
     let mut by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for ev in evals {
         if ev.verdict != CandidateVerdict::ConfirmedSave {
@@ -729,7 +383,9 @@ fn build_guarded_file_scopes(evals: &[EvaluatedPath]) -> (Vec<ScopeRule>, Vec<St
         files.sort();
         files.dedup();
         let parent_lower = parent.to_ascii_lowercase();
-        if is_shared_non_expandable_root(&parent_lower) {
+        let poisoned_gameroot_subdir =
+            is_poisoned_gameroot_subdir(&parent, install_root);
+        if is_shared_non_expandable_root(&parent_lower) || poisoned_gameroot_subdir {
             downgrades.push(parent.clone());
             scopes.push(ScopeRule::File(FileScopeRule {
                 id: format!("etw-explicit-{idx}"),
@@ -756,13 +412,53 @@ fn build_guarded_file_scopes(evals: &[EvaluatedPath]) -> (Vec<ScopeRule>, Vec<St
     (scopes, downgrades)
 }
 
-pub fn is_shared_non_expandable_root(template_dir_lower: &str) -> bool {
-    let trimmed = template_dir_lower.trim_end_matches('/');
-    if SHARED_NON_EXPANDABLE_ROOTS.contains(&trimmed) {
+fn is_poisoned_gameroot_subdir(parent_tpl: &str, install_root: &Path) -> bool {
+    let Some(rel) = parent_tpl
+        .strip_prefix("<gameRoot>/")
+        .or_else(|| parent_tpl.strip_prefix("<gameroot>/"))
+    else {
+        return false;
+    };
+    let dir = install_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(256) {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if POISON_BINARY_EXTS.contains(&ext_lower.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_noise_txt_stem(stem_lower: &str) -> bool {
+    if stem_lower.starts_with("gamelog")
+        || stem_lower.starts_with("player_log")
+        || stem_lower.starts_with("output_log")
+        || stem_lower.starts_with("crash")
+    {
         return true;
     }
-    // 也挡住裸盘符根（如 `c:` / `d:`）与裸 `<winAppData>/GSE Saves` 父类
-    trimmed.len() <= 2 && trimmed.ends_with(':')
+    stem_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| TXT_NOISE_TOKENS.contains(&tok))
+}
+
+fn noise_eval(dos_path: &str, template_path: String, factors: Vec<ScoreFactor>) -> EvaluatedPath {
+    EvaluatedPath {
+        dos_path: dos_path.to_string(),
+        template_path,
+        score: -100,
+        verdict: CandidateVerdict::Noise,
+        factors,
+    }
 }
 
 fn default_etw_excludes() -> Vec<String> {
@@ -820,7 +516,6 @@ fn probe_file_header(path: &Path) -> Option<HeaderProbeResult> {
     }
     let slice = &buf[..n];
 
-    // 否决：Windows PE 可执行文件
     if n >= 64 && &slice[0..2] == b"MZ" {
         let pe_off = u32::from_le_bytes(slice[60..64].try_into().ok()?) as usize;
         if pe_off + 4 <= n && &slice[pe_off..pe_off + 4] == b"PE\0\0" {
@@ -831,7 +526,6 @@ fn probe_file_header(path: &Path) -> Option<HeaderProbeResult> {
             });
         }
     }
-    // 否决：DXBC / SPIR-V 着色器
     if n >= 4 && (&slice[0..4] == b"DXBC" || slice[0..4] == [0x03, 0x02, 0x23, 0x07]) {
         return Some(HeaderProbeResult {
             is_vetoed_binary: true,
@@ -839,7 +533,6 @@ fn probe_file_header(path: &Path) -> Option<HeaderProbeResult> {
             label: "GPU Shader",
         });
     }
-    // 否决：视频流容器
     if (n >= 12 && &slice[4..8] == b"ftyp") || (n >= 4 && &slice[0..4] == b"BIKi") {
         return Some(HeaderProbeResult {
             is_vetoed_binary: true,
@@ -848,8 +541,12 @@ fn probe_file_header(path: &Path) -> Option<HeaderProbeResult> {
         });
     }
 
-    // 正向：常见结构化/压缩存档魔数
-    if n >= 2 && (slice[0..2] == [0x1f, 0x8b] || slice[0..2] == [0x78, 0x9c] || slice[0..2] == [0x78, 0xda]) {
+    // 仅对明确匹配已知压缩/数据库/结构化文本魔数的载荷给予 +10 加分，避免未知二进制无条件加分
+    if n >= 2
+        && (slice[0..2] == [0x1f, 0x8b]
+            || slice[0..2] == [0x78, 0x9c]
+            || slice[0..2] == [0x78, 0xda])
+    {
         return Some(HeaderProbeResult {
             is_vetoed_binary: false,
             is_structured_payload: true,
@@ -893,7 +590,7 @@ fn probe_file_header(path: &Path) -> Option<HeaderProbeResult> {
 
     Some(HeaderProbeResult {
         is_vetoed_binary: false,
-        is_structured_payload: true,
+        is_structured_payload: false,
         label: "常规二进制载荷",
     })
 }

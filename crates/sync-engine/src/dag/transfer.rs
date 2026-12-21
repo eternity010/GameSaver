@@ -69,10 +69,13 @@ impl SyncCoordinator {
                     let game = self.vault.get_game(game_id)?;
                     self.vault
                         .upsert_branch_tip(game_id, branch_name, &target_tip, false)?;
-                    if game.active_branch == branch_name {
+                    let restored = if game.active_branch == branch_name {
                         self.vault.restore_snapshot(game_id, &target_tip)?;
-                    }
-                    // 仅在工作区干净且完成快进恢复后才更新本机远端 ref 与 sync_ref
+                        true
+                    } else {
+                        false
+                    };
+                    // 仅在工作区干净时才更新本机远端 ref 与 sync_ref
                     self.write_local_device_ref(game_id, branch_name, &target_tip)
                         .await?;
                     self.vault.upsert_sync_ref(
@@ -83,7 +86,7 @@ impl SyncCoordinator {
                         branch_name,
                         Some(&target_tip),
                     )?;
-                    true
+                    restored
                 } else {
                     // 磁盘存在未提交脏档：绝不推进 branch tip / 远端 ref / sync_ref，
                     // 保持本地父链真实，待用户提交后正常进入分叉裁决或清理后再快进
@@ -101,17 +104,25 @@ impl SyncCoordinator {
                 remote_tips,
                 ..
             } => {
-                // 先确保本地提交也已安全备份上云（写本机独立 ref，绝不碰其他设备的 ref！）
-                let remote_manifests = self.list_remote_manifest_ids(game_id).await?;
-                let local_missing = self.collect_unpushed_chain(&local_tip, &remote_manifests)?;
-                if !local_missing.is_empty() {
+                // 先确保本地提交也已安全备份上云；若全新设备尚无本地分支指针（遇到远端双机分叉），则先落位本地基准分支
+                let mut cas_pin = self.vault.begin_cas_import_pin();
+                if self.vault.get_branch_tip(game_id, branch_name)?.is_none() {
                     let _ = self
-                        .push_incremental(game_id, branch_name, &local_tip, &local_missing)
+                        .ensure_snapshot_objects_local(game_id, &local_tip, &mut cas_pin)
                         .await?;
+                    self.vault
+                        .upsert_branch_tip(game_id, branch_name, &local_tip, false)?;
+                } else {
+                    let remote_manifests = self.list_remote_manifest_ids(game_id).await?;
+                    let local_missing = self.collect_unpushed_chain(&local_tip, &remote_manifests)?;
+                    if !local_missing.is_empty() {
+                        let _ = self
+                            .push_incremental(game_id, branch_name, &local_tip, &local_missing)
+                            .await?;
+                    }
                 }
 
                 // 拉取所有分叉远端分支的缺失对象并在本地保留独立冲突分支（绝不对本机自身旧 ref 建冲突分支）
-                let mut cas_pin = self.vault.begin_cas_import_pin();
                 let mut conflict_branches = Vec::new();
                 for r in remote_tips {
                     if r.tip_snapshot_id == local_tip || r.device_id == self.device.device_id {
@@ -230,7 +241,7 @@ impl SyncCoordinator {
         branch_name: &str,
         tip_snapshot_id: &str,
     ) -> Result<(), SyncError> {
-        let recent_ancestors = self.vault.recent_ancestors(tip_snapshot_id, 8)?;
+        let recent_ancestors = self.vault.recent_ancestors(tip_snapshot_id, 32)?;
         let r = RemoteBranchRef {
             format_version: 1,
             game_id: game_id.to_string(),
@@ -632,7 +643,7 @@ impl SyncCoordinator {
     }
 
     /// 收集从 `tip` 往上直到遇到已存在于 `stop_set` 的全部本地提交（优先走 SQLite 桥接后的父链）
-    fn collect_unpushed_chain(
+    pub(super) fn collect_unpushed_chain(
         &self,
         tip_id: &str,
         stop_set: &HashSet<String>,

@@ -130,7 +130,11 @@ pub fn vault_switch_branch(
     game_id: String,
     target_branch: String,
 ) -> Result<RestoreReport, AppErrorPayload> {
-    let report = state.vault.switch_branch(&game_id, &target_branch)?;
+    let _game_lock = state.try_lock_game_op(&game_id, "切换分支")?;
+    let device_id = state.device_identity().device_id;
+    let report = state
+        .vault
+        .switch_branch_for_device(&game_id, &target_branch, &device_id)?;
     emit_event(
         &app,
         EVENT_VAULT_WORKSPACE_CHANGED,
@@ -150,7 +154,11 @@ pub fn vault_restore_snapshot(
     game_id: String,
     snapshot_id: String,
 ) -> Result<RestoreReport, AppErrorPayload> {
-    let report = state.vault.restore_snapshot(&game_id, &snapshot_id)?;
+    let _game_lock = state.try_lock_game_op(&game_id, "恢复快照")?;
+    let device_id = state.device_identity().device_id;
+    let report = state
+        .vault
+        .restore_snapshot_for_device(&game_id, &snapshot_id, &device_id)?;
     emit_event(
         &app,
         EVENT_VAULT_WORKSPACE_CHANGED,
@@ -396,6 +404,7 @@ pub fn vault_set_steam_id_override(
     state
         .vault
         .set_steam_id_override(&game_id, steam_id.as_deref())?;
+    state.sync_daemon_watchlist();
     Ok(())
 }
 

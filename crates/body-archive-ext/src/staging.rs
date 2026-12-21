@@ -45,13 +45,13 @@ impl StagingStore {
         let dir = self.record_dir(&rec.transfer_id);
         fs::create_dir_all(&dir)?;
         let target = self.state_path(&rec.transfer_id);
-        let tmp = dir.join("state.json.tmp");
+        let tmp = dir.join(format!("state.{}.tmp", Uuid::new_v4()));
         let bytes = serde_json::to_vec_pretty(rec)?;
         fs::write(&tmp, bytes)?;
-        if target.exists() {
-            let _ = fs::remove_file(&target);
+        if let Err(err) = replace_state_file_atomic(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(BodyArchiveError::Io(err));
         }
-        fs::rename(&tmp, &target)?;
         Ok(())
     }
 
@@ -262,4 +262,16 @@ fn query_available_disk_bytes(path: &Path) -> Option<u64> {
 #[cfg(not(windows))]
 fn query_available_disk_bytes(_path: &Path) -> Option<u64> {
     None
+}
+
+fn replace_state_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if target.exists() {
+                fs::remove_file(target)?;
+            }
+            fs::rename(tmp, target)
+        }
+    }
 }

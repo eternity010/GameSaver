@@ -22,24 +22,41 @@ pub struct CompiledFileScopeMatcher {
     explicit_files_lower: Vec<String>,
     include_set: Option<GlobSet>,
     exclude_set: Option<GlobSet>,
+    max_walk_depth: Option<usize>,
 }
 
 impl CompiledFileScopeMatcher {
     pub fn new(canonical_root: PathBuf, rule: &FileScopeRule) -> Self {
         let exclude_set = compile_ci_globset(&rule.exclude);
-        let (explicit_files_lower, include_set) = match rule.policy {
+        let (explicit_files_lower, include_set, max_walk_depth) = match rule.policy {
             FileScopePolicy::ExplicitFiles => {
-                let files = rule
+                let files: Vec<String> = rule
                     .include
                     .iter()
                     .map(|raw| normalize_rel_path(raw))
-                    .filter(|rel| !rel.is_empty() && !rel.contains(".."))
+                    .filter(|rel| !rel.is_empty() && !has_parent_dir_segment(rel))
                     .map(|rel| rel.to_ascii_lowercase())
                     .collect();
-                (files, None)
+                let depth = files
+                    .iter()
+                    .map(|p| p.split('/').count())
+                    .max()
+                    .unwrap_or(1);
+                (files, None, Some(depth))
             }
-            FileScopePolicy::IncludeGlobs => (Vec::new(), compile_ci_globset(&rule.include)),
-            FileScopePolicy::WholeSubtree => (Vec::new(), None),
+            FileScopePolicy::IncludeGlobs => {
+                let all_top_level = !rule.include.is_empty()
+                    && rule.include.iter().all(|p| {
+                        let norm = p.trim().replace('\\', "/");
+                        !norm.contains('/') && !norm.contains("**")
+                    });
+                (
+                    Vec::new(),
+                    compile_ci_globset(&rule.include),
+                    if all_top_level { Some(1) } else { None },
+                )
+            }
+            FileScopePolicy::WholeSubtree => (Vec::new(), None, None),
         };
 
         Self {
@@ -48,6 +65,7 @@ impl CompiledFileScopeMatcher {
             explicit_files_lower,
             include_set,
             exclude_set,
+            max_walk_depth,
         }
     }
 
@@ -55,10 +73,15 @@ impl CompiledFileScopeMatcher {
         &self.canonical_root
     }
 
+    /// 当规则仅匹配根目录直属通配符（如 `*.sav`）或固定深度显式文件时，返回最大遍历深度，避免全盘递归整个游戏资源树。
+    pub fn max_walk_depth(&self) -> Option<usize> {
+        self.max_walk_depth
+    }
+
     /// 校验相对于 `canonical_root` 的路径（`/` 分隔）是否受此规则保护。
     pub fn matches_rel_path(&self, rel_path: &str) -> bool {
         let rel = normalize_rel_path(rel_path);
-        if rel.is_empty() || rel.contains("..") {
+        if rel.is_empty() || has_parent_dir_segment(&rel) {
             return false;
         }
         let rel_lower = rel.to_ascii_lowercase();
@@ -106,6 +129,10 @@ pub fn compile_ci_globset(patterns: &[String]) -> Option<GlobSet> {
         }
     }
     builder.build().ok()
+}
+
+fn has_parent_dir_segment(rel: &str) -> bool {
+    rel.split('/').any(|seg| seg == "..")
 }
 
 fn normalize_rel_path(raw: &str) -> String {

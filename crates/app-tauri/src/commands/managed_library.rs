@@ -160,6 +160,7 @@ pub fn migrate_game_to_managed_inner(
     state: &DesktopAppState,
     game_id: &str,
 ) -> Result<GameRecord, AppErrorPayload> {
+    let _game_lock = state.try_lock_game_op(game_id, "迁移游戏本体")?;
     let game = state.vault.get_game(game_id)?;
     if matches!(
         game.platform_source.as_str(),
@@ -210,6 +211,7 @@ pub fn uninstall_managed_body_inner(
     state: &DesktopAppState,
     game_id: &str,
 ) -> Result<UninstallManagedBodyReport, AppErrorPayload> {
+    let _game_lock = state.try_lock_game_op(game_id, "卸载本地本体")?;
     let game = state.vault.get_game(game_id)?;
     let lib_root = require_managed_library_root(state)?;
 
@@ -251,6 +253,23 @@ pub fn uninstall_managed_body_inner(
             if entry.file_type().is_file() {
                 reclaimed_bytes = reclaimed_bytes
                     .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+            // Windows 上游戏目录常含只读文件，卸载前先统一剥离只读位防止 remove_dir_all 报权限拒绝
+            if let Ok(meta) = entry.metadata() {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        perms.set_mode(perms.mode() | 0o200);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                    }
+                    let _ = fs::set_permissions(entry.path(), perms);
+                }
             }
         }
         fs::remove_dir_all(&game.install_root)

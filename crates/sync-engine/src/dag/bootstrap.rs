@@ -85,17 +85,26 @@ impl SyncCoordinator {
                     from_device_name: doc.device_name.clone(),
                     updated_at: doc.updated_at,
                 };
-                let replace = match merged.get(&g.game_id) {
-                    None => true,
-                    Some(prev) => {
-                        candidate.updated_at > prev.updated_at
-                            || (candidate.updated_at == prev.updated_at
-                                && candidate.has_rule
-                                && !prev.has_rule)
+                match merged.get_mut(&g.game_id) {
+                    None => {
+                        merged.insert(g.game_id, candidate);
                     }
-                };
-                if replace {
-                    merged.insert(g.game_id, candidate);
+                    Some(prev) => {
+                        if candidate.updated_at > prev.updated_at {
+                            // 绝不用更新但无规则的设备记录覆盖掉已有规则！
+                            let mut next = candidate;
+                            if !next.has_rule && prev.has_rule {
+                                next.has_rule = true;
+                                next.rule_yaml = prev.rule_yaml.clone();
+                                next.rule_source = prev.rule_source.clone();
+                            }
+                            *prev = next;
+                        } else if !prev.has_rule && candidate.has_rule {
+                            prev.has_rule = true;
+                            prev.rule_yaml = candidate.rule_yaml;
+                            prev.rule_source = candidate.rule_source;
+                        }
+                    }
                 }
             }
         }
@@ -168,14 +177,27 @@ impl SyncCoordinator {
             let rep = self
                 .sync_game_auto(&target_game_id, &remote_game.active_branch)
                 .await?;
-            if matches!(
-                rep.outcome,
+            match &rep.outcome {
                 SyncExecutionOutcome::PulledFastForward {
                     workspace_updated: true,
                     ..
+                } => {
+                    saves_restored = true;
                 }
-            ) {
-                saves_restored = true;
+                SyncExecutionOutcome::PulledFastForward {
+                    workspace_updated: false,
+                    ..
+                } if registered_new
+                    && remote_game.active_branch != "main"
+                    && self
+                        .vault
+                        .switch_branch(&target_game_id, &remote_game.active_branch)
+                        .is_ok() =>
+                {
+                    // 新机导入且远端活跃分支非 main：同步拉取后显式切换并恢复到该活跃分支
+                    saves_restored = true;
+                }
+                _ => {}
             }
             sync_outcome = Some(rep.outcome);
         }
@@ -229,13 +251,21 @@ impl SyncCoordinator {
                 let sync_rep = self
                     .sync_game_auto(&rep.game_id, &remote_game.active_branch)
                     .await?;
-                if matches!(
-                    sync_rep.outcome,
+                let restored = match sync_rep.outcome {
                     SyncExecutionOutcome::PulledFastForward {
                         workspace_updated: true,
                         ..
-                    }
-                ) {
+                    } => true,
+                    SyncExecutionOutcome::PulledFastForward {
+                        workspace_updated: false,
+                        ..
+                    } if rep.registered_new && remote_game.active_branch != "main" => self
+                        .vault
+                        .switch_branch(&rep.game_id, &remote_game.active_branch)
+                        .is_ok(),
+                    _ => false,
+                };
+                if restored {
                     restored_games.push(rep.game_id);
                 }
             }
