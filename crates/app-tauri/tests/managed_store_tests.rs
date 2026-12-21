@@ -460,14 +460,53 @@ fn desktop_state_recovers_interrupted_body_transfers_enforces_lock_and_discards_
         })
         .unwrap();
 
-    // 重启初始化 DesktopAppState：自动恢复为 Interrupted 且报告真实暂存字节数
-    let state = DesktopAppState::initialize(data_root).unwrap();
+    // 同时写入一条旧会话已完成且暂存为 0 的历史记录：启动恢复时必须自动清理，绝不反复复活
+    staging_store
+        .save_record(&BodyTransferRecord {
+            transfer_id: "tx-done-old".into(),
+            game_id: "finished-game".into(),
+            game_name: "Finished Game".into(),
+            remote_id: "baidu".into(),
+            direction: BodyTransferDirection::Upload,
+            status: BodyTransferStatus::Completed,
+            phase: BodyTransferPhase::Done,
+            stage: "纯净本体上传完成".into(),
+            percent: 100,
+            done_bytes: 4096,
+            total_bytes: 4096,
+            speed_bytes_per_sec: 0,
+            done_files: 10,
+            total_files: 10,
+            source_dir: None,
+            executable_rel: None,
+            target_dir: None,
+            version_id: Some("v-done".into()),
+            payload_dir: None,
+            archive_path: None,
+            archive_ready: false,
+            archive_bytes: 4096,
+            total_raw_bytes: 4096,
+            archive_blake3: Some("def".into()),
+            excluded_patterns: vec![],
+            uploaded_volumes: vec![],
+            multipart_resume: None,
+            staging_bytes: 0,
+            error_message: None,
+            created_at: 90,
+            updated_at: 95,
+        })
+        .unwrap();
+
+    // 重启初始化 DesktopAppState：自动清理旧已完成记录，同时恢复崩溃任务为 Interrupted 并报告真实暂存字节数
+    let state = DesktopAppState::initialize(data_root.clone()).unwrap();
     let listed = list_transfers_inner(&state);
     assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].transfer_id, "tx-crash-1");
     assert_eq!(listed[0].status, "interrupted");
     assert!(listed[0].can_retry);
     assert!(listed[0].can_discard);
     assert_eq!(listed[0].staging_bytes, 4096);
+    assert!(!data_root.join("staging/body-transfers/tx-done-old").exists());
 
     // 验证单游戏防重入互斥锁
     let _flag = state

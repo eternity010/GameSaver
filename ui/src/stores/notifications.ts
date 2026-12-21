@@ -68,6 +68,12 @@ function isRecoverableTask(
   return task.stagingBytes > 0 || (isResumableBodyTask(task) && isRecoverableStatus(task.status));
 }
 
+export function isClearableTask(
+  task: Pick<TaskProgressItem, "kind" | "status" | "stagingBytes">,
+): boolean {
+  return task.status !== "running" && !isRecoverableTask(task);
+}
+
 function sortAndCapTasks(list: TaskProgressItem[]): TaskProgressItem[] {
   const sorted = [...list].sort((a, b) => b.updatedAt - a.updatedAt);
   if (sorted.length <= MAX_TASKS) return sorted;
@@ -118,6 +124,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
   const runningTasks = computed(() => tasks.value.filter((t) => t.status === "running"));
   const primaryRunningTask = computed(() => runningTasks.value[0] ?? null);
   const recoverableTasks = computed(() => tasks.value.filter((t) => isRecoverableTask(t)));
+  const hasClearableTasks = computed(() => tasks.value.some((t) => isClearableTask(t)));
   const unreadCount = computed(() => history.value.filter((n) => !n.read).length);
 
   function activeTaskForGame(gameId: string, kind?: TaskKind): TaskProgressItem | null {
@@ -312,8 +319,34 @@ export const useNotificationsStore = defineStore("notifications", () => {
     history.value = [];
   }
 
-  function clearFinishedTasks() {
-    tasks.value = tasks.value.filter((t) => t.status === "running" || isRecoverableTask(t));
+  async function dismissFinishedTask(transferId: string): Promise<void> {
+    const target = tasks.value.find((t) => t.transferId === transferId);
+    if (!target || !isClearableTask(target)) return;
+    tasks.value = tasks.value.filter((t) => t.transferId !== transferId);
+    if (isResumableBodyTask(target)) {
+      try {
+        await bodyExtDiscardTransfer(transferId);
+      } catch {
+        // 磁盘元数据可能已不存在，忽略清理残余错误
+      }
+    }
+  }
+
+  async function clearFinishedTasks(): Promise<void> {
+    const toRemove = tasks.value.filter((t) => isClearableTask(t));
+    if (!toRemove.length) return;
+    tasks.value = tasks.value.filter((t) => !isClearableTask(t));
+    const persistedBodyIds = toRemove
+      .filter((t) => isResumableBodyTask(t))
+      .map((t) => t.transferId);
+    if (persistedBodyIds.length > 0) {
+      await Promise.allSettled(persistedBodyIds.map((id) => bodyExtDiscardTransfer(id)));
+    }
+  }
+
+  async function clearAllClearable(): Promise<void> {
+    clearHistory();
+    await clearFinishedTasks();
   }
 
   return {
@@ -325,7 +358,9 @@ export const useNotificationsStore = defineStore("notifications", () => {
     runningTasks,
     primaryRunningTask,
     recoverableTasks,
+    hasClearableTasks,
     unreadCount,
+    isClearableTask,
     activeTaskForGame,
     latestVisibleTaskForGame,
     activeTaskByKind,
@@ -335,6 +370,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
     cancelTransfer,
     retryTransfer,
     discardTransfer,
+    dismissFinishedTask,
     markGameTasksCompleted,
     recordNotification,
     togglePanel,
@@ -342,5 +378,6 @@ export const useNotificationsStore = defineStore("notifications", () => {
     markAllRead,
     clearHistory,
     clearFinishedTasks,
+    clearAllClearable,
   };
 });

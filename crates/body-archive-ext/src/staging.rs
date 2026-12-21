@@ -87,10 +87,18 @@ impl StagingStore {
         out
     }
 
-    /// 客户端启动恢复：把上次未正常结束的 `Queued/Running` 任务标记为 `Interrupted`，供用户续传或清理暂存。
+    /// 客户端启动恢复：
+    /// - 自动回收已彻底完成且无暂存残留（`Completed` 且 `staging_bytes == 0`）的历史元数据目录，
+    ///   避免旧会话已完成记录在每次重启后反复复活并堆积磁盘；
+    /// - 把上次未正常结束的 `Queued/Running` 任务标记为 `Interrupted`，供用户续传或清理暂存。
     pub fn recover_interrupted_on_startup(&self) -> Vec<BodyTransferRecord> {
-        let mut list = self.load_all();
-        for rec in &mut list {
+        let list = self.load_all();
+        let mut kept = Vec::with_capacity(list.len());
+        for mut rec in list {
+            if rec.status == BodyTransferStatus::Completed && rec.staging_bytes == 0 {
+                let _ = self.discard_record(&rec.transfer_id);
+                continue;
+            }
             if matches!(rec.status, BodyTransferStatus::Queued | BodyTransferStatus::Running) {
                 rec.status = BodyTransferStatus::Interrupted;
                 rec.stage = if rec.archive_ready {
@@ -99,11 +107,12 @@ impl StagingStore {
                     "上次传输因应用退出或异常中断，可重试或清理暂存".to_string()
                 };
                 rec.updated_at = now_unix();
-                rec.staging_bytes = compute_record_staging_bytes(rec);
-                let _ = self.save_record(rec);
+                rec.staging_bytes = compute_record_staging_bytes(&rec);
+                let _ = self.save_record(&rec);
             }
+            kept.push(rec);
         }
-        list
+        kept
     }
 
     /// 清理任务对应的本地暂存归档文件，返回释放字节数

@@ -54,7 +54,7 @@ function parseBoundedInt(raw: string, fallback: number, min: number, max: number
 async function toggleHotSnapshot(val: boolean) {
   try {
     await settingsStore.update({ hotSnapshotEnabled: val });
-    toast.push(val ? "已开启局内 5s 防抖自动热备" : "已关闭局内自动热备", "info");
+    toast.flash(val ? "已开启局内 5s 防抖自动热备" : "已关闭局内自动热备", "info");
   } catch (err) {
     toast.push(`更新失败：${extractErrorMessage(err)}`, "error");
   }
@@ -63,10 +63,7 @@ async function toggleHotSnapshot(val: boolean) {
 async function toggleAutoSyncOnExit(val: boolean) {
   try {
     await settingsStore.update({ autoSyncOnExit: val });
-    toast.push(
-      val ? "已开启关闭游戏后自动同步云端存档" : "已关闭游戏退出自动同步云端",
-      "info",
-    );
+    toast.flash(val ? "已开启关闭游戏后自动同步云端存档" : "已关闭游戏退出自动同步云端", "info");
   } catch (err) {
     toast.push(`更新失败：${extractErrorMessage(err)}`, "error");
   }
@@ -75,10 +72,7 @@ async function toggleAutoSyncOnExit(val: boolean) {
 async function toggleBodyExt(val: boolean) {
   try {
     await settingsStore.update({ bodyArchiveExtensionEnabled: val });
-    toast.push(
-      val ? "已启用「本体云库」单机游戏商店" : "已隐藏「本体云库」导航入口",
-      "info",
-    );
+    toast.flash(val ? "已启用「本体云库」单机游戏商店" : "已隐藏「本体云库」导航入口", "info");
   } catch (err) {
     toast.push(`更新失败：${extractErrorMessage(err)}`, "error");
   }
@@ -88,10 +82,7 @@ async function saveManagedRoot() {
   try {
     const trimmed = managedRootInput.value.trim();
     await settingsStore.update({ managedLibraryRoot: trimmed || null });
-    toast.push(
-      trimmed ? `统一单机游戏库根目录已设为 ${trimmed}` : "已清空统一单机游戏库根目录",
-      "success",
-    );
+    toast.flash(trimmed ? `统一单机游戏库根目录已设为 ${trimmed}` : "已清空统一单机游戏库根目录", "success");
   } catch (err) {
     toast.push(`保存目录失败：${extractErrorMessage(err)}`, "error");
   }
@@ -144,7 +135,7 @@ async function saveNumericPolicy() {
       },
       deviceName,
     });
-    toast.push("设置已持久化保存", "success");
+    toast.flash("设置已持久化保存", "success");
   } catch (err) {
     toast.push(`保存失败：${extractErrorMessage(err)}`, "error");
   }

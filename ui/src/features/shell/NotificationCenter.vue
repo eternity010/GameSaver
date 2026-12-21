@@ -25,8 +25,8 @@ const notifications = useNotificationsStore();
 const toast = useToastStore();
 const rootRef = ref<HTMLElement | null>(null);
 
-const hasFinishedTasks = computed(() =>
-  notifications.tasks.some((t) => t.status !== "running" && t.stagingBytes === 0),
+const hasAnyClearable = computed(
+  () => notifications.hasClearableTasks || notifications.history.length > 0,
 );
 
 function taskKindLabel(kind: TaskKind): string {
@@ -50,7 +50,7 @@ function formatClock(ms: number): string {
 async function handleCancel(transferId: string) {
   try {
     await notifications.cancelTransfer(transferId);
-    toast.push("已发送取消指令，正在停止传输并保留可用检查点", "info");
+    toast.flash("已发送取消指令，正在停止传输并保留可用检查点", "info");
   } catch (err) {
     toast.push(`取消失败：${extractErrorMessage(err)}`, "error");
   }
@@ -74,7 +74,7 @@ async function handleDiscard(transferId: string) {
     const res = await notifications.discardTransfer(transferId);
     const freed =
       res.reclaimedBytes > 0 ? `，释放暂存空间 ${formatBytes(res.reclaimedBytes)}` : "";
-    toast.push(`已清理任务记录${freed}`, "info");
+    toast.flash(`已清理任务记录${freed}`, "info");
   } catch (err) {
     toast.push(`清理暂存失败：${extractErrorMessage(err)}`, "error");
   }
@@ -171,14 +171,26 @@ onUnmounted(() => {
             {{ notifications.recoverableTasks.length }} 待处理
           </span>
         </div>
-        <button
-          type="button"
-          class="rounded p-1 text-slate-400 hover:bg-elevated hover:text-white cursor-pointer"
-          aria-label="关闭通知中心"
-          @click="notifications.setPanelOpen(false)"
-        >
-          <X :size="14" />
-        </button>
+        <div class="flex items-center gap-1.5">
+          <button
+            v-if="hasAnyClearable"
+            type="button"
+            data-testid="notif-clear-all"
+            class="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-slate-400 hover:bg-elevated hover:text-rose-300 cursor-pointer"
+            @click="notifications.clearAllClearable()"
+          >
+            <Trash2 :size="11" />
+            一键清空
+          </button>
+          <button
+            type="button"
+            class="rounded p-1 text-slate-400 hover:bg-elevated hover:text-white cursor-pointer"
+            aria-label="关闭通知中心"
+            @click="notifications.setPanelOpen(false)"
+          >
+            <X :size="14" />
+          </button>
+        </div>
       </div>
 
       <div class="flex-1 space-y-4 overflow-y-auto p-3.5 text-xs">
@@ -186,7 +198,7 @@ onUnmounted(() => {
           <div class="flex items-center justify-between">
             <span class="text-[11px] font-semibold text-slate-400">后台传输与暂存任务</span>
             <button
-              v-if="hasFinishedTasks"
+              v-if="notifications.hasClearableTasks"
               type="button"
               data-testid="notif-clear-tasks"
               class="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
@@ -214,9 +226,21 @@ onUnmounted(() => {
                 </span>
                 <span class="truncate font-medium text-white">{{ task.gameName }}</span>
               </div>
-              <span class="shrink-0 font-mono text-[10px] text-slate-500">
-                {{ formatClock(task.updatedAt) }}
-              </span>
+              <div class="flex shrink-0 items-center gap-1">
+                <span class="font-mono text-[10px] text-slate-500">
+                  {{ formatClock(task.updatedAt) }}
+                </span>
+                <button
+                  v-if="notifications.isClearableTask(task)"
+                  type="button"
+                  :data-testid="`notif-dismiss-task-${task.transferId}`"
+                  class="rounded p-0.5 text-slate-500 hover:bg-elevated hover:text-slate-200 cursor-pointer"
+                  aria-label="移除该已完成任务"
+                  @click="notifications.dismissFinishedTask(task.transferId)"
+                >
+                  <X :size="11" />
+                </button>
+              </div>
             </div>
             <TransferProgressCard
               :task="task"

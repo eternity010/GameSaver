@@ -95,12 +95,6 @@ async function handleLaunch() {
       }
       return;
     }
-    toast.push(
-      res.preLaunchSnapshot
-        ? `已创建启动前快照并启动游戏 (PID ${res.pid})`
-        : `游戏已启动 (PID ${res.pid})`,
-      "success",
-    );
     await session.refresh();
     await vault.loadWorkbench(game.value.game_id);
   } catch (err) {
@@ -119,7 +113,7 @@ async function handleManualSnapshot() {
       toast.push("已生成手动快照", "success");
       await library.loadGames();
     } else {
-      toast.push("当前工作区较最新快照无变化，已跳过重复写入", "info");
+      toast.flash("当前工作区较最新快照无变化，已跳过重复写入", "info");
     }
   } catch (err) {
     toast.push(`快照失败：${extractErrorMessage(err)}`, "error");

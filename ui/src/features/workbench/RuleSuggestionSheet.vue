@@ -74,7 +74,7 @@ async function handleDismiss() {
   if (!vault.game || !activeSuggestion.value) return;
   try {
     await vault.dismissSuggestion(vault.game.game_id, activeSuggestion.value.suggestion_id);
-    toast.push("已忽略该条规则建议", "info");
+    toast.flash("已忽略该条规则建议", "info");
     if (!vault.pendingSuggestions.length) {
       vault.suggestionSheetOpen = false;
     }

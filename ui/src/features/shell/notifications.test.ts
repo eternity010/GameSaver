@@ -540,4 +540,197 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     expect(library.armedCapture).toBeNull();
     wrapper.unmount();
   });
+
+  it("persists finished body task deletion on clearFinishedTasks, per-card dismiss, and clearAllClearable without touching recoverable tasks", async () => {
+    mockCtrl.handlers.body_ext_list_transfers = () => [
+      {
+        transferId: "tx-done-upload",
+        gameId: "hollow_knight",
+        gameName: "Hollow Knight",
+        remoteId: "remote-1",
+        kind: "body_upload",
+        direction: "push",
+        status: "done",
+        phase: "done",
+        stage: "纯净本体上传完成（120 个文件）",
+        percent: 100,
+        doneBytes: 4096,
+        totalBytes: 4096,
+        speedBytesPerSec: 0,
+        doneFiles: 120,
+        totalFiles: 120,
+        versionId: "v-1",
+        archiveReady: false,
+        stagingBytes: 0,
+        uploadedParts: 1,
+        totalParts: 1,
+        errorMessage: null,
+        canCancel: false,
+        canRetry: false,
+        canDiscard: true,
+        createdAt: 1735005000,
+        updatedAt: 1735005100,
+      },
+      {
+        transferId: "tx-done-install",
+        gameId: "elden_ring",
+        gameName: "Elden Ring",
+        remoteId: "remote-1",
+        kind: "body_install",
+        direction: "pull",
+        status: "done",
+        phase: "done",
+        stage: "纯净本体安装完成（300 个文件）",
+        percent: 100,
+        doneBytes: 8192,
+        totalBytes: 8192,
+        speedBytesPerSec: 0,
+        doneFiles: 300,
+        totalFiles: 300,
+        versionId: "v-2",
+        archiveReady: false,
+        stagingBytes: 0,
+        uploadedParts: 0,
+        totalParts: 0,
+        errorMessage: null,
+        canCancel: false,
+        canRetry: false,
+        canDiscard: true,
+        createdAt: 1735005200,
+        updatedAt: 1735005300,
+      },
+      {
+        transferId: "tx-interrupted-keep",
+        gameId: "hollow_knight",
+        gameName: "Hollow Knight",
+        remoteId: "remote-1",
+        kind: "body_upload",
+        direction: "push",
+        status: "interrupted",
+        phase: "uploading",
+        stage: "上次传输已中断",
+        percent: 50,
+        doneBytes: 2048,
+        totalBytes: 4096,
+        speedBytesPerSec: 0,
+        doneFiles: 60,
+        totalFiles: 120,
+        versionId: "v-3",
+        archiveReady: true,
+        stagingBytes: 0,
+        uploadedParts: 1,
+        totalParts: 2,
+        errorMessage: null,
+        canCancel: false,
+        canRetry: true,
+        canDiscard: true,
+        createdAt: 1735005400,
+        updatedAt: 1735005500,
+      },
+    ];
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    // 追加 1 条纯内存 save_sync 完成任务 + 1 条通知历史
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "tx-save-done",
+      gameId: "hollow_knight",
+      gameName: "Hollow Knight",
+      direction: "push",
+      kind: "save_sync",
+      stage: "自动云同步：已推送 2 个存档对象",
+      doneBytes: 0,
+      totalBytes: 0,
+      percent: 100,
+      status: "done",
+    });
+    await flushPromises();
+
+    await wrapper.find('[data-testid="notification-center-btn"]').trigger("click");
+    await flushPromises();
+
+    // 1. 单条关闭已完成本体任务：立即移除并同步删除磁盘持久化记录
+    const singleDismiss = wrapper.find('[data-testid="notif-dismiss-task-tx-done-upload"]');
+    expect(singleDismiss.exists()).toBe(true);
+    expect(wrapper.find('[data-testid="notif-dismiss-task-tx-interrupted-keep"]').exists()).toBe(false);
+    await singleDismiss.trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_discard_transfer" && i.args?.transferId === "tx-done-upload",
+      ),
+    ).toBe(true);
+    expect(wrapper.find('[data-testid="notif-task-tx-done-upload"]').exists()).toBe(false);
+
+    // 2. 顶部「一键清空」：清空通知历史 + 其余已完成任务（并删除磁盘记录），但严格保留可续传中断任务
+    await wrapper.find('[data-testid="notif-clear-all"]').trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_discard_transfer" && i.args?.transferId === "tx-done-install",
+      ),
+    ).toBe(true);
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_discard_transfer" && i.args?.transferId === "tx-save-done",
+      ),
+    ).toBe(false);
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_discard_transfer" && i.args?.transferId === "tx-interrupted-keep",
+      ),
+    ).toBe(false);
+
+    const notifications = useNotificationsStore(pinia);
+    expect(notifications.tasks.map((t) => t.transferId)).toEqual(["tx-interrupted-keep"]);
+    expect(notifications.history).toHaveLength(0);
+    expect(notifications.unreadCount).toBe(0);
+    // 仅剩 interrupted（即便 stagingBytes===0）时，不应再误显示「清理已完成」按钮
+    expect(wrapper.find('[data-testid="notif-clear-tasks"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("does not emit notifications on normal game launch and keeps toast.flash out of NotificationCenter history", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    const notifications = useNotificationsStore(pinia);
+    const toast = useToastStore(pinia);
+
+    // 正常点击启动游戏：既不弹常规通知，也不污染通知中心历史与未读角标
+    const launchBtn = wrapper
+      .findAll("button")
+      .find((b) => b.text().includes("启动游戏"));
+    expect(launchBtn).toBeDefined();
+    await launchBtn!.trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "session_launch_game" && i.args?.gameId === "hollow_knight",
+      ),
+    ).toBe(true);
+    expect(notifications.history).toHaveLength(0);
+    expect(notifications.unreadCount).toBe(0);
+    expect(toast.items).toHaveLength(0);
+
+    // toast.flash 仅展示短暂轻提示，绝不写入通知中心历史或增加未读数
+    toast.flash("已忽略该条规则建议", "info", 0);
+    await flushPromises();
+    expect(toast.items.some((t) => t.message === "已忽略该条规则建议")).toBe(true);
+    expect(notifications.history).toHaveLength(0);
+    expect(notifications.unreadCount).toBe(0);
+    wrapper.unmount();
+  });
 });

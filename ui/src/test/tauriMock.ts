@@ -573,6 +573,12 @@ function createDefaultHandlers(): Record<
       notes: ["用户手动配置存档规则"],
     }),
     session_list_active: () => [],
+    session_launch_game: () => ({
+      kind: "started",
+      sessionId: "sess-mock-1",
+      pid: 4321,
+      preLaunchSnapshot: null,
+    }),
     daemon_get_status: () => daemon,
     sync_list_remotes: () => remotes,
     sync_inspect_game: (args) => ({
