@@ -1,3 +1,7 @@
+use super::noise_filters::{
+    extract_file_parts, first_noise_dir_segment, is_injected_vendor_or_system_path,
+    is_noise_filename,
+};
 use super::{is_shared_non_expandable_root, CandidateVerdict, EvaluatedPath, ScoreFactor};
 use crate::model::{
     FileScopePolicy, FileScopeRule, ScopeRule, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILE_COUNT,
@@ -14,44 +18,9 @@ const MULTI_SAVE_GAP_MS: i64 = 15_000;
 const EXIT_FLUSH_WINDOW_MS: i64 = 10_000;
 const MAX_REGULAR_SAVE_BYTES: u64 = 200 * 1024 * 1024;
 
-const NOISE_DIR_SEGMENTS: &[&str] = &[
-    "shadercache",
-    "gpucache",
-    "code cache",
-    "dawncache",
-    "crashpad",
-    "crashdumps",
-    "logs",
-    "temp",
-    "tmp",
-    "cache",
-    "caches",
-    "analytics",
-    "dxcache",
-    "d3dscache",
-    "nv_cache",
-    "glcache",
-    "telemetry",
-    "webcache",
-    "blob_storage",
-    "service worker",
-    "il2cpp",
-];
-
-const NOISE_EXTENSIONS: &[&str] = &[
-    "log", "dmp", "mdmp", "tmp", "lock", "lck", "pid", "pak", "dll", "exe", "mp4", "bik", "webm",
-    "mkv", "avi", "wav", "ogg", "mp3", "pdb", "etl",
-];
-
 const POISON_BINARY_EXTS: &[&str] = &[
     "exe", "dll", "so", "dylib", "pak", "pck", "xp3", "unity3d", "assets", "ress", "resource",
     "bundle", "asar", "msi",
-];
-
-/// 按词元边界匹配的 `.txt` 日志文件名特征（避免误杀 `dialog.txt`/`prologue.txt`/`catalog.txt`）
-const TXT_NOISE_TOKENS: &[&str] = &[
-    "log", "logs", "gamelog", "playerlog", "outputlog", "debug", "error", "crash", "trace",
-    "output", "console", "stdout", "stderr", "telemetry",
 ];
 
 const SAVE_DIR_HINTS: &[&str] = &[
@@ -121,38 +90,23 @@ pub(super) fn evaluate_file_candidate(
         return noise_eval(dos_path, tpl_norm, factors);
     }
 
-    // --- 硬否决 2：系统路径黑名单 ---
-    if tpl_lower.contains(":/windows/") || tpl_lower.starts_with("<winprogramdata>/microsoft/") {
+    // --- 硬否决 2：系统路径与第三方输入法/显卡驱动注入路径黑名单 ---
+    if is_injected_vendor_or_system_path(&tpl_lower) {
         factors.push(ScoreFactor {
             code: "system_dir_veto".to_string(),
             delta: -100,
-            reason: "位于 Windows 系统受保护目录，直接过滤".to_string(),
+            reason: "位于系统/输入法/驱动运行时目录，直接过滤".to_string(),
         });
         return noise_eval(dos_path, tpl_norm, factors);
     }
 
-    // --- 硬否决 3：噪声扩展名与日志 .txt（严格词元边界匹配，不误杀 dialog/prologue/catalog） ---
-    let file_name = path_obj
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let stem = path_obj
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let ext = path_obj
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if NOISE_EXTENSIONS.contains(&ext.as_str()) || (ext == "txt" && is_noise_txt_stem(&stem)) {
+    // --- 硬否决 3：噪声扩展名、Chromium 外壳状态文件与日志 .txt ---
+    let (file_name, stem, ext) = extract_file_parts(path_obj);
+    if is_noise_filename(&file_name, &stem, &ext, &tpl_lower) {
         factors.push(ScoreFactor {
             code: "noise_ext_veto".to_string(),
             delta: -100,
-            reason: format!("命中日志/临时/媒体噪声文件类型 `{file_name}`"),
+            reason: format!("命中日志/临时/浏览器外壳噪声文件 `{file_name}`"),
         });
         return noise_eval(dos_path, tpl_norm, factors);
     }
@@ -437,20 +391,6 @@ fn is_poisoned_gameroot_subdir(parent_tpl: &str, install_root: &Path) -> bool {
     false
 }
 
-fn is_noise_txt_stem(stem_lower: &str) -> bool {
-    if stem_lower.starts_with("gamelog")
-        || stem_lower.starts_with("player_log")
-        || stem_lower.starts_with("output_log")
-        || stem_lower.starts_with("crash")
-    {
-        return true;
-    }
-    stem_lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .any(|tok| TXT_NOISE_TOKENS.contains(&tok))
-}
-
 fn noise_eval(dos_path: &str, template_path: String, factors: Vec<ScoreFactor>) -> EvaluatedPath {
     EvaluatedPath {
         dos_path: dos_path.to_string(),
@@ -487,18 +427,6 @@ fn cluster_bursts(events: &[&NormalizedFileEvent]) -> Vec<(i64, i64)> {
         bursts.push((ev.ts_ms, ev.ts_ms));
     }
     bursts
-}
-
-fn first_noise_dir_segment(tpl_lower: &str) -> Option<&'static str> {
-    let dir_part = tpl_lower.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    for seg in dir_part.split('/') {
-        for noise in NOISE_DIR_SEGMENTS {
-            if seg == *noise {
-                return Some(noise);
-            }
-        }
-    }
-    None
 }
 
 struct HeaderProbeResult {

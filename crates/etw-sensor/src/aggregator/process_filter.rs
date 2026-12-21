@@ -206,6 +206,11 @@ pub(super) fn is_obvious_sensor_noise(dos_lower: &str) -> bool {
         || dos_lower.contains("\\gpucache\\")
         || dos_lower.contains("\\dxcache\\")
         || dos_lower.contains("\\crashpad\\")
+        || dos_lower.contains("\\tencent\\wetype\\")
+        || dos_lower.contains("\\data_reduction_proxy_leveldb\\")
+        || dos_lower.contains("\\shared_proto_db\\")
+        || dos_lower.contains("\\web applications\\")
         || dos_lower.ends_with(".log")
+        || dos_lower.ends_with(".xlog")
         || dos_lower.ends_with(".etl")
 }

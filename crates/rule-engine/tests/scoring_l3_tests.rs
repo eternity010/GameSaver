@@ -233,3 +233,124 @@ fn shared_root_guard_forces_explicit_files_for_scattered_top_level_saves() {
         }
     }
 }
+
+#[test]
+fn nwjs_chromium_shell_windows_spelling_and_ime_noise_produce_zero_false_save_suggestions() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_root = tmp.path().join("Games/RpgmMzGame");
+    let nw_user_data = tmp.path().join("AppData/Local/rmmz-game/User Data");
+    let nw_default = nw_user_data.join("Default");
+    let wetype_dir = tmp.path().join("AppData/LocalLow/Tencent/WeType");
+
+    let noisy_files = vec![
+        nw_user_data.join("Local State"),
+        nw_user_data.join("chrome_shutdown_ms.txt"),
+        nw_default.join("Preferences"),
+        nw_default.join("Secure Preferences"),
+        nw_default.join("History"),
+        nw_default.join("QuotaManager"),
+        nw_default.join("Web Data"),
+        nw_default.join("Current Session"),
+        nw_default.join("Current Tabs"),
+        nw_default.join("old_GPUCache_014"),
+        nw_default.join("data_reduction_proxy_leveldb/CURRENT"),
+        nw_default.join("data_reduction_proxy_leveldb/LOG"),
+        nw_default.join("data_reduction_proxy_leveldb/LOG.old"),
+        nw_default.join("data_reduction_proxy_leveldb/MANIFEST-000172"),
+        nw_default.join("shared_proto_db/LOG.old"),
+        nw_default.join("shared_proto_db/metadata/LOG.old"),
+        nw_default.join("Web Applications/_nwjs_abc/rmmz-game.ico"),
+        nw_default.join("IndexedDB/chrome-extension_abc_0.indexeddb.leveldb/LOG"),
+        wetype_dir.join("MM_TIP_20261221.xlog"),
+    ];
+    for p in &noisy_files {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, br#"{"chromium":"runtime-state"}"#).unwrap();
+    }
+
+    let t0 = 1_700_000_000_000i64;
+    let file_events: Vec<NormalizedFileEvent> = noisy_files
+        .iter()
+        .map(|p| NormalizedFileEvent {
+            ts_ms: t0 + 25_000,
+            pid: 300,
+            dos_path: p.to_string_lossy().into_owned(),
+            op: FileSemanticOp::AtomicReplace,
+            write_bytes: 512,
+            was_read_before_write: true,
+        })
+        .collect();
+
+    let registry_events = vec![
+        NormalizedRegistryEvent {
+            ts_ms: t0 + 20_000,
+            pid: 300,
+            template_key_path: r"<hkcu>\Software\Microsoft\Spelling\Dictionaries".into(),
+            value_name: "_Global_".into(),
+            value_type: 1,
+            data_len: 16,
+            op: RegistrySemanticOp::SetValue,
+        },
+        NormalizedRegistryEvent {
+            ts_ms: t0 + 21_000,
+            pid: 300,
+            template_key_path: r"<hkcu>\Software\nwjs".into(),
+            value_name: "metricsid".into(),
+            value_type: 1,
+            data_len: 32,
+            op: RegistrySemanticOp::SetValue,
+        },
+        NormalizedRegistryEvent {
+            ts_ms: t0 + 22_000,
+            pid: 300,
+            template_key_path: r"<hkcu>\Software\nwjs\BLBeacon".into(),
+            value_name: "state".into(),
+            value_type: 4,
+            data_len: 4,
+            op: RegistrySemanticOp::SetValue,
+        },
+        NormalizedRegistryEvent {
+            ts_ms: t0 + 23_000,
+            pid: 300,
+            template_key_path: r"<hkcu>\Software\nwjs\StabilityMetrics".into(),
+            value_name: "user_experience_metrics.stability.exited_cleanly".into(),
+            value_type: 4,
+            data_len: 4,
+            op: RegistrySemanticOp::SetValue,
+        },
+    ];
+
+    let session = LearningTraceSession {
+        game_id: "rpgm-mz-clean".into(),
+        install_root: game_root,
+        started_at_ms: t0,
+        ended_at_ms: t0 + 30_000,
+        prior_hint_roots: vec![],
+        file_events,
+        registry_events,
+    };
+
+    let proposal = score_learning_session(&session, &resolver);
+    assert!(
+        proposal.suggested_rule.scopes.is_empty(),
+        "NW.js/Chromium shell, Windows Spelling and WeType IME noise must produce 0 save scopes, got: {:?}",
+        proposal.suggested_rule.scopes
+    );
+    assert!(
+        proposal
+            .file_evaluations
+            .iter()
+            .all(|e| e.verdict == CandidateVerdict::Noise),
+        "all Chromium/IME files must be Noise: {:?}",
+        proposal
+            .file_evaluations
+            .iter()
+            .filter(|e| e.verdict != CandidateVerdict::Noise)
+            .collect::<Vec<_>>()
+    );
+    assert!(proposal
+        .registry_evaluations
+        .iter()
+        .all(|r| r.verdict == CandidateVerdict::Noise));
+}

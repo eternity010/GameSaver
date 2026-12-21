@@ -673,3 +673,29 @@ fn large_file_burst_is_chunked_under_256_events_per_ipc_batch() {
     assert_eq!(total, 600);
     assert_eq!(batches, 3);
 }
+
+#[test]
+fn sensor_drops_nwjs_spelling_and_ime_registry_noise_before_ipc() {
+    let mapper = test_mapper();
+    let sid = "S-1-5-21-1001";
+    for noisy in [
+        r"\REGISTRY\USER\S-1-5-21-1001\Software\Microsoft\Spelling\Dictionaries",
+        r"\REGISTRY\USER\S-1-5-21-1001\Software\nwjs\BLBeacon",
+        r"\REGISTRY\USER\S-1-5-21-1001\Software\nwjs\StabilityMetrics",
+        r"\REGISTRY\USER\S-1-5-21-1001\Software\Tencent\WeType",
+    ] {
+        assert!(
+            mapper.normalize_user_registry_path(noisy, sid).is_none(),
+            "runtime noise registry key `{noisy}` must be dropped at ETW sensor"
+        );
+    }
+    assert_eq!(
+        mapper
+            .normalize_user_registry_path(
+                r"\REGISTRY\USER\S-1-5-21-1001\Software\HT3Studio\DreamOfLadyZombie",
+                sid
+            )
+            .as_deref(),
+        Some(r"<hkcu>\Software\HT3Studio\DreamOfLadyZombie")
+    );
+}

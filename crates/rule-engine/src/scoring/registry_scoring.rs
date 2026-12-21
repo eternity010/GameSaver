@@ -1,10 +1,50 @@
 use super::{CandidateVerdict, EvaluatedRegistryKey, ScoreFactor};
 
+const RUNTIME_NOISE_REGISTRY_PREFIXES: &[&str] = &[
+    "software\\nwjs",
+    "software\\chromium",
+    "software\\google\\chrome",
+    "software\\google\\update",
+    "software\\electron",
+    "software\\mozilla",
+    "software\\valve\\steam",
+    "software\\epicgames",
+    "software\\nvidia corporation",
+    "software\\amd",
+    "software\\ati",
+    "software\\intel",
+    "software\\khronos",
+    "software\\tencent\\wetype",
+    "software\\sogouinput",
+    "software\\baidu",
+    "software\\classes",
+    "software\\policies",
+    "control panel",
+    "environment",
+    "keyboard layout",
+    "volatile environment",
+];
+
 pub(super) fn evaluate_registry_candidate(
     template_key_path: &str,
     values: Vec<String>,
 ) -> EvaluatedRegistryKey {
     let mut factors = Vec::new();
+    if is_system_or_runtime_registry_noise(template_key_path) {
+        factors.push(ScoreFactor {
+            code: "reg_runtime_noise_veto".to_string(),
+            delta: -100,
+            reason: "命中系统组件/浏览器外壳/显卡驱动/输入法运行时注册表键，直接过滤".to_string(),
+        });
+        return EvaluatedRegistryKey {
+            template_key_path: template_key_path.to_string(),
+            values,
+            score: -100,
+            verdict: CandidateVerdict::Noise,
+            factors,
+        };
+    }
+
     let gameplay_values: Vec<&String> = values
         .iter()
         .filter(|v| !is_display_only_reg_value(v))
@@ -42,6 +82,29 @@ pub(super) fn evaluate_registry_candidate(
         verdict: CandidateVerdict::ConfirmedSave,
         factors,
     }
+}
+
+fn is_system_or_runtime_registry_noise(template_key_path: &str) -> bool {
+    let norm = template_key_path
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let subkey = norm
+        .strip_prefix("<hkcu>\\")
+        .or_else(|| norm.strip_prefix("hkcu\\"))
+        .unwrap_or(&norm);
+
+    // 过滤全部 Windows / Office / Edge / Spelling 等 Microsoft 系统组件键（放行 Microsoft Games）
+    if (subkey == "software\\microsoft" || subkey.starts_with("software\\microsoft\\"))
+        && !subkey.starts_with("software\\microsoft\\microsoft games")
+        && !subkey.starts_with("software\\microsoft\\games")
+    {
+        return true;
+    }
+
+    RUNTIME_NOISE_REGISTRY_PREFIXES
+        .iter()
+        .any(|p| subkey == *p || subkey.starts_with(&format!("{p}\\")))
 }
 
 fn is_display_only_reg_value(name: &str) -> bool {

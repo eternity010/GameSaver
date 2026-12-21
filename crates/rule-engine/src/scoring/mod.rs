@@ -1,4 +1,5 @@
 mod file_scoring;
+mod noise_filters;
 mod registry_scoring;
 
 use crate::model::{
