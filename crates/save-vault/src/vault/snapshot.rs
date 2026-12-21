@@ -416,6 +416,12 @@ pub(super) struct ScannedWorkspace {
     touched_objects: Vec<StoredObjectMeta>,
 }
 
+impl ScannedWorkspace {
+    pub(super) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.registries.is_empty()
+    }
+}
+
 pub(super) fn collect_scope_files(
     root: &Path,
     rule: &FileScopeRule,

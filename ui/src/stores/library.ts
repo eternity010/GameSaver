@@ -56,14 +56,29 @@ export const useLibraryStore = defineStore("library", () => {
     coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
   }
 
-  const attentionCount = computed(
-    () =>
-      games.value.filter(
-        (g) => g.hasConflictBranch || g.pendingSuggestionCount > 0 || !g.hasActiveRule,
-      ).length,
-  );
+  // 托管单机主动卸载 = 健康的云端归档态（不计入「需处理」）；原地游戏目录失联 = 意外缺失（计入「需处理」）
+  function isArchivedUninstalled(g: GameListItem): boolean {
+    return g.localBodyPresent === false && g.platformSource === "managed_body";
+  }
 
-  const guardedCount = computed(() => games.value.filter((g) => g.hasActiveRule).length);
+  function isMissingPathAttention(g: GameListItem): boolean {
+    return g.localBodyPresent === false && g.platformSource !== "managed_body";
+  }
+
+  function needsAttention(g: GameListItem): boolean {
+    return (
+      g.hasConflictBranch ||
+      g.pendingSuggestionCount > 0 ||
+      isMissingPathAttention(g) ||
+      (!g.hasActiveRule && !isArchivedUninstalled(g))
+    );
+  }
+
+  const attentionCount = computed(() => games.value.filter(needsAttention).length);
+
+  const guardedCount = computed(
+    () => games.value.filter((g) => g.hasActiveRule && g.localBodyPresent !== false).length,
+  );
 
   const filteredGames = computed(() => {
     const q = searchQuery.value.trim().toLowerCase();
@@ -71,10 +86,8 @@ export const useLibraryStore = defineStore("library", () => {
       if (q && !g.displayName.toLowerCase().includes(q) && !g.gameId.toLowerCase().includes(q)) {
         return false;
       }
-      if (filter.value === "guarded") return g.hasActiveRule;
-      if (filter.value === "attention") {
-        return g.hasConflictBranch || g.pendingSuggestionCount > 0 || !g.hasActiveRule;
-      }
+      if (filter.value === "guarded") return g.hasActiveRule && g.localBodyPresent !== false;
+      if (filter.value === "attention") return needsAttention(g);
       return true;
     });
   });

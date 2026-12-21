@@ -18,6 +18,7 @@ pub struct GameListItem {
     pub active_branch: String,
     pub head_snapshot_id: Option<String>,
     pub has_active_rule: bool,
+    pub local_body_present: bool,
     pub pending_suggestion_count: usize,
     pub has_conflict_branch: bool,
     pub updated_at: i64,
@@ -66,6 +67,7 @@ pub struct BranchSyncSummary {
 #[serde(rename_all = "camelCase")]
 pub struct GameWorkbenchBundle {
     pub game: GameRecord,
+    pub local_body_present: bool,
     pub active_rule: Option<SaveRuleDocument>,
     pub pending_suggestions: Vec<RuleSuggestionRecord>,
     pub branches: Vec<BranchInfo>,

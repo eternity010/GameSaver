@@ -10,8 +10,10 @@ import {
 import {
   Camera,
   CheckCircle2,
+  CloudDownload,
   CloudUpload,
   FileCode2,
+  FolderSync,
   GitBranch,
   ImagePlus,
   Loader2,
@@ -46,6 +48,12 @@ const launching = ref(false);
 const snapshotting = ref(false);
 
 const game = computed(() => vault.game);
+const isManagedUninstalled = computed(
+  () => !vault.localBodyPresent && game.value?.platform_source === "managed_body",
+);
+const isMissingInstallPath = computed(
+  () => !vault.localBodyPresent && game.value?.platform_source !== "managed_body",
+);
 const heroCover = computed(() =>
   game.value ? library.coversByGameId[game.value.game_id] ?? null : null,
 );
@@ -164,7 +172,10 @@ async function handleQuickSync() {
           type="button"
           data-testid="hero-cover-edit-btn"
           title="点击设置或更换游戏封面"
-          class="group/cover relative h-[86px] w-[184px] shrink-0 overflow-hidden rounded-lg border border-slate-700/80 shadow-lg cursor-pointer"
+          :class="[
+            'group/cover relative h-[86px] w-[184px] shrink-0 overflow-hidden rounded-lg border border-slate-700/80 shadow-lg cursor-pointer',
+            !vault.localBodyPresent ? 'opacity-75 grayscale-[35%]' : '',
+          ]"
           @click="library.openCoverPicker(game.game_id)"
         >
           <GameCoverThumb
@@ -211,6 +222,22 @@ async function handleQuickSync() {
           守护运行中 · 热备 {{ activeSession.autosave_count }} 次
         </span>
         <span
+          v-else-if="isManagedUninstalled"
+          data-testid="hero-uninstalled-badge"
+          class="inline-flex items-center gap-1 rounded-full bg-slate-700/60 px-2.5 py-0.5 text-[11px] font-medium text-slate-300"
+        >
+          <CloudDownload :size="12" />
+          本地本体已卸载 · 云端归档
+        </span>
+        <span
+          v-else-if="isMissingInstallPath"
+          data-testid="hero-missing-path-badge"
+          class="inline-flex items-center gap-1 rounded-full bg-warn/15 px-2.5 py-0.5 text-[11px] font-medium text-warn"
+        >
+          <ShieldAlert :size="12" />
+          安装路径失效
+        </span>
+        <span
           v-else-if="vault.activeRule"
           class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2.5 py-0.5 text-[11px] font-medium text-guard"
         >
@@ -248,6 +275,27 @@ async function handleQuickSync() {
 
       <div class="flex shrink-0 items-center gap-2">
       <button
+        v-if="isManagedUninstalled"
+        type="button"
+        data-testid="reinstall-from-store-btn"
+        class="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 cursor-pointer"
+        @click="library.setView('body_ext')"
+      >
+        <CloudDownload :size="14" />
+        前往本体云库重装
+      </button>
+      <button
+        v-else-if="isMissingInstallPath"
+        type="button"
+        data-testid="rebind-missing-root-btn"
+        class="flex items-center gap-1.5 rounded-lg bg-warn px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 cursor-pointer"
+        @click="emit('open-env-tab')"
+      >
+        <FolderSync :size="14" />
+        重绑安装目录
+      </button>
+      <button
+        v-else
         type="button"
         :disabled="launching || Boolean(activeSession)"
         data-testid="launch-game-btn"
@@ -266,8 +314,9 @@ async function handleQuickSync() {
 
       <button
         type="button"
-        :disabled="snapshotting || isBusy || !vault.activeRule"
+        :disabled="snapshotting || isBusy || !vault.activeRule || !vault.localBodyPresent"
         data-testid="manual-snapshot-btn"
+        :title="vault.localBodyPresent ? '立即为当前存档生成快照' : '本地本体未安装，已禁用快照以保护历史存档'"
         class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-slate-700/80 disabled:opacity-45 cursor-pointer"
         @click="handleManualSnapshot"
       >

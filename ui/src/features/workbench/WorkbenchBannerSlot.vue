@@ -2,7 +2,9 @@
 import {
   AlertTriangle,
   Camera,
+  CloudDownload,
   FolderPlus,
+  FolderSync,
   GitCompareArrows,
   Radio,
   Sparkles,
@@ -14,6 +16,8 @@ import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage } from "../../utils/format";
+
+const emit = defineEmits<{ (e: "open-env-tab"): void }>();
 
 const library = useLibraryStore();
 const vault = useVaultStore();
@@ -31,7 +35,15 @@ const activeSession = computed(() =>
   vault.game ? session.activeSessions[vault.game.game_id] ?? null : null,
 );
 const isLearningActive = computed(() => activeSession.value?.mode === "FullLearning");
-const hasWorkspaceDiff = computed(() => Boolean(vault.workspaceDiff?.has_changes));
+const isManagedUninstalled = computed(
+  () => Boolean(vault.game) && !vault.localBodyPresent && vault.game?.platform_source === "managed_body",
+);
+const isMissingInstallPath = computed(
+  () => Boolean(vault.game) && !vault.localBodyPresent && vault.game?.platform_source !== "managed_body",
+);
+const hasWorkspaceDiff = computed(
+  () => vault.localBodyPresent && Boolean(vault.workspaceDiff?.has_changes),
+);
 const changedRegistryCount = computed(
   () => vault.workspaceDiff?.diff.changed_registries.length ?? 0,
 );
@@ -128,6 +140,48 @@ async function quickCommitDiff() {
         正在通过内核遥测自动学习「<strong class="text-white">{{ vault.game?.display_name }}</strong>」的存档位置——请进游戏正常存一次档后退出，系统将在退出瞬间分析并推送路径建议。
       </span>
     </div>
+  </div>
+
+  <div
+    v-else-if="isManagedUninstalled"
+    data-testid="banner-body-uninstalled"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-surface px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-slate-300">
+      <CloudDownload :size="16" class="shrink-0 text-brand" />
+      <span>
+        本地游戏本体已卸载释放空间，历史存档快照与规则均已安全保留；需要游玩时可随时从「本体云库」一键重装并自动恢复存档。
+      </span>
+    </div>
+    <button
+      type="button"
+      class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 font-semibold text-white hover:bg-blue-500 cursor-pointer"
+      @click="library.setView('body_ext')"
+    >
+      <CloudDownload :size="14" />
+      前往本体云库重装
+    </button>
+  </div>
+
+  <div
+    v-else-if="isMissingInstallPath"
+    data-testid="banner-path-missing"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-amber-100">
+      <AlertTriangle :size="16" class="shrink-0 text-warn" />
+      <span>
+        未在当前目录检测到游戏启动程序，可能已被移动或更换盘符；请重新绑定安装目录以恢复存档守护。
+      </span>
+    </div>
+    <button
+      type="button"
+      class="inline-flex items-center gap-1.5 rounded-lg bg-warn px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer"
+      @click="emit('open-env-tab')"
+    >
+      <FolderSync :size="14" />
+      重绑安装目录
+    </button>
   </div>
 
   <div

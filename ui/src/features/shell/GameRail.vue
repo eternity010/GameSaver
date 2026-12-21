@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AlertTriangle, LayoutGrid, Search, ShieldCheck, Sparkles } from "lucide-vue-next";
+import { AlertTriangle, Cloud, LayoutGrid, Search, ShieldCheck, Sparkles } from "lucide-vue-next";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useLibraryStore, type LibraryFilter } from "../../stores/library";
 import { useSessionStore } from "../../stores/session";
@@ -90,7 +90,12 @@ function filterClass(mode: LibraryFilter) {
         @click="library.selectGame(item.gameId)"
       >
         <div class="flex min-w-0 flex-1 items-center gap-2.5">
-          <div class="h-6 w-11 shrink-0 overflow-hidden rounded border border-slate-700/70">
+          <div
+            :class="[
+              'h-6 w-11 shrink-0 overflow-hidden rounded border border-slate-700/70 transition',
+              item.localBodyPresent === false ? 'opacity-55 grayscale-[55%]' : '',
+            ]"
+          >
             <GameCoverThumb
               :game-id="item.gameId"
               :display-name="item.displayName"
@@ -98,7 +103,16 @@ function filterClass(mode: LibraryFilter) {
             />
           </div>
           <div class="min-w-0 flex-1">
-            <div class="truncate font-medium">{{ item.displayName }}</div>
+            <div
+              :class="[
+                'truncate font-medium',
+                item.localBodyPresent === false && item.platformSource === 'managed_body'
+                  ? 'text-slate-400'
+                  : '',
+              ]"
+            >
+              {{ item.displayName }}
+            </div>
             <div class="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
               <span>{{ item.activeBranch }}</span>
               <span
@@ -109,6 +123,20 @@ function filterClass(mode: LibraryFilter) {
               </span>
               <span v-else-if="session.isGameRunning(item.gameId)" class="font-semibold text-guard">
                 · 运行中
+              </span>
+              <span
+                v-else-if="item.localBodyPresent === false && item.platformSource === 'managed_body'"
+                :data-testid="`rail-uninstalled-tag-${item.gameId}`"
+                class="text-slate-400"
+              >
+                · 未安装
+              </span>
+              <span
+                v-else-if="item.localBodyPresent === false"
+                :data-testid="`rail-missing-tag-${item.gameId}`"
+                class="font-medium text-warn"
+              >
+                · 路径失效
               </span>
             </div>
           </div>
@@ -136,6 +164,18 @@ function filterClass(mode: LibraryFilter) {
             :size="14"
             class="text-warn"
             title="有待确认的 L3 学习规则"
+          />
+          <Cloud
+            v-else-if="item.localBodyPresent === false && item.platformSource === 'managed_body'"
+            :size="14"
+            class="text-slate-400"
+            title="本地本体已卸载（存档与云端本体完整保留）"
+          />
+          <AlertTriangle
+            v-else-if="item.localBodyPresent === false"
+            :size="14"
+            class="text-warn"
+            title="游戏安装目录缺失，请重绑路径"
           />
           <ShieldCheck
             v-else-if="item.hasActiveRule"

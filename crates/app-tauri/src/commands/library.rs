@@ -47,6 +47,16 @@ fn resolve_game_identity(
     fp
 }
 
+pub(crate) fn is_local_body_present(game: &GameRecord) -> bool {
+    if !game.install_root.is_dir() {
+        return false;
+    }
+    if game.executable_rel.as_os_str().is_empty() {
+        return true;
+    }
+    game.install_root.join(&game.executable_rel).is_file()
+}
+
 #[tauri::command]
 pub fn library_list_games(
     state: State<'_, DesktopAppState>,
@@ -54,6 +64,7 @@ pub fn library_list_games(
     let games = state.vault.list_games()?;
     let mut out = Vec::with_capacity(games.len());
     for g in games {
+        let local_body_present = is_local_body_present(&g);
         let has_active_rule = state.vault.get_active_rule(&g.game_id).is_ok();
         let pending_suggestion_count = state
             .vault
@@ -75,6 +86,7 @@ pub fn library_list_games(
             active_branch: g.active_branch,
             head_snapshot_id: g.head_snapshot_id,
             has_active_rule,
+            local_body_present,
             pending_suggestion_count,
             has_conflict_branch,
             updated_at: g.updated_at,

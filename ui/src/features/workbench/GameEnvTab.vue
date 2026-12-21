@@ -220,7 +220,7 @@ async function handleDiscardTransfer(transferId: string) {
 
         <div class="flex flex-wrap items-center gap-2">
           <button
-            v-if="isLocalStandalone"
+            v-if="isLocalStandalone && vault.localBodyPresent"
             type="button"
             data-testid="migrate-to-managed-btn"
             :disabled="migrating"
@@ -232,7 +232,7 @@ async function handleDiscardTransfer(transferId: string) {
           </button>
 
           <button
-            v-if="isManagedBody"
+            v-if="isManagedBody && vault.localBodyPresent"
             type="button"
             data-testid="uninstall-managed-btn"
             :disabled="uninstalling"
@@ -241,6 +241,15 @@ async function handleDiscardTransfer(transferId: string) {
           >
             <Trash2 :size="13" />
             卸载本地本体释放空间
+          </button>
+          <button
+            v-else-if="isManagedBody && !vault.localBodyPresent"
+            type="button"
+            data-testid="env-reinstall-store-btn"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
+            @click="library.setView('body_ext')"
+          >
+            前往本体云库下载安装
           </button>
         </div>
       </div>
@@ -314,7 +323,7 @@ async function handleDiscardTransfer(transferId: string) {
         </div>
         <button
           type="button"
-          :disabled="isUploadingBody"
+          :disabled="isUploadingBody || !vault.localBodyPresent"
           class="rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
           @click="handleQuickPackageBody"
         >

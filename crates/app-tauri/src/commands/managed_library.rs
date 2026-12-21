@@ -1,3 +1,7 @@
+use crate::commands::covers::{
+    find_custom_cover_path, resolve_cover_bytes, write_cover_bytes_unchecked,
+};
+use crate::commands::library::is_local_body_present;
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
 use gamesaver_rule_engine::{normalize_for_compare, path_starts_with_ci};
@@ -224,9 +228,9 @@ pub fn uninstall_managed_body_inner(
         ));
     }
 
-    // 卸载前若受保护存档有未提交变更，自动落一条安全快照以防 <gameRoot> 内存档丢失（diff 检查失败必须中断）
+    // 卸载前仅当本地本体确实存在时才自动保护未提交存档，杜绝重复卸载对空目录误提交 0 文件快照
     let mut safety_snapshot_id = None;
-    if state.vault.get_active_rule(game_id).is_ok() {
+    if is_local_body_present(&game) && state.vault.get_active_rule(game_id).is_ok() {
         let diff = state.vault.inspect_workspace_diff(game_id)?;
         if diff.has_changes {
             let device_id = state.device_identity().device_id;
@@ -240,6 +244,14 @@ pub fn uninstall_managed_body_inner(
             })? {
                 safety_snapshot_id = Some(snap.snapshot_id);
             }
+        }
+    }
+
+    // 卸载前若尚无持久化封面，将游戏目录自动识别到的封面（含 RPGM 加密标题图）缓存到本地 covers/，
+    // 确保卸载重启后在库内仍保留封面图
+    if game.install_root.is_dir() && find_custom_cover_path(state, game_id).is_none() {
+        if let Some((_, bytes, "game_dir")) = resolve_cover_bytes(state, &game) {
+            let _ = write_cover_bytes_unchecked(state, game_id, &bytes);
         }
     }
 

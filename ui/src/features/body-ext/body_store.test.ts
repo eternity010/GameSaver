@@ -307,4 +307,82 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     expect(document.body.querySelector(".bg-black\\/75")).toBeNull();
     orphanWrapper.unmount();
   });
+
+  it("treats uninstalled managed_body as archived (not attention), flags missing non-managed path as attention, and blocks empty snapshots", async () => {
+    mockCtrl.handlers.library_list_games = () => [
+      {
+        gameId: "archived_rpg",
+        displayName: "Archived RPG",
+        installRoot: "D:\\GameSaverLibrary\\archived_rpg",
+        executableRel: "Game.exe",
+        platformSource: "managed_body",
+        platformAppId: null,
+        activeBranch: "main",
+        headSnapshotId: "snap-arch-1",
+        hasActiveRule: true,
+        localBodyPresent: false,
+        pendingSuggestionCount: 0,
+        hasConflictBranch: false,
+        updatedAt: 1735003000,
+      },
+      {
+        gameId: "missing_steam",
+        displayName: "Moved Steam Game",
+        installRoot: "Z:\\Missing\\SteamGame",
+        executableRel: "Game.exe",
+        platformSource: "steam",
+        platformAppId: "999999",
+        activeBranch: "main",
+        headSnapshotId: "snap-stm-1",
+        hasActiveRule: true,
+        localBodyPresent: false,
+        pendingSuggestionCount: 0,
+        hasConflictBranch: false,
+        updatedAt: 1735003001,
+      },
+    ];
+    mockCtrl.handlers.vault_get_workbench = (args) => {
+      const id = String(args?.gameId ?? "");
+      const wb = structuredClone(makeSampleWorkbench("hollow_knight"));
+      wb.game.game_id = id;
+      wb.game.display_name = id === "archived_rpg" ? "Archived RPG" : "Moved Steam Game";
+      wb.game.platform_source = id === "archived_rpg" ? "managed_body" : "steam";
+      wb.localBodyPresent = false;
+      wb.workspaceDiff = null;
+      return wb;
+    };
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    const library = useLibraryStore(pinia);
+    // 托管主动卸载不进「需处理」也不进「守护」；非托管路径失联必须计入「需处理 (1)」
+    expect(library.guardedCount).toBe(0);
+    expect(library.attentionCount).toBe(1);
+    expect(wrapper.find('[data-testid="rail-uninstalled-tag-archived_rpg"]').text()).toContain("未安装");
+    expect(wrapper.find('[data-testid="rail-missing-tag-missing_steam"]').text()).toContain("路径失效");
+
+    // 打开已卸载托管游戏：展示云端归档提示与重装入口，禁用手动快照且不展示工作区改动条
+    library.selectGame("archived_rpg");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="hero-uninstalled-badge"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="reinstall-from-store-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="banner-body-uninstalled"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="banner-workspace-diff"]').exists()).toBe(false);
+    expect(
+      (wrapper.find('[data-testid="manual-snapshot-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // 打开路径失效的非托管游戏：展示路径失效警告与重绑目录入口
+    library.selectGame("missing_steam");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="hero-missing-path-badge"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="rebind-missing-root-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="banner-path-missing"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
 });

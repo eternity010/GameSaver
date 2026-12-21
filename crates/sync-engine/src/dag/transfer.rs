@@ -70,7 +70,11 @@ impl SyncCoordinator {
                     self.vault
                         .upsert_branch_tip(game_id, branch_name, &target_tip, false)?;
                     let restored = if game.active_branch == branch_name {
-                        self.vault.restore_snapshot(game_id, &target_tip)?;
+                        self.vault.restore_snapshot_for_fresh_install(
+                            game_id,
+                            &target_tip,
+                            &self.device.device_id,
+                        )?;
                         true
                     } else {
                         false

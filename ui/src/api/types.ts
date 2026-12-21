@@ -68,6 +68,7 @@ export interface GameListItem {
   activeBranch: string;
   headSnapshotId: string | null;
   hasActiveRule: boolean;
+  localBodyPresent?: boolean;
   pendingSuggestionCount: number;
   hasConflictBranch: boolean;
   updatedAt: number;
@@ -207,6 +208,7 @@ export interface BranchSyncSummary {
 
 export interface GameWorkbenchBundle {
   game: GameRecord;
+  localBodyPresent?: boolean;
   activeRule: SaveRuleDocument | null;
   pendingSuggestions: RuleSuggestionRecord[];
   branches: BranchInfo[];

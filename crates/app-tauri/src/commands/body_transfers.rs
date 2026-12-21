@@ -1,5 +1,6 @@
 use crate::commands::body_ext::StoreBodyInstallResult;
 use crate::commands::catalog_sync::{sync_local_custom_covers_up, try_pull_remote_cover};
+use crate::commands::library::is_local_body_present;
 use crate::commands::managed_library::{require_managed_library_root, safe_managed_folder_name};
 use crate::error::AppErrorPayload;
 use crate::events::{emit_event, EVENT_SYNC_TRANSFER_PROGRESS};
@@ -338,9 +339,11 @@ async fn execute_staged_install_inner(
         rec.target_dir = Some(resolved);
     }
 
-    // 替换安装前自动保护已有工作区的未提交存档（diff 失败必须阻断，严禁盲目覆盖目录）
+    // 替换安装前仅当本地本体确实存在时才自动保护工作区未提交存档（已卸载的空目录绝不可误打 0 文件快照覆盖历史 HEAD！）
     let mut safety_snapshot_id = None;
-    if existing_game.is_some() && state.vault.get_active_rule(&rec.game_id).is_ok() {
+    if existing_game.as_ref().is_some_and(is_local_body_present)
+        && state.vault.get_active_rule(&rec.game_id).is_ok()
+    {
         let diff = state.vault.inspect_workspace_diff(&rec.game_id)?;
         if diff.has_changes {
             let device_id = state.device_identity().device_id;
@@ -423,7 +426,12 @@ async fn execute_staged_install_inner(
                 .and_then(|g| g.head_snapshot_id)
         });
         if let Some(snap_id) = local_restore_id {
-            state.vault.restore_snapshot(&rec.game_id, &snap_id)?;
+            let device_id = state.device_identity().device_id;
+            state.vault.restore_snapshot_for_fresh_install(
+                &rec.game_id,
+                &snap_id,
+                &device_id,
+            )?;
             saves_restored = true;
         }
     }

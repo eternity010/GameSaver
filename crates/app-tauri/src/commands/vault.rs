@@ -1,4 +1,5 @@
 use crate::commands::dto::{BranchSyncSummary, GameWorkbenchBundle, VerifyAndGcResult};
+use crate::commands::library::is_local_body_present;
 use crate::error::AppErrorPayload;
 use crate::events::{emit_event, EVENT_VAULT_WORKSPACE_CHANGED};
 use crate::state::DesktopAppState;
@@ -11,26 +12,27 @@ use gamesaver_save_vault::{
 };
 use tauri::{AppHandle, State};
 
-#[tauri::command]
-pub fn vault_get_workbench(
-    state: State<'_, DesktopAppState>,
-    game_id: String,
+pub fn get_workbench_inner(
+    state: &DesktopAppState,
+    game_id: &str,
 ) -> Result<GameWorkbenchBundle, AppErrorPayload> {
-    let game = state.vault.get_game(&game_id)?;
-    let active_rule = state.vault.get_active_rule(&game_id).ok();
-    let pending_suggestions = state.vault.list_rule_suggestions(Some(&game_id), true)?;
-    let branches = state.vault.list_branches(&game_id)?;
+    let game = state.vault.get_game(game_id)?;
+    let local_body_present = is_local_body_present(&game);
+    let active_rule = state.vault.get_active_rule(game_id).ok();
+    let pending_suggestions = state.vault.list_rule_suggestions(Some(game_id), true)?;
+    let branches = state.vault.list_branches(game_id)?;
     let snapshots = state
         .vault
-        .list_snapshots(&game_id, Some(&game.active_branch), 100)?;
-    let workspace_diff = if active_rule.is_some() {
-        state.vault.inspect_workspace_diff(&game_id).ok()
+        .list_snapshots(game_id, Some(&game.active_branch), 100)?;
+    // 本体已卸载或路径缺失时不计算工作区差异，避免将空 <gameRoot> 误判为「删除全部存档」
+    let workspace_diff = if local_body_present && active_rule.is_some() {
+        state.vault.inspect_workspace_diff(game_id).ok()
     } else {
         None
     };
     let sync_refs = state
         .vault
-        .list_sync_refs_for_game(&game_id, &game.active_branch)?
+        .list_sync_refs_for_game(game_id, &game.active_branch)?
         .into_iter()
         .map(|sr| {
             let in_sync_with_head = game.head_snapshot_id.is_some()
@@ -48,6 +50,7 @@ pub fn vault_get_workbench(
 
     Ok(GameWorkbenchBundle {
         game,
+        local_body_present,
         active_rule,
         pending_suggestions,
         branches,
@@ -55,6 +58,39 @@ pub fn vault_get_workbench(
         workspace_diff,
         sync_refs,
     })
+}
+
+#[tauri::command]
+pub fn vault_get_workbench(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+) -> Result<GameWorkbenchBundle, AppErrorPayload> {
+    get_workbench_inner(&state, &game_id)
+}
+
+pub fn commit_snapshot_inner(
+    state: &DesktopAppState,
+    game_id: &str,
+    note: Option<String>,
+    pin: bool,
+    force: bool,
+) -> Result<Option<SnapshotSummary>, AppErrorPayload> {
+    let game = state.vault.get_game(game_id)?;
+    if !is_local_body_present(&game) {
+        return Err(AppErrorPayload::validation(
+            "本地游戏本体未安装或安装目录不可访问，已阻止提交空快照以保护历史存档；请先重装本体或重绑安装目录",
+        ));
+    }
+    let device_id = state.device_identity().device_id;
+    let summary = state.vault.commit_snapshot(CommitSnapshotRequest {
+        game_id: game_id.to_string(),
+        kind: SnapshotKind::Manual,
+        device_id,
+        note,
+        skip_if_unchanged: !force,
+        pinned: pin,
+    })?;
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -66,15 +102,13 @@ pub fn vault_commit_snapshot(
     pin: Option<bool>,
     force: Option<bool>,
 ) -> Result<Option<SnapshotSummary>, AppErrorPayload> {
-    let device_id = state.device_identity().device_id;
-    let summary = state.vault.commit_snapshot(CommitSnapshotRequest {
-        game_id: game_id.clone(),
-        kind: SnapshotKind::Manual,
-        device_id,
+    let summary = commit_snapshot_inner(
+        &state,
+        &game_id,
         note,
-        skip_if_unchanged: !force.unwrap_or(false),
-        pinned: pin.unwrap_or(false),
-    })?;
+        pin.unwrap_or(false),
+        force.unwrap_or(false),
+    )?;
     if let Some(s) = &summary {
         emit_event(
             &app,
@@ -131,6 +165,12 @@ pub fn vault_switch_branch(
     target_branch: String,
 ) -> Result<RestoreReport, AppErrorPayload> {
     let _game_lock = state.try_lock_game_op(&game_id, "切换分支")?;
+    let game = state.vault.get_game(&game_id)?;
+    if !is_local_body_present(&game) {
+        return Err(AppErrorPayload::validation(
+            "本地游戏本体未安装或安装目录不可访问，请先重装本体或重绑目录后再切换分支",
+        ));
+    }
     let device_id = state.device_identity().device_id;
     let report = state
         .vault
@@ -155,6 +195,12 @@ pub fn vault_restore_snapshot(
     snapshot_id: String,
 ) -> Result<RestoreReport, AppErrorPayload> {
     let _game_lock = state.try_lock_game_op(&game_id, "恢复快照")?;
+    let game = state.vault.get_game(&game_id)?;
+    if !is_local_body_present(&game) {
+        return Err(AppErrorPayload::validation(
+            "本地游戏本体未安装或安装目录不可访问，请先重装本体或重绑目录后再恢复快照",
+        ));
+    }
     let device_id = state.device_identity().device_id;
     let report = state
         .vault

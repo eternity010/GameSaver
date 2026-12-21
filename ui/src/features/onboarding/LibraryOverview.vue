@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  Cloud,
   FolderSearch,
   GitBranch,
   ImagePlus,
@@ -56,7 +57,12 @@ const session = useSessionStore();
         @click="library.selectGame(game.gameId)"
       >
         <div>
-          <div class="relative aspect-[460/215] w-full overflow-hidden border-b border-slate-800/80">
+          <div
+            :class="[
+              'relative aspect-[460/215] w-full overflow-hidden border-b border-slate-800/80',
+              game.localBodyPresent === false ? 'opacity-65 grayscale-[45%]' : '',
+            ]"
+          >
             <GameCoverThumb
               :game-id="game.gameId"
               :display-name="game.displayName"
@@ -114,6 +120,20 @@ const session = useSessionStore();
           >
             <Sparkles :size="13" />
             待确认规则
+          </span>
+          <span
+            v-else-if="game.localBodyPresent === false && game.platformSource === 'managed_body'"
+            class="flex items-center gap-1 text-slate-400"
+          >
+            <Cloud :size="13" />
+            未安装 · 云端归档
+          </span>
+          <span
+            v-else-if="game.localBodyPresent === false"
+            class="flex items-center gap-1 font-medium text-warn"
+          >
+            <AlertTriangle :size="13" />
+            路径缺失
           </span>
           <span
             v-else-if="game.hasActiveRule"

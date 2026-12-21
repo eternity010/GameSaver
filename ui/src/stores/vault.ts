@@ -33,6 +33,7 @@ export const useVaultStore = defineStore("vault", () => {
   const loading = ref(false);
 
   const game = ref<GameRecord | null>(null);
+  const localBodyPresent = ref(true);
   const activeRule = ref<SaveRuleDocument | null>(null);
   const pendingSuggestions = ref<RuleSuggestionRecord[]>([]);
   const branches = ref<BranchInfo[]>([]);
@@ -58,6 +59,7 @@ export const useVaultStore = defineStore("vault", () => {
       if (gen !== loadGeneration.value) return;
       loadedGameId.value = gameId;
       game.value = bundle.game;
+      localBodyPresent.value = bundle.localBodyPresent ?? true;
       activeRule.value = bundle.activeRule;
       pendingSuggestions.value = bundle.pendingSuggestions;
       branches.value = bundle.branches;
@@ -68,6 +70,7 @@ export const useVaultStore = defineStore("vault", () => {
       if (gen === loadGeneration.value) {
         loadedGameId.value = null;
         game.value = null;
+        localBodyPresent.value = true;
         activeRule.value = null;
         pendingSuggestions.value = [];
         branches.value = [];
@@ -204,6 +207,7 @@ export const useVaultStore = defineStore("vault", () => {
     loadGeneration,
     loading,
     game,
+    localBodyPresent,
     activeRule,
     pendingSuggestions,
     branches,

@@ -101,3 +101,150 @@ async fn plain_remote_verification_rejects_encrypted_remote_repo_json_and_live_s
     assert!(!state.settings.lock().unwrap().hot_snapshot_enabled);
     assert_eq!(state.settings.lock().unwrap().hot_snapshot_cooldown_sec, 180);
 }
+
+#[tokio::test]
+async fn uninstalled_managed_body_caches_cover_suppresses_empty_diff_blocks_empty_commit_and_reinstall_skips_zero_pre_restore()
+{
+    use gamesaver_app_lib::commands::{
+        commit_snapshot_inner, get_cover_inner, get_workbench_inner, install_remote_body_inner,
+        package_game_inner,
+    };
+    use gamesaver_rule_engine::{
+        FileScopePolicy, FileScopeRule, RuleSource, SaveRuleDocument, ScopeRule,
+        RULE_SCHEMA_VERSION,
+    };
+    use gamesaver_save_vault::{CommitSnapshotRequest, SnapshotKind};
+
+    let tmp = TempDir::new().unwrap();
+    let cloud_root = tmp.path().join("cloud-repo");
+    fs::create_dir_all(&cloud_root).unwrap();
+
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let managed_root = tmp.path().join("ManagedLib");
+    state.settings.lock().unwrap().managed_library_root =
+        Some(managed_root.to_string_lossy().into_owned());
+
+    let sealed = state
+        .seal_remote_config(&StoredRemoteConfig::OpenDal(OpenDalDriverConfig::Fs {
+            root: cloud_root.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+    state
+        .vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "cloud-1".into(),
+            name: "Local Cloud".into(),
+            driver: "fs".into(),
+            config_encrypted: sealed,
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+
+    let game_dir = managed_root.join("rpgm-demo");
+    fs::create_dir_all(game_dir.join("save")).unwrap();
+    fs::create_dir_all(game_dir.join("img/titles1")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ-body").unwrap();
+    fs::write(game_dir.join("save/file1.rmmzsave"), b"save-slot-1").unwrap();
+    let mut title_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    title_png.resize(5000, 0x42);
+    fs::write(game_dir.join("img/titles1/title.png"), &title_png).unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "rpgm-demo".into(),
+            display_name: "RPGM Demo".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+    state
+        .vault
+        .set_active_rule(
+            "rpgm-demo",
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: "rpgm-demo".into(),
+                source: RuleSource::EnginePlugin,
+                confidence: 88,
+                steam_id_format: None,
+                scopes: vec![ScopeRule::File(FileScopeRule {
+                    id: "rpgm-save".into(),
+                    root: "<gameRoot>/save".into(),
+                    policy: FileScopePolicy::IncludeGlobs,
+                    include: vec!["*.rmmzsave".into()],
+                    exclude: vec![],
+                    max_file_bytes: 64 * 1024 * 1024,
+                    max_file_count: 1000,
+                })],
+                notes: vec![],
+            },
+        )
+        .unwrap();
+    state
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "rpgm-demo".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "dev-1".into(),
+            note: Some("baseline".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap();
+
+    let manifest = package_game_inner(&state, "cloud-1", "rpgm-demo")
+        .await
+        .unwrap();
+
+    // 1. Uninstall managed body: game_dir cover must be persisted locally so it survives restart!
+    uninstall_managed_body_inner(&state, "rpgm-demo").unwrap();
+    assert!(!game_dir.exists());
+    let persisted_cover = get_cover_inner(&state, "rpgm-demo").unwrap();
+    assert!(
+        persisted_cover.is_some(),
+        "game_dir cover must be cached locally before deleting install_root"
+    );
+
+    // 2. Workbench reports local_body_present=false, suppresses false 'deleted saves' diff, and blocks empty snapshot commits
+    let wb_uninstalled = get_workbench_inner(&state, "rpgm-demo").unwrap();
+    assert!(!wb_uninstalled.local_body_present);
+    assert!(
+        wb_uninstalled.workspace_diff.is_none(),
+        "uninstalled game must not report false 'removed files' workspaceDiff"
+    );
+    let commit_err = commit_snapshot_inner(&state, "rpgm-demo", None, false, false).unwrap_err();
+    assert_eq!(commit_err.code, "VALIDATION_ERROR");
+
+    // 3. Reinstall pure body from cloud: restores save/file1.rmmzsave WITHOUT creating a junk 0-file pre_restore snapshot!
+    let installed = install_remote_body_inner(
+        &state,
+        "cloud-1",
+        "rpgm-demo",
+        &manifest.version_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(installed.saves_restored);
+    assert_eq!(
+        fs::read(game_dir.join("save/file1.rmmzsave")).unwrap(),
+        b"save-slot-1"
+    );
+    let wb_reinstalled = get_workbench_inner(&state, "rpgm-demo").unwrap();
+    assert!(wb_reinstalled.local_body_present);
+    assert_eq!(
+        wb_reinstalled.snapshots.len(),
+        1,
+        "fresh pure-body reinstall onto empty save dir must skip creating a 0-file pre_restore snapshot, got: {:?}",
+        wb_reinstalled
+            .snapshots
+            .iter()
+            .map(|s| (&s.kind, s.file_count))
+            .collect::<Vec<_>>()
+    );
+    assert!(!wb_reinstalled.workspace_diff.unwrap().has_changes);
+}

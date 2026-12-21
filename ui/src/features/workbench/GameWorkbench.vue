@@ -56,7 +56,7 @@ function handleExportFromHero() {
         @open-env-tab="activeTab = 'env'"
       />
 
-      <WorkbenchBannerSlot />
+      <WorkbenchBannerSlot @open-env-tab="activeTab = 'env'" />
 
       <TabsRoot v-model="activeTab" class="space-y-4">
         <TabsList class="inline-flex gap-1 rounded-lg border border-slate-800 bg-surface p-1">
