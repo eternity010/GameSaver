@@ -8,7 +8,7 @@ pub use staging::{atomic_swap_directory, check_disk_space, StagingStore};
 pub use types::{
     BodyArchiveError, BodyInstallReport, BodyProgressFn, BodyTransferDirection, BodyTransferPhase,
     BodyTransferProgress, BodyTransferRecord, BodyTransferStatus, RecordUpdateFn,
-    RemoteBodyGameGroup, RemoteBodyManifest,
+    RemoteBodyGameGroup, RemoteBodyManifest, RemoteBodyVolume,
 };
 
 use gamesaver_sync_engine::{BodyExclusionProvider, PayloadCodec, RemoteStorage, SyncError};
@@ -20,15 +20,18 @@ use types::now_unix;
 use uuid::Uuid;
 
 pub(crate) const BODIES_PREFIX: &str = "gamesaver-v2/bodies";
+/// 超过该体积自动按 512 MiB 分卷上传/下载（避开百度网盘 4 GiB/1024 分片与各类代理单文件限制）
+pub const DEFAULT_VOLUME_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 彻底解耦的可选扩展模块（ADR-007）：
 /// - 只通过 `BodyExclusionProvider` 单向读取 `<gameRoot>` 内受保护存档排除规则；
-/// - 全程磁盘流式 Staging（打包、校验、分片上传、下载、原子解压均恒定低内存）；
-/// - 持久化任务状态机支持崩溃恢复、任意阶段取消、阶段级断点续传与暂存清理。
+/// - 全程磁盘流式 Staging（ZIP64 + 512 MiB 自动分卷 + 恒定低内存）；
+/// - 持久化任务状态机支持崩溃恢复、任意阶段取消、阶段/分卷级断点续传与暂存清理。
 pub struct BodyArchiveService {
     pub(crate) storage: Arc<dyn RemoteStorage>,
     pub(crate) codec: Arc<dyn PayloadCodec>,
     pub(crate) exclusions: Arc<dyn BodyExclusionProvider>,
+    pub(crate) volume_max_bytes: u64,
 }
 
 impl BodyArchiveService {
@@ -41,7 +44,13 @@ impl BodyArchiveService {
             storage,
             codec,
             exclusions,
+            volume_max_bytes: DEFAULT_VOLUME_MAX_BYTES,
         }
+    }
+
+    pub fn with_volume_max_bytes(mut self, bytes: u64) -> Self {
+        self.volume_max_bytes = bytes.max(1024);
+        self
     }
 
     pub async fn package_and_upload(
@@ -97,6 +106,7 @@ impl BodyArchiveService {
             total_raw_bytes: 0,
             archive_blake3: None,
             excluded_patterns: Vec::new(),
+            uploaded_volumes: Vec::new(),
             multipart_resume: None,
             staging_bytes: 0,
             error_message: None,
@@ -179,6 +189,16 @@ impl BodyArchiveService {
     ) -> Result<(), BodyArchiveError> {
         let man_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.manifest.json");
         let zip_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.zip");
+        if let Ok(wire) = self.storage.read(&man_remote).await {
+            if let Ok(plain) = self.codec.decode(&man_remote, &wire) {
+                if let Ok(manifest) = serde_json::from_slice::<RemoteBodyManifest>(&plain) {
+                    for vol in manifest.volumes {
+                        let vol_remote = format!("{BODIES_PREFIX}/{game_id}/{}", vol.remote_name);
+                        let _ = self.storage.delete(&vol_remote).await;
+                    }
+                }
+            }
+        }
         self.storage.delete(&man_remote).await?;
         let _ = self.storage.delete(&zip_remote).await;
         Ok(())
@@ -229,6 +249,7 @@ impl BodyArchiveService {
             total_raw_bytes: 0,
             archive_blake3: None,
             excluded_patterns: Vec::new(),
+            uploaded_volumes: Vec::new(),
             multipart_resume: None,
             staging_bytes: 0,
             error_message: None,

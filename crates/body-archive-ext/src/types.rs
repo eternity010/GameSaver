@@ -51,6 +51,14 @@ pub enum BodyArchiveError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteBodyVolume {
+    pub index: usize,
+    pub remote_name: String,
+    pub bytes: u64,
+    pub blake3: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteBodyManifest {
     pub format_version: u32,
@@ -63,6 +71,8 @@ pub struct RemoteBodyManifest {
     pub archive_bytes: u64,
     pub archive_blake3: String,
     pub excluded_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<RemoteBodyVolume>,
     pub created_at: i64,
 }
 
@@ -194,6 +204,8 @@ pub struct BodyTransferRecord {
     pub archive_blake3: Option<String>,
     #[serde(default)]
     pub excluded_patterns: Vec<String>,
+    #[serde(default)]
+    pub uploaded_volumes: Vec<RemoteBodyVolume>,
     #[serde(default)]
     pub multipart_resume: Option<MultipartResumeState>,
     #[serde(default)]

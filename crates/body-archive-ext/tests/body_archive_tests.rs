@@ -310,6 +310,7 @@ async fn staged_upload_failure_preserves_archive_retry_skips_repackaging_and_aut
         total_raw_bytes: 0,
         archive_blake3: None,
         excluded_patterns: vec![],
+        uploaded_volumes: vec![],
         multipart_resume: None,
         staging_bytes: 0,
         error_message: None,
@@ -422,6 +423,7 @@ async fn staged_install_recovers_interrupted_skips_download_and_swaps_atomically
         total_raw_bytes: 0,
         archive_blake3: None,
         excluded_patterns: vec![],
+        uploaded_volumes: vec![],
         multipart_resume: None,
         staging_bytes: 0,
         error_message: None,
@@ -493,4 +495,129 @@ async fn staged_install_recovers_interrupted_skips_download_and_swaps_atomically
     // 清理测试：discard_record 彻底删除暂存记录
     let _ = store.discard_record(&rec.transfer_id).unwrap();
     assert!(store.load_all().is_empty());
+}
+
+#[tokio::test]
+async fn multi_volume_upload_failure_resumes_remaining_volumes_and_installs_cleanly() {
+    use gamesaver_body_archive_ext::archive::should_store_without_deflate;
+
+    assert!(should_store_without_deflate("Data/movie.mp4"));
+    assert!(should_store_without_deflate("Data/sharedassets0.resource"));
+    assert!(!should_store_without_deflate("Game.exe"));
+    assert!(!should_store_without_deflate("Data/config.json"));
+
+    let tmp = TempDir::new().unwrap();
+    let game_dir = tmp.path().join("Games/HugeUnityGame");
+    fs::create_dir_all(game_dir.join("Data")).unwrap();
+    // 伪随机不可压缩载荷，确保归档体积 > 12 KiB 从而触发 4 KiB 分卷切分
+    let mut payload = vec![0u8; 14_000];
+    let mut state: u32 = 0x1234_5678;
+    for b in &mut payload {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (state >> 24) as u8;
+    }
+    fs::write(game_dir.join("HugeGame.exe"), b"MZ-huge-unity-bin").unwrap();
+    fs::write(game_dir.join("Data/cutscene.mp4"), &payload).unwrap();
+
+    let resolver = Arc::new(DefaultPathResolver::new(MachinePathContext::default()));
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver,
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    let fault_storage = Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let storage: Arc<dyn RemoteStorage> = fault_storage.clone();
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+    let service = BodyArchiveService::new(
+        storage.clone(),
+        repo.codec,
+        Arc::new(VaultBodyExclusionProvider::new(vault)),
+    )
+    .with_volume_max_bytes(4096);
+
+    let store = StagingStore::new(tmp.path().join("staging-index"));
+    let mut rec = BodyTransferRecord {
+        transfer_id: "tx-multivol-1".into(),
+        game_id: "huge-unity".into(),
+        game_name: "Huge Unity".into(),
+        remote_id: "baidu".into(),
+        direction: BodyTransferDirection::Upload,
+        status: BodyTransferStatus::Queued,
+        phase: BodyTransferPhase::Queued,
+        stage: "queued".into(),
+        percent: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        done_files: 0,
+        total_files: 0,
+        source_dir: Some(game_dir.clone()),
+        executable_rel: Some("HugeGame.exe".into()),
+        target_dir: None,
+        version_id: Some("ver-mv-1".into()),
+        payload_dir: None,
+        archive_path: None,
+        archive_ready: false,
+        archive_bytes: 0,
+        total_raw_bytes: 0,
+        archive_blake3: None,
+        excluded_patterns: vec![],
+        uploaded_volumes: vec![],
+        multipart_resume: None,
+        staging_bytes: 0,
+        error_message: None,
+        created_at: 300,
+        updated_at: 300,
+    };
+
+    // 第 1 卷成功，第 2 卷注入断网失败
+    let writes_before = fault_storage.write_count();
+    fault_storage.fail_once_on_write(writes_before + 2);
+    let _ = service
+        .run_staged_upload(&store, &mut rec, None, Arc::new(AtomicBool::new(false)), None)
+        .await
+        .unwrap_err();
+    assert_eq!(rec.status, BodyTransferStatus::Failed);
+    assert!(rec.archive_ready);
+    assert_eq!(rec.uploaded_volumes.len(), 1, "第 0 卷已成功落盘，重试时应直接跳过");
+
+    // 续传重试：必须跳过打包、跳过第 0 卷，仅上传剩余分卷 + manifest
+    let writes_before_retry = fault_storage.write_count();
+    let manifest = service
+        .run_staged_upload(&store, &mut rec, None, Arc::new(AtomicBool::new(false)), None)
+        .await
+        .unwrap();
+    assert!(manifest.volumes.len() >= 3, "大归档应自动拆分为多个分卷");
+    let retry_writes = fault_storage.write_count() - writes_before_retry;
+    assert_eq!(
+        retry_writes,
+        (manifest.volumes.len() - 1) + 1,
+        "重试仅应写入剩余分卷 + manifest，不重复上传第 0 卷"
+    );
+    assert_eq!(rec.staging_bytes, 0);
+
+    // 验证多卷下载拼装 + 整包校验 + 解压还原字节级一致
+    let install_target = tmp.path().join("Installed/HugeUnity");
+    let rep = service
+        .install_remote_body("huge-unity", &manifest.version_id, &install_target)
+        .await
+        .unwrap();
+    assert_eq!(rep.extracted_files, 2);
+    assert_eq!(fs::read(install_target.join("Data/cutscene.mp4")).unwrap(), payload);
+
+    // 验证删除远端版本会连带清理全部分卷文件
+    service
+        .delete_remote_version("huge-unity", &manifest.version_id)
+        .await
+        .unwrap();
+    let leftovers: Vec<String> = fault_storage
+        .all_paths()
+        .into_iter()
+        .filter(|p| p.contains("huge-unity"))
+        .collect();
+    assert!(leftovers.is_empty(), "删除版本后不应残留分卷：{leftovers:?}");
 }

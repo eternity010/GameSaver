@@ -1,4 +1,4 @@
-use crate::archive::{extract_zip_file_to_dir, hash_file_blake3};
+use crate::archive::{concat_volumes_to_file, extract_zip_file_to_dir, hash_file_blake3};
 use crate::staging::{
     atomic_swap_directory, check_disk_space, compute_record_staging_bytes, sibling_temp_path,
     StagingStore,
@@ -11,12 +11,12 @@ use crate::types::{
 use crate::{emit_record, finalize_error_record, map_sync_err, BodyArchiveService, BODIES_PREFIX};
 use gamesaver_sync_engine::{CancelFlag, FileTransferOptions, SyncError, TransferProgressFn};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 impl BodyArchiveService {
-    /// 带持久化状态机、磁盘流式下载、校验跳过续传与原子目录替换的云端本体安装
+    /// 带持久化状态机、磁盘流式下载（支持单包与 512 MiB 多分卷续传）、校验跳过与原子目录替换的本体安装
     pub async fn run_staged_install(
         &self,
         store: &StagingStore,
@@ -130,87 +130,36 @@ impl BodyArchiveService {
             emit_record(&on_update, rec);
         } else {
             fs::create_dir_all(&payload_dir)?;
-            check_disk_space(&payload_dir, manifest.archive_bytes)?;
-
-            let zip_remote = format!("{BODIES_PREFIX}/{}/{version_id}.zip", rec.game_id);
-            let dl_part = payload_dir.join("download.wire.part");
-            let shared_rec = Arc::new(Mutex::new(rec.clone()));
-            let dl_cb: Option<TransferProgressFn> = {
-                let live = shared_rec.clone();
-                let upd = on_update.clone();
-                let fallback_total = manifest.archive_bytes;
-                Some(Arc::new(move |done: u64, total: u64| {
-                    let denom = if total > 0 { total } else { fallback_total };
-                    let ratio = if denom > 0 {
-                        (done as f64 / denom as f64).min(1.0)
-                    } else {
-                        1.0
-                    };
-                    let pct = (5 + (ratio * 60.0) as u8).min(65);
-                    let mut guard = live.lock().unwrap();
-                    guard.phase = BodyTransferPhase::Downloading;
-                    guard.stage = format!("正在流式下载云端本体压缩包 ({pct}%)");
-                    guard.done_bytes = done;
-                    guard.total_bytes = denom.max(done);
-                    guard.percent = pct;
-                    guard.updated_at = now_unix();
-                    if let Some(cb) = &upd {
-                        cb(&guard);
-                    }
-                }) as TransferProgressFn)
-            };
-
-            let dl_res = self
-                .storage
-                .read_to_file(
-                    &zip_remote,
-                    &dl_part,
-                    FileTransferOptions {
-                        on_progress: dl_cb,
-                        cancel: Some(cancel.clone()),
-                        resume: None,
-                        on_checkpoint: None,
-                    },
-                )
-                .await;
-            if let Err(e) = dl_res {
-                let _ = fs::remove_file(&dl_part);
-                return Err(map_sync_err(e));
-            }
-
-            rec.phase = BodyTransferPhase::Verifying;
-            rec.percent = 67;
-            rec.done_bytes = manifest.archive_bytes;
-            rec.total_bytes = manifest.archive_bytes;
-            rec.stage = "正在流式校验本体包 BLAKE3 完整性...".to_string();
-            rec.updated_at = now_unix();
-            store.save_record(rec)?;
-            emit_record(&on_update, rec);
-
-            if self.codec.is_encrypted() {
-                let wire = fs::read(&dl_part)?;
-                let plain = self.codec.decode(&zip_remote, &wire)?;
-                fs::write(&archive_path, &plain)?;
-                let _ = fs::remove_file(&dl_part);
+            let needed = if manifest.volumes.is_empty() {
+                manifest.archive_bytes
             } else {
-                if archive_path.exists() {
-                    let _ = fs::remove_file(&archive_path);
-                }
-                fs::rename(&dl_part, &archive_path)?;
-            }
+                manifest.archive_bytes.saturating_mul(2)
+            };
+            check_disk_space(&payload_dir, needed)?;
 
-            let verify_path = archive_path.clone();
-            let verify_cancel = Some(cancel.clone());
-            let (actual_hash, _) =
-                tokio::task::spawn_blocking(move || hash_file_blake3(&verify_path, verify_cancel))
-                    .await
-                    .map_err(|e| BodyArchiveError::Io(std::io::Error::other(e.to_string())))??;
-            if actual_hash != manifest.archive_blake3 {
-                let _ = fs::remove_file(&archive_path);
-                return Err(BodyArchiveError::IntegrityMismatch {
-                    expected: manifest.archive_blake3,
-                    actual: actual_hash,
-                });
+            if manifest.volumes.is_empty() {
+                self.download_single_archive(
+                    store,
+                    rec,
+                    &manifest,
+                    &payload_dir,
+                    &archive_path,
+                    &version_id,
+                    cancel.clone(),
+                    &on_update,
+                )
+                .await?;
+            } else {
+                self.download_and_assemble_volumes(
+                    store,
+                    rec,
+                    &manifest,
+                    &payload_dir,
+                    &archive_path,
+                    cancel.clone(),
+                    &on_update,
+                )
+                .await?;
             }
             rec.archive_ready = true;
             rec.staging_bytes = compute_record_staging_bytes(rec);
@@ -236,10 +185,10 @@ impl BodyArchiveService {
         emit_record(&on_update, rec);
 
         let live_rec = Arc::new(Mutex::new(rec.clone()));
-        let extract_cb: Option<BodyProgressFn> = on_update.as_ref().map(|upd| {
-            let upd = upd.clone();
+        let extract_cb: Option<BodyProgressFn> = {
+            let upd = on_update.clone();
             let live = live_rec.clone();
-            Arc::new(move |p: BodyTransferProgress| {
+            Some(Arc::new(move |p: BodyTransferProgress| {
                 let mut guard = live.lock().unwrap();
                 guard.phase = BodyTransferPhase::Extracting;
                 guard.stage = p.stage;
@@ -249,9 +198,11 @@ impl BodyArchiveService {
                 guard.total_files = p.total_files;
                 guard.percent = p.percent;
                 guard.updated_at = now_unix();
-                upd(&guard);
-            }) as BodyProgressFn
-        });
+                if let Some(cb) = &upd {
+                    cb(&guard);
+                }
+            }) as BodyProgressFn)
+        };
 
         let zip_in = archive_path.clone();
         let out_tmp = extract_dir.clone();
@@ -270,7 +221,13 @@ impl BodyArchiveService {
         })
         .await
         .map_err(|e| BodyArchiveError::Io(std::io::Error::other(e.to_string())))?;
-
+        {
+            let latest = live_rec.lock().unwrap();
+            rec.done_bytes = latest.done_bytes;
+            rec.total_bytes = latest.total_bytes;
+            rec.done_files = latest.done_files;
+            rec.percent = latest.percent;
+        }
         let extracted_files = match extracted_res {
             Ok(n) => n,
             Err(e) => {
@@ -315,5 +272,233 @@ impl BodyArchiveService {
             executable_rel: manifest.executable_rel.clone(),
         };
         Ok((manifest, report))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_single_archive(
+        &self,
+        store: &StagingStore,
+        rec: &mut BodyTransferRecord,
+        manifest: &RemoteBodyManifest,
+        payload_dir: &Path,
+        archive_path: &Path,
+        version_id: &str,
+        cancel: CancelFlag,
+        on_update: &Option<RecordUpdateFn>,
+    ) -> Result<(), BodyArchiveError> {
+        let zip_remote = format!("{BODIES_PREFIX}/{}/{version_id}.zip", rec.game_id);
+        let dl_part = payload_dir.join("download.wire.part");
+        self.stream_download_part(
+            rec,
+            &zip_remote,
+            &dl_part,
+            0,
+            manifest.archive_bytes,
+            None,
+            cancel.clone(),
+            on_update,
+        )
+        .await?;
+
+        rec.phase = BodyTransferPhase::Verifying;
+        rec.percent = 67;
+        rec.done_bytes = manifest.archive_bytes;
+        rec.total_bytes = manifest.archive_bytes;
+        rec.stage = "正在流式校验本体包 BLAKE3 完整性...".to_string();
+        rec.updated_at = now_unix();
+        store.save_record(rec)?;
+        emit_record(on_update, rec);
+
+        self.finalize_wire_download(&zip_remote, &dl_part, archive_path)?;
+        let verify_path = archive_path.to_path_buf();
+        let verify_cancel = Some(cancel);
+        let (actual_hash, _) =
+            tokio::task::spawn_blocking(move || hash_file_blake3(&verify_path, verify_cancel))
+                .await
+                .map_err(|e| BodyArchiveError::Io(std::io::Error::other(e.to_string())))??;
+        if actual_hash != manifest.archive_blake3 {
+            let _ = fs::remove_file(archive_path);
+            return Err(BodyArchiveError::IntegrityMismatch {
+                expected: manifest.archive_blake3.clone(),
+                actual: actual_hash,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_and_assemble_volumes(
+        &self,
+        store: &StagingStore,
+        rec: &mut BodyTransferRecord,
+        manifest: &RemoteBodyManifest,
+        payload_dir: &Path,
+        archive_path: &Path,
+        cancel: CancelFlag,
+        on_update: &Option<RecordUpdateFn>,
+    ) -> Result<(), BodyArchiveError> {
+        let total_vols = manifest.volumes.len();
+        let mut part_paths: Vec<PathBuf> = Vec::with_capacity(total_vols);
+        let mut completed_bytes: u64 = 0;
+
+        for vol in &manifest.volumes {
+            let vol_path = payload_dir.join(format!("dl_vol_{:03}.part", vol.index));
+            // 分卷级断点续传：本地已有且 BLAKE3 匹配的分卷直接跳过
+            let already_ok = if vol_path.is_file() {
+                let p = vol_path.clone();
+                let c = Some(cancel.clone());
+                matches!(
+                    tokio::task::spawn_blocking(move || hash_file_blake3(&p, c))
+                        .await
+                        .map_err(|e| BodyArchiveError::Io(std::io::Error::other(e.to_string())))?,
+                    Ok((h, _)) if h == vol.blake3
+                )
+            } else {
+                false
+            };
+
+            if !already_ok {
+                let vol_remote = format!("{BODIES_PREFIX}/{}/{}", rec.game_id, vol.remote_name);
+                let vol_tmp = payload_dir.join(format!("dl_vol_{:03}.wire.tmp", vol.index));
+                self.stream_download_part(
+                    rec,
+                    &vol_remote,
+                    &vol_tmp,
+                    completed_bytes,
+                    manifest.archive_bytes,
+                    Some((vol.index + 1, total_vols)),
+                    cancel.clone(),
+                    on_update,
+                )
+                .await?;
+                self.finalize_wire_download(&vol_remote, &vol_tmp, &vol_path)?;
+
+                let vp = vol_path.clone();
+                let vc = Some(cancel.clone());
+                let (actual, _) =
+                    tokio::task::spawn_blocking(move || hash_file_blake3(&vp, vc))
+                        .await
+                        .map_err(|e| BodyArchiveError::Io(std::io::Error::other(e.to_string())))??;
+                if actual != vol.blake3 {
+                    let _ = fs::remove_file(&vol_path);
+                    return Err(BodyArchiveError::IntegrityMismatch {
+                        expected: vol.blake3.clone(),
+                        actual,
+                    });
+                }
+            }
+            completed_bytes = completed_bytes.saturating_add(vol.bytes);
+            part_paths.push(vol_path);
+        }
+
+        rec.phase = BodyTransferPhase::Verifying;
+        rec.percent = 67;
+        rec.done_bytes = manifest.archive_bytes;
+        rec.total_bytes = manifest.archive_bytes;
+        rec.stage = format!("正在合并 {total_vols} 个分卷并校验整包 BLAKE3...");
+        rec.updated_at = now_unix();
+        store.save_record(rec)?;
+        emit_record(on_update, rec);
+
+        let parts_owned = part_paths.clone();
+        let out_zip = archive_path.to_path_buf();
+        let cat_cancel = Some(cancel);
+        let (_, actual_hash) = tokio::task::spawn_blocking(move || {
+            concat_volumes_to_file(&parts_owned, &out_zip, cat_cancel)
+        })
+        .await
+        .map_err(|e| BodyArchiveError::Io(std::io::Error::other(e.to_string())))??;
+
+        for p in &part_paths {
+            let _ = fs::remove_file(p);
+        }
+        if actual_hash != manifest.archive_blake3 {
+            let _ = fs::remove_file(archive_path);
+            return Err(BodyArchiveError::IntegrityMismatch {
+                expected: manifest.archive_blake3.clone(),
+                actual: actual_hash,
+            });
+        }
+        Ok(())
+    }
+
+    fn finalize_wire_download(
+        &self,
+        remote_path: &str,
+        wire_path: &Path,
+        plain_out: &Path,
+    ) -> Result<(), BodyArchiveError> {
+        if self.codec.is_encrypted() {
+            let wire = fs::read(wire_path)?;
+            let plain = self.codec.decode(remote_path, &wire)?;
+            fs::write(plain_out, &plain)?;
+            let _ = fs::remove_file(wire_path);
+        } else {
+            if plain_out.exists() {
+                let _ = fs::remove_file(plain_out);
+            }
+            fs::rename(wire_path, plain_out)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_download_part(
+        &self,
+        rec: &mut BodyTransferRecord,
+        remote_path: &str,
+        dst_path: &Path,
+        base_bytes: u64,
+        overall_total_bytes: u64,
+        vol_label: Option<(usize, usize)>,
+        cancel: CancelFlag,
+        on_update: &Option<RecordUpdateFn>,
+    ) -> Result<(), BodyArchiveError> {
+        let shared_rec = Arc::new(Mutex::new(rec.clone()));
+        let dl_cb: Option<TransferProgressFn> = {
+            let live = shared_rec.clone();
+            let upd = on_update.clone();
+            Some(Arc::new(move |done: u64, total: u64| {
+                let overall_done = base_bytes.saturating_add(done);
+                let denom = overall_total_bytes.max(total).max(overall_done);
+                let ratio = if denom > 0 {
+                    (overall_done as f64 / denom as f64).min(1.0)
+                } else {
+                    1.0
+                };
+                let pct = (5 + (ratio * 60.0) as u8).min(65);
+                let mut guard = live.lock().unwrap();
+                guard.phase = BodyTransferPhase::Downloading;
+                guard.stage = match vol_label {
+                    Some((cur, all)) => format!("正在流式下载分卷 {cur}/{all} ({pct}%)"),
+                    None => format!("正在流式下载云端本体压缩包 ({pct}%)"),
+                };
+                guard.done_bytes = overall_done;
+                guard.total_bytes = denom;
+                guard.percent = pct;
+                guard.updated_at = now_unix();
+                if let Some(cb) = &upd {
+                    cb(&guard);
+                }
+            }) as TransferProgressFn)
+        };
+        let dl_res = self
+            .storage
+            .read_to_file(
+                remote_path,
+                dst_path,
+                FileTransferOptions {
+                    on_progress: dl_cb,
+                    cancel: Some(cancel),
+                    resume: None,
+                    on_checkpoint: None,
+                },
+            )
+            .await;
+        if let Err(e) = dl_res {
+            let _ = fs::remove_file(dst_path);
+            return Err(map_sync_err(e));
+        }
+        Ok(())
     }
 }

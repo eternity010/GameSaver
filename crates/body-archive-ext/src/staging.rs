@@ -126,6 +126,7 @@ impl StagingStore {
         rec.archive_ready = false;
         rec.staging_bytes = 0;
         rec.multipart_resume = None;
+        rec.uploaded_volumes.clear();
         reclaimed
     }
 

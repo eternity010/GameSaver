@@ -450,6 +450,7 @@ fn desktop_state_recovers_interrupted_body_transfers_enforces_lock_and_discards_
             total_raw_bytes: 8192,
             archive_blake3: Some("abc".into()),
             excluded_patterns: vec![],
+            uploaded_volumes: vec![],
             multipart_resume: None,
             staging_bytes: 4096,
             error_message: None,
