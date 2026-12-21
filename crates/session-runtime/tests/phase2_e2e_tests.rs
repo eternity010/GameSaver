@@ -614,3 +614,150 @@ fn named_pipe_manual_reconnect_cancels_reader_and_reconnects_without_pipe_busy()
         "daemon service stop must wake up promptly from ConnectNamedPipe"
     );
 }
+
+#[test]
+fn autosaved_session_promotes_exit_snapshot_and_discard_head_reverts_torn_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/PromoteExit");
+    fs::create_dir_all(game_dir.join("saves")).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+    let save_file = game_dir.join("saves/slot1.sav");
+    fs::write(&save_file, b"initial-state").unwrap();
+
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver.clone(),
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "promote-exit".into(),
+            display_name: "Promote Exit".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule("promote-exit", simple_file_rule("promote-exit"))
+        .unwrap();
+
+    // 1. 先落一条基准手动快照 + 一条模拟撕裂快照，验证 discard_head_snapshot 可精准撤销并恢复 head
+    let base = vault
+        .commit_snapshot(gamesaver_save_vault::CommitSnapshotRequest {
+            game_id: "promote-exit".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "pc-home".into(),
+            note: Some("base".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap();
+    fs::write(&save_file, b"torn-mid-write").unwrap();
+    let torn = vault
+        .commit_snapshot(gamesaver_save_vault::CommitSnapshotRequest {
+            game_id: "promote-exit".into(),
+            kind: SnapshotKind::Autosave,
+            device_id: "pc-home".into(),
+            note: Some("torn".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(vault
+        .discard_head_snapshot("promote-exit", &torn.snapshot_id)
+        .unwrap());
+    assert_eq!(
+        vault.get_game("promote-exit").unwrap().head_snapshot_id.as_deref(),
+        Some(base.snapshot_id.as_str())
+    );
+    assert_eq!(
+        vault.list_snapshots("promote-exit", Some("main"), 20).unwrap().len(),
+        1
+    );
+
+    // 2. 启动会话并在游戏中产生 3 次 autosave，退出时文件与最后一次 autosave 相同 ->
+    //    仍必须晋升为正式 Exit 快照，并将局内多余 autosave 折叠至策略上限（1 条）
+    let mut orch = SessionOrchestrator::new(
+        vault.clone(),
+        resolver,
+        "pc-home",
+        HotSnapshotConfig {
+            enabled: true,
+            debounce_ms: 5_000,
+            max_debounce_ms: 60_000,
+            cooldown_ms: 10_000,
+        },
+        ExitRetryConfig {
+            retry_delays_ms: vec![10],
+            retention_policy: RetentionPolicy {
+                keep_versions_per_branch: 20,
+                keep_autosaves_per_game: 1,
+            },
+        },
+    );
+    let t0 = 1_700_000_000_000i64;
+    orch.handle_daemon_event(
+        DaemonToAgent::GameSessionStarted {
+            session_id: "s-promote".into(),
+            game_id: "promote-exit".into(),
+            root_pid: 9001,
+            image_path: game_dir.join("Game.exe").to_string_lossy().into_owned(),
+            started_at_ms: t0,
+            mode: SessionCaptureMode::GuardAndAdapt,
+        },
+        t0,
+    )
+    .unwrap();
+
+    for idx in 1..=3i64 {
+        let ts = t0 + idx * 20_000;
+        fs::write(&save_file, format!("save-step-{idx}")).unwrap();
+        orch.handle_daemon_event(
+            DaemonToAgent::FileActivityBatch {
+                session_id: "s-promote".into(),
+                events: vec![NormalizedFileEvent {
+                    ts_ms: ts,
+                    pid: 9001,
+                    dos_path: save_file.to_string_lossy().into_owned(),
+                    op: FileSemanticOp::ModifyInPlace,
+                    write_bytes: 16,
+                    was_read_before_write: false,
+                }],
+            },
+            ts,
+        )
+        .unwrap();
+        let auto_notes = orch.poll_hot_snapshots(ts + 6_000).unwrap();
+        assert!(matches!(
+            auto_notes.first(),
+            Some(SessionNotification::HotSnapshotCommitted { .. })
+        ));
+    }
+
+    // 退出前不再修改文件：靠 reconcile_dead_sessions 也能正确退出并晋升正式 Exit 快照
+    let reconciled = orch.reconcile_dead_sessions(t0 + 90_000, |pid| pid != 9001);
+    assert_eq!(reconciled.len(), 1);
+    assert!(orch.list_active_sessions().is_empty());
+    let exit_notes = reconciled.into_iter().next().unwrap().2.unwrap();
+    assert!(matches!(
+        exit_notes.first(),
+        Some(SessionNotification::ExitSnapshotCommitted {
+            snapshot: Some(s),
+            pruned_autosaves,
+            ..
+        }) if s.kind == SnapshotKind::Exit && *pruned_autosaves == 2
+    ));
+
+    let snaps = vault.list_snapshots("promote-exit", Some("main"), 20).unwrap();
+    assert_eq!(snaps[0].kind, SnapshotKind::Exit);
+    let autosave_left = snaps.iter().filter(|s| s.kind == SnapshotKind::Autosave).count();
+    assert_eq!(autosave_left, 1, "excess autosaves must be folded on exit");
+}

@@ -124,7 +124,12 @@ async function handleQuickSync() {
     return;
   }
   try {
-    const rep = await sync.runSync(remote.remoteId, game.value.game_id, game.value.active_branch);
+    const rep = await sync.runSync(
+      remote.remoteId,
+      game.value.game_id,
+      game.value.active_branch,
+      game.value.head_snapshot_id,
+    );
     const info = formatSyncOutcome(rep.outcome, remote.name);
     toast.push(info.text, info.tone, 5000);
     await Promise.all([vault.loadWorkbench(game.value.game_id), library.loadGames()]);

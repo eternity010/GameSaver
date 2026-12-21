@@ -55,14 +55,17 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
                 );
             }
             SessionNotification::ExitSnapshotCommitted {
-                game_id, snapshot, ..
+                session_id,
+                game_id,
+                snapshot,
+                ..
             } => {
                 let snap_id = snapshot.as_ref().map(|s| s.snapshot_id.clone());
                 emit_event(
                     app,
                     EVENT_SESSION_EXITED,
                     serde_json::json!({
-                        "sessionId": "",
+                        "sessionId": session_id,
                         "gameId": game_id,
                         "exitSnapshotId": snap_id,
                     }),
@@ -103,6 +106,19 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
     }
 }
 
+fn emit_session_exit_error(app: &AppHandle, session_id: String, game_id: String, reason: String) {
+    emit_event(
+        app,
+        EVENT_SESSION_EXITED,
+        serde_json::json!({
+            "sessionId": session_id,
+            "gameId": game_id,
+            "exitSnapshotId": null,
+            "exitError": reason,
+        }),
+    );
+}
+
 fn update_status(app: &AppHandle, status: DaemonStatusView) {
     let state = app.state::<DesktopAppState>();
     *state.daemon_status.lock().unwrap() = status.clone();
@@ -112,7 +128,7 @@ fn update_status(app: &AppHandle, status: DaemonStatusView) {
 #[cfg(windows)]
 pub fn spawn_daemon_bridge(app: AppHandle, cmd_rx: Receiver<DaemonBridgeCommand>) {
     use gamesaver_ipc_proto::{read_frame, write_frame, DaemonToAgent};
-    use gamesaver_session_runtime::DaemonPipeClient;
+    use gamesaver_session_runtime::{is_process_alive, DaemonPipeClient};
 
     std::thread::Builder::new()
         .name("gamesaver-daemon-bridge".to_string())
@@ -170,15 +186,22 @@ pub fn spawn_daemon_bridge(app: AppHandle, cmd_rx: Receiver<DaemonBridgeCommand>
 
                 let (mut reader, mut writer) = client.into_split();
 
-                // 连接成功后立即下发当前全量 Watchlist（支持外部 Steam/桌面启动自动接管）
+                // 连接成功后立即下发当前全量 Watchlist，并对账重连期间可能已退出的孤儿会话
                 {
                     let state = app.state::<DesktopAppState>();
-                    let entries = state
-                        .orchestrator
-                        .lock()
-                        .unwrap()
-                        .build_watchlist()
-                        .unwrap_or_default();
+                    let (entries, reconciled) = {
+                        let mut orch = state.orchestrator.lock().unwrap();
+                        let entries = orch.build_watchlist().unwrap_or_default();
+                        let reconciled =
+                            orch.reconcile_dead_sessions(now_unix_ms(), is_process_alive);
+                        (entries, reconciled)
+                    };
+                    for (sid, gid, res) in reconciled {
+                        match res {
+                            Ok(notifs) => emit_notifications(&app, notifs),
+                            Err(err) => emit_session_exit_error(&app, sid, gid, err.to_string()),
+                        }
+                    }
                     watchlist_rev += 1;
                     let _ = write_frame(
                         &mut writer,
@@ -215,14 +238,33 @@ pub fn spawn_daemon_bridge(app: AppHandle, cmd_rx: Receiver<DaemonBridgeCommand>
                                 update_status(&app, current_status.clone());
                             }
                             Ok(ev) => {
+                                let exited_ctx = match &ev {
+                                    DaemonToAgent::GameSessionExited {
+                                        session_id,
+                                        game_id,
+                                        ..
+                                    } => Some((session_id.clone(), game_id.clone())),
+                                    _ => None,
+                                };
                                 let state = app.state::<DesktopAppState>();
-                                let notifs = state
+                                let res = state
                                     .orchestrator
                                     .lock()
                                     .unwrap()
-                                    .handle_daemon_event(ev, now_unix_ms())
-                                    .unwrap_or_default();
-                                emit_notifications(&app, notifs);
+                                    .handle_daemon_event(ev, now_unix_ms());
+                                match res {
+                                    Ok(notifs) => emit_notifications(&app, notifs),
+                                    Err(err) => {
+                                        if let Some((sid, gid)) = exited_ctx {
+                                            emit_session_exit_error(
+                                                &app,
+                                                sid,
+                                                gid,
+                                                err.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             Err(mpsc::TryRecvError::Empty) => break,
                             Err(mpsc::TryRecvError::Disconnected) => {

@@ -113,6 +113,7 @@ pub enum SessionNotification {
         game_id: String,
     },
     ExitSnapshotCommitted {
+        session_id: String,
         game_id: String,
         snapshot: Option<SnapshotSummary>,
         pruned_autosaves: usize,
@@ -185,6 +186,33 @@ impl SessionOrchestrator {
                 autosave_count: s.autosave_count,
             })
             .collect()
+    }
+
+    /// 对账活跃会话（用于 Daemon 重连后清理在断线期间已退出的孤儿会话，防止 UI 永久滞留「守护运行中」）
+    pub fn reconcile_dead_sessions<F>(
+        &mut self,
+        now_ms: i64,
+        mut is_alive: F,
+    ) -> Vec<(String, String, Result<Vec<SessionNotification>, SessionError>)>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let dead_sids: Vec<String> = self
+            .sessions
+            .values()
+            .filter(|s| !is_alive(s.root_pid))
+            .map(|s| s.session_id.clone())
+            .collect();
+
+        let mut results = Vec::new();
+        for sid in dead_sids {
+            if let Some(sess) = self.sessions.remove(&sid) {
+                let game_id = sess.game_id.clone();
+                let res = self.finalize_exited_session(sess, now_ms);
+                results.push((sid, game_id, res));
+            }
+        }
+        results
     }
 
     /// 根据 Vault 中全部已注册游戏动态构建下发给 Daemon 的 Watchlist
@@ -475,7 +503,12 @@ impl SessionOrchestrator {
             sess.debounce_last_dirty_ms = None;
 
             if before_meta != after_meta {
-                // 游戏恰好在快照读写期间改写了文件：标记防撕裂告警并留待下次防抖重试
+                // 游戏恰好在快照读写期间改写了文件：先回滚本次可能撕裂的快照，避免污染时间线与计数
+                if let Ok(Some(torn_snap)) = commit_res {
+                    let _ = self
+                        .vault
+                        .discard_head_snapshot(&game_id, &torn_snap.snapshot_id);
+                }
                 sess.debounce_first_dirty_ms = Some(now_ms);
                 sess.debounce_last_dirty_ms = Some(now_ms);
                 notifications.push(SessionNotification::HotSnapshotSkippedTorn { game_id });
@@ -504,8 +537,10 @@ impl SessionOrchestrator {
 
         match sess.mode {
             SessionCaptureMode::FullLearning => {
+                let session_id = sess.session_id.clone();
+                let game_id = sess.game_id.clone();
                 let trace = LearningTraceSession {
-                    game_id: sess.game_id.clone(),
+                    game_id: game_id.clone(),
                     install_root: sess.install_root,
                     started_at_ms: sess.started_at_ms,
                     ended_at_ms,
@@ -517,29 +552,43 @@ impl SessionOrchestrator {
                 if !proposal.suggested_rule.scopes.is_empty() {
                     let summary_json = serde_json::to_string(&proposal).unwrap_or_default();
                     let suggestion_id = self.vault.insert_rule_suggestion(
-                        &sess.game_id,
-                        &sess.session_id,
+                        &game_id,
+                        &session_id,
                         &proposal.suggested_rule,
                         &summary_json,
                     )?;
                     notifications.push(SessionNotification::RuleSuggestionReady {
-                        game_id: sess.game_id,
+                        game_id: game_id.clone(),
                         suggestion_id,
                         confidence: proposal.overall_confidence,
                         scope_count: proposal.suggested_rule.scopes.len(),
                         filtered_noise_count: proposal.filtered_noise_count,
                     });
                 }
+                notifications.push(SessionNotification::ExitSnapshotCommitted {
+                    session_id,
+                    game_id,
+                    snapshot: None,
+                    pruned_autosaves: 0,
+                });
             }
             SessionCaptureMode::GuardAndAdapt => {
-                // 1. 退出后指数退避校验文件锁并提交正式 exit 快照
-                let snap = self.commit_exit_with_lock_retry(&sess.game_id, &sess.protected_file_roots)?;
+                // 1. 退出后指数退避校验文件锁并提交正式 exit 快照；
+                //    若局内曾产生自动热备，强制晋升一条正式 exit 快照（CAS 零额外对象占用），
+                //    使最终进度清晰展示于时间线顶层并让下方 GC 折叠局内热备。
+                let skip_if_unchanged = sess.autosave_count == 0;
+                let snap = self.commit_exit_with_lock_retry(
+                    &sess.game_id,
+                    &sess.protected_file_roots,
+                    skip_if_unchanged,
+                )?;
 
                 // 2. 折叠多余的 autosave 过程快照（仅保留策略允许数）
                 let gc = self
                     .vault
                     .prune_and_gc(self.exit_config.retention_policy.clone())?;
                 notifications.push(SessionNotification::ExitSnapshotCommitted {
+                    session_id: sess.session_id.clone(),
                     game_id: sess.game_id.clone(),
                     snapshot: snap,
                     pruned_autosaves: gc.pruned_snapshots,
@@ -585,6 +634,7 @@ impl SessionOrchestrator {
         &self,
         game_id: &str,
         protected_roots: &[PathBuf],
+        skip_if_unchanged: bool,
     ) -> Result<Option<SnapshotSummary>, SessionError> {
         let mut attempts = 0usize;
         let max_retries = self.exit_config.retry_delays_ms.len();
@@ -602,7 +652,7 @@ impl SessionOrchestrator {
                     kind: SnapshotKind::Exit,
                     device_id: self.device_id.clone(),
                     note: None,
-                    skip_if_unchanged: true,
+                    skip_if_unchanged,
                     pinned: false,
                 }) {
                     Ok(snap) => return Ok(snap),

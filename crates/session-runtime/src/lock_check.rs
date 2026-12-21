@@ -142,3 +142,37 @@ pub fn find_locking_processes(paths: &[PathBuf]) -> Vec<LockingProcessInfo> {
         Vec::new()
     }
 }
+
+/// 轻量只读检测指定 PID 是否仍处于存活态（供 Daemon 重连后对账孤儿会话使用）。
+#[cfg(windows)]
+pub fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        if ok == 0 {
+            return true;
+        }
+        exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_process_alive(_pid: u32) -> bool {
+    true
+}

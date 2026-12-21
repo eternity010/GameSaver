@@ -94,10 +94,18 @@ export const useSessionStore = defineStore("session", () => {
     pushFeed(payload.gameId, "游戏中已自动热备 (autosave)", "live");
   }
 
-  function applySessionExited(payload: { gameId: string; exitSnapshotId?: string | null }) {
+  function applySessionExited(payload: {
+    gameId: string;
+    exitSnapshotId?: string | null;
+    exitError?: string | null;
+  }) {
     const next = { ...activeSessions.value };
     delete next[payload.gameId];
     activeSessions.value = next;
+    if (payload.exitError) {
+      pushFeed(payload.gameId, `游戏已退出，但提交退出快照失败：${payload.exitError}`, "warn");
+      return;
+    }
     pushFeed(
       payload.gameId,
       payload.exitSnapshotId ? "游戏退出并已提交正式快照" : "游戏已退出（存档无变化）",

@@ -6,7 +6,8 @@ pub mod pipe_client;
 
 pub use error::SessionError;
 pub use lock_check::{
-    find_locking_processes, probe_file_readable_non_exclusive, FileLockProbe, LockingProcessInfo,
+    find_locking_processes, is_process_alive, probe_file_readable_non_exclusive, FileLockProbe,
+    LockingProcessInfo,
 };
 pub use orchestrator::{
     ActiveSessionView, ExitRetryConfig, HotSnapshotConfig, LaunchOptions, LaunchOutcome,

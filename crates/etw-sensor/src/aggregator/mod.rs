@@ -1,27 +1,25 @@
+mod io_tracker;
+mod liveness;
+mod process_filter;
+mod process_tree;
+
+pub use liveness::is_os_pid_alive;
+
 use crate::events::RawKernelEvent;
 use crate::nt_paths::NtPathMapper;
 use gamesaver_ipc_proto::{
-    DaemonToAgent, FileSemanticOp, GapReason, NormalizedFileEvent, NormalizedRegistryEvent,
-    ProcessNodeInfo, RegistrySemanticOp, SessionCaptureMode, WatchlistEntry,
+    DaemonToAgent, FileSemanticOp, NormalizedFileEvent, NormalizedRegistryEvent, ProcessNodeInfo,
+    RegistrySemanticOp, SessionCaptureMode, WatchlistEntry,
 };
+use process_filter::normalize_dos_lower;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
-
-const NON_BLOCKING_HELPER_EXES: &[&str] = &[
-    "werfault.exe",
-    "wermgr.exe",
-    "conhost.exe",
-    "crashpad_handler.exe",
-    "unitycrashhandler64.exe",
-    "unitycrashhandler32.exe",
-    "crashreportclient.exe",
-];
 
 #[derive(Debug, Clone)]
 pub struct AggregatorConfig {
     /// 进程总存活时长低于此阈值即退出时，进入 Launcher Handoff 宽限态
     pub short_session_threshold_ms: i64,
-    /// Launcher Handoff 最大等待窗口（默认 180 秒，覆盖慢速启动器/防破解壳/登录器转交）
+    /// Launcher Handoff 最大等待窗口（默认 180 秒，覆盖慢速启动器/防破解壳/Steam 重启转交）
     pub launcher_handoff_window_ms: i64,
     /// 正常会话最后一个进程退出后的冲刷宽限（默认 2 秒，收齐延迟到达的 FileClose）
     pub normal_exit_flush_ms: i64,
@@ -44,49 +42,50 @@ impl Default for AggregatorConfig {
 }
 
 #[derive(Debug, Clone)]
-struct OpenFileState {
-    dos_path: String,
-    read_bytes: u64,
-    write_bytes: u64,
-    was_read_before_write: bool,
-    created: bool,
-    deleted: bool,
-    renamed_to: Option<String>,
-    last_ts_ms: i64,
+pub(super) struct OpenFileState {
+    pub(super) dos_path: String,
+    pub(super) read_bytes: u64,
+    pub(super) write_bytes: u64,
+    pub(super) was_read_before_write: bool,
+    pub(super) created: bool,
+    pub(super) deleted: bool,
+    pub(super) renamed_to: Option<String>,
+    pub(super) last_ts_ms: i64,
 }
 
 #[derive(Debug, Clone)]
-struct ActiveSessionState {
-    session_id: String,
-    game_id: String,
-    install_root_lower: String,
-    mode: SessionCaptureMode,
-    started_at_ms: i64,
-    blocking_pids: HashSet<u32>,
-    all_pids: HashSet<u32>,
-    handoff_deadline_ms: Option<i64>,
-    last_activity_ms: i64,
-    pending_files: Vec<NormalizedFileEvent>,
-    pending_regs: Vec<NormalizedRegistryEvent>,
-    last_flush_ms: i64,
-    total_file_events: u64,
-    total_registry_events: u64,
-    had_telemetry_gap: bool,
-    protected_file_prefixes: Vec<String>,
+pub(super) struct ActiveSessionState {
+    pub(super) session_id: String,
+    pub(super) game_id: String,
+    pub(super) install_root_lower: String,
+    pub(super) executable_paths_lower: Vec<String>,
+    pub(super) mode: SessionCaptureMode,
+    pub(super) started_at_ms: i64,
+    pub(super) blocking_pids: HashSet<u32>,
+    pub(super) all_pids: HashSet<u32>,
+    pub(super) handoff_deadline_ms: Option<i64>,
+    pub(super) last_activity_ms: i64,
+    pub(super) pending_files: Vec<NormalizedFileEvent>,
+    pub(super) pending_regs: Vec<NormalizedRegistryEvent>,
+    pub(super) last_flush_ms: i64,
+    pub(super) total_file_events: u64,
+    pub(super) total_registry_events: u64,
+    pub(super) had_telemetry_gap: bool,
+    pub(super) protected_file_prefixes: Vec<String>,
 }
 
 /// 纯内存三合一实时内核事件聚合器（完全时钟驱动、零异步竞态、支持确定性离线回放）
 pub struct TelemetryAggregator {
     verified_user_sid: String,
     mapper: NtPathMapper,
-    config: AggregatorConfig,
-    watchlist: Vec<WatchlistEntry>,
-    sessions: HashMap<String, ActiveSessionState>,
-    pid_to_session: HashMap<u32, String>,
-    open_files: HashMap<(u32, u64), OpenFileState>,
+    pub(super) config: AggregatorConfig,
+    pub(super) watchlist: Vec<WatchlistEntry>,
+    pub(super) sessions: HashMap<String, ActiveSessionState>,
+    pub(super) pid_to_session: HashMap<u32, String>,
+    pub(super) open_files: HashMap<(u32, u64), OpenFileState>,
     /// 记录最近写入且关闭的临时/常规路径，用于辅助判定原子替换
-    recent_written_paths: HashMap<(u32, String), (i64, u64, bool)>,
-    buffered_event_count: usize,
+    pub(super) recent_written_paths: HashMap<(u32, String), (i64, u64, bool)>,
+    pub(super) buffered_event_count: usize,
 }
 
 impl TelemetryAggregator {
@@ -156,7 +155,6 @@ impl TelemetryAggregator {
                 return Vec::new();
             }
         }
-        // 查找已存在的同游戏 Handoff 会话
         if let Some(existing_sid) = self
             .sessions
             .values()
@@ -191,6 +189,10 @@ impl TelemetryAggregator {
             session_id: session_id.clone(),
             game_id: game_id.to_string(),
             install_root_lower: wl.as_ref().map(|w| w.install_root.clone()).unwrap_or_default(),
+            executable_paths_lower: wl
+                .as_ref()
+                .map(|w| w.executable_paths.clone())
+                .unwrap_or_default(),
             mode,
             started_at_ms: now_ms,
             blocking_pids: HashSet::from([root_pid]),
@@ -239,6 +241,29 @@ impl TelemetryAggregator {
         out
     }
 
+    /// 定期对照操作系统进程存活态对账：若 ETW `ProcessStop` 偶发丢失或短命进程在 Attach 前已退出，
+    /// 及时补发退出状态转换，确保会话绝不永久滞留在「守护运行中」。
+    pub fn reconcile_process_liveness<F>(&mut self, now_ms: i64, mut is_alive: F)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let mut dead_pids = Vec::new();
+        for sess in self.sessions.values() {
+            for &pid in &sess.blocking_pids {
+                if !is_alive(pid) {
+                    dead_pids.push(pid);
+                }
+            }
+        }
+        let mut dummy = Vec::new();
+        for pid in dead_pids {
+            self.handle_process_stop(now_ms, pid, &mut dummy);
+        }
+    }
+
     /// 消费单条内核原始事件并产出需要推送给 Agent 的聚合消息
     pub fn ingest(&mut self, event: RawKernelEvent) -> Vec<DaemonToAgent> {
         let mut out = Vec::new();
@@ -275,7 +300,7 @@ impl TelemetryAggregator {
                         read_bytes: 0,
                         write_bytes: 0,
                         was_read_before_write: false,
-                        created: create_disposition >= 2, // CREATE_NEW/CREATE_ALWAYS/OPEN_ALWAYS
+                        created: create_disposition >= 2,
                         deleted: false,
                         renamed_to: None,
                         last_ts_ms: ts_ms,
@@ -321,7 +346,6 @@ impl TelemetryAggregator {
                     st.renamed_to = Some(new_dos);
                     st.last_ts_ms = ts_ms;
                 } else {
-                    // 即使未见 FileCreate，单独收到 Rename 也按原子替换处理
                     let ev = NormalizedFileEvent {
                         ts_ms,
                         pid,
@@ -449,355 +473,4 @@ impl TelemetryAggregator {
 
         out
     }
-
-    fn handle_process_start(
-        &mut self,
-        ts_ms: i64,
-        pid: u32,
-        ppid: u32,
-        dos_path: String,
-        dos_lower: String,
-        out: &mut Vec<DaemonToAgent>,
-    ) {
-        let is_non_blocking_helper = is_non_blocking_helper_exe(&dos_lower);
-
-        // 情况 A：父进程已在追踪进程树内
-        if let Some(sid) = self.pid_to_session.get(&ppid).cloned() {
-            if let Some(sess) = self.sessions.get_mut(&sid) {
-                sess.all_pids.insert(pid);
-                if !is_non_blocking_helper {
-                    sess.blocking_pids.insert(pid);
-                    sess.handoff_deadline_ms = None;
-                }
-                sess.last_activity_ms = ts_ms;
-                self.pid_to_session.insert(pid, sid.clone());
-                out.push(DaemonToAgent::ProcessTreeUpdated {
-                    session_id: sid,
-                    added_pids: vec![ProcessNodeInfo {
-                        pid,
-                        ppid,
-                        image_path: dos_path,
-                        started_at_ms: ts_ms,
-                    }],
-                });
-            }
-            return;
-        }
-
-        // 情况 B：存在正处于 Launcher Handoff 宽限态的同目录游戏会话
-        let handoff_sid = self
-            .sessions
-            .values()
-            .find(|s| {
-                s.handoff_deadline_ms.is_some()
-                    && !s.install_root_lower.is_empty()
-                    && path_is_under(&dos_lower, &s.install_root_lower)
-            })
-            .map(|s| s.session_id.clone());
-
-        if let Some(sid) = handoff_sid {
-            if let Some(sess) = self.sessions.get_mut(&sid) {
-                sess.all_pids.insert(pid);
-                if !is_non_blocking_helper {
-                    sess.blocking_pids.insert(pid);
-                    sess.handoff_deadline_ms = None;
-                }
-                sess.last_activity_ms = ts_ms;
-                self.pid_to_session.insert(pid, sid.clone());
-                out.push(DaemonToAgent::ProcessTreeUpdated {
-                    session_id: sid,
-                    added_pids: vec![ProcessNodeInfo {
-                        pid,
-                        ppid,
-                        image_path: dos_path,
-                        started_at_ms: ts_ms,
-                    }],
-                });
-            }
-            return;
-        }
-
-        // 情况 C：匹配 Watchlist 中已知游戏主程序（包括脱离平台从桌面/Steam 直接启动）
-        if let Some(wl) = self
-            .watchlist
-            .iter()
-            .find(|w| w.executable_paths.contains(&dos_lower))
-            .cloned()
-        {
-            // 若该游戏已有活跃会话（如多开/重复启动子引导器），归并入现有会话
-            if let Some(existing_sid) = self
-                .sessions
-                .values()
-                .find(|s| s.game_id == wl.game_id)
-                .map(|s| s.session_id.clone())
-            {
-                if let Some(sess) = self.sessions.get_mut(&existing_sid) {
-                    sess.all_pids.insert(pid);
-                    if !is_non_blocking_helper {
-                        sess.blocking_pids.insert(pid);
-                        sess.handoff_deadline_ms = None;
-                    }
-                    self.pid_to_session.insert(pid, existing_sid.clone());
-                    out.push(DaemonToAgent::ProcessTreeUpdated {
-                        session_id: existing_sid,
-                        added_pids: vec![ProcessNodeInfo {
-                            pid,
-                            ppid,
-                            image_path: dos_path,
-                            started_at_ms: ts_ms,
-                        }],
-                    });
-                }
-                return;
-            }
-
-            let session_id = Uuid::new_v4().to_string();
-            let state = ActiveSessionState {
-                session_id: session_id.clone(),
-                game_id: wl.game_id.clone(),
-                install_root_lower: wl.install_root.clone(),
-                mode: wl.default_mode,
-                started_at_ms: ts_ms,
-                blocking_pids: HashSet::from([pid]),
-                all_pids: HashSet::from([pid]),
-                handoff_deadline_ms: None,
-                last_activity_ms: ts_ms,
-                pending_files: Vec::new(),
-                pending_regs: Vec::new(),
-                last_flush_ms: ts_ms,
-                total_file_events: 0,
-                total_registry_events: 0,
-                had_telemetry_gap: false,
-                protected_file_prefixes: wl.protected_file_prefixes.clone(),
-            };
-            self.sessions.insert(session_id.clone(), state);
-            self.pid_to_session.insert(pid, session_id.clone());
-            out.push(DaemonToAgent::GameSessionStarted {
-                session_id,
-                game_id: wl.game_id,
-                root_pid: pid,
-                image_path: dos_path,
-                started_at_ms: ts_ms,
-                mode: wl.default_mode,
-            });
-        }
-    }
-
-    fn handle_process_stop(&mut self, ts_ms: i64, pid: u32, _out: &mut Vec<DaemonToAgent>) {
-        // 清理该退净进程的未闭文件表
-        self.open_files.retain(|(p, _), _| *p != pid);
-        self.recent_written_paths.retain(|(p, _), _| *p != pid);
-
-        let Some(sid) = self.pid_to_session.get(&pid).cloned() else {
-            return;
-        };
-        if let Some(sess) = self.sessions.get_mut(&sid) {
-            sess.blocking_pids.remove(&pid);
-            if sess.blocking_pids.is_empty() {
-                let runtime_ms = ts_ms - sess.started_at_ms;
-                let grace = if runtime_ms < self.config.short_session_threshold_ms {
-                    // 短命进程退出 -> 进入 180s Launcher Handoff 宽限期等待真游戏进程接管
-                    self.config.launcher_handoff_window_ms
-                } else {
-                    self.config.normal_exit_flush_ms
-                };
-                sess.handoff_deadline_ms = Some(ts_ms + grace);
-            }
-        }
-    }
-
-    fn finalize_closed_file(
-        &mut self,
-        ts_ms: i64,
-        pid: u32,
-        st: OpenFileState,
-        out: &mut Vec<DaemonToAgent>,
-    ) {
-        if let Some(target_dos) = st.renamed_to {
-            // Rename 事件：结合原临时文件的写入量归并为高层 AtomicReplace
-            let src_lower = normalize_dos_lower(&st.dos_path);
-            let prev = self.recent_written_paths.remove(&(pid, src_lower));
-            let write_bytes = if st.write_bytes > 0 {
-                st.write_bytes
-            } else {
-                prev.map(|(_, b, _)| b).unwrap_or(0)
-            };
-            let was_rmw = st.was_read_before_write || prev.map(|(_, _, r)| r).unwrap_or(false);
-            let ev = NormalizedFileEvent {
-                ts_ms,
-                pid,
-                dos_path: target_dos,
-                op: FileSemanticOp::AtomicReplace,
-                write_bytes,
-                was_read_before_write: was_rmw,
-            };
-            self.push_file_event(pid, ev, out);
-            return;
-        }
-
-        if st.deleted {
-            let ev = NormalizedFileEvent {
-                ts_ms,
-                pid,
-                dos_path: st.dos_path,
-                op: FileSemanticOp::Delete,
-                write_bytes: 0,
-                was_read_before_write: false,
-            };
-            self.push_file_event(pid, ev, out);
-            return;
-        }
-
-        if st.write_bytes == 0 {
-            return;
-        }
-
-        let dos_lower = normalize_dos_lower(&st.dos_path);
-        self.recent_written_paths
-            .insert((pid, dos_lower), (ts_ms, st.write_bytes, st.was_read_before_write));
-
-        let op = if st.created {
-            FileSemanticOp::CreateAndWrite
-        } else {
-            FileSemanticOp::ModifyInPlace
-        };
-        let ev = NormalizedFileEvent {
-            ts_ms,
-            pid,
-            dos_path: st.dos_path,
-            op,
-            write_bytes: st.write_bytes,
-            was_read_before_write: st.was_read_before_write,
-        };
-        self.push_file_event(pid, ev, out);
-    }
-
-    fn push_file_event(
-        &mut self,
-        pid: u32,
-        ev: NormalizedFileEvent,
-        out: &mut Vec<DaemonToAgent>,
-    ) {
-        let Some(sid) = self.pid_to_session.get(&pid).cloned() else {
-            return;
-        };
-        let Some(sess) = self.sessions.get_mut(&sid) else {
-            return;
-        };
-
-        // GuardAndAdapt 模式下，对纯系统噪声路径做前置裁剪，但保留受保护路径及游戏/用户目录新写入（支撑持续自适应发现）
-        if sess.mode == SessionCaptureMode::GuardAndAdapt {
-            let lower = normalize_dos_lower(&ev.dos_path);
-            let hits_protected = sess
-                .protected_file_prefixes
-                .iter()
-                .any(|p| path_is_under(&lower, p));
-            if !hits_protected && is_obvious_sensor_noise(&lower) {
-                return;
-            }
-        }
-
-        if self.buffered_event_count >= self.config.max_buffered_events {
-            if !sess.had_telemetry_gap {
-                sess.had_telemetry_gap = true;
-                out.push(DaemonToAgent::TelemetryGap {
-                    session_id: Some(sid),
-                    dropped_events: 1,
-                    reason: GapReason::RingBufferOverflow,
-                });
-            }
-            return;
-        }
-
-        sess.total_file_events += 1;
-        sess.last_activity_ms = ev.ts_ms;
-        sess.pending_files.push(ev);
-        self.buffered_event_count += 1;
-    }
-
-    fn push_registry_event(
-        &mut self,
-        pid: u32,
-        ev: NormalizedRegistryEvent,
-        out: &mut Vec<DaemonToAgent>,
-    ) {
-        let Some(sid) = self.pid_to_session.get(&pid).cloned() else {
-            return;
-        };
-        let Some(sess) = self.sessions.get_mut(&sid) else {
-            return;
-        };
-
-        if self.buffered_event_count >= self.config.max_buffered_events {
-            if !sess.had_telemetry_gap {
-                sess.had_telemetry_gap = true;
-                out.push(DaemonToAgent::TelemetryGap {
-                    session_id: Some(sid),
-                    dropped_events: 1,
-                    reason: GapReason::RingBufferOverflow,
-                });
-            }
-            return;
-        }
-
-        sess.total_registry_events += 1;
-        sess.last_activity_ms = ev.ts_ms;
-        sess.pending_regs.push(ev);
-        self.buffered_event_count += 1;
-    }
-
-    fn drain_session_batches(
-        &mut self,
-        sess: &mut ActiveSessionState,
-        out: &mut Vec<DaemonToAgent>,
-    ) {
-        if !sess.pending_files.is_empty() {
-            self.buffered_event_count = self
-                .buffered_event_count
-                .saturating_sub(sess.pending_files.len());
-            out.push(DaemonToAgent::FileActivityBatch {
-                session_id: sess.session_id.clone(),
-                events: std::mem::take(&mut sess.pending_files),
-            });
-        }
-        if !sess.pending_regs.is_empty() {
-            self.buffered_event_count = self
-                .buffered_event_count
-                .saturating_sub(sess.pending_regs.len());
-            out.push(DaemonToAgent::RegistryActivityBatch {
-                session_id: sess.session_id.clone(),
-                events: std::mem::take(&mut sess.pending_regs),
-            });
-        }
-    }
-}
-
-fn normalize_dos_lower(path: &str) -> String {
-    path.trim()
-        .trim_start_matches(r"\\?\")
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
-}
-
-fn path_is_under(path_lower: &str, root_lower: &str) -> bool {
-    if root_lower.is_empty() {
-        return false;
-    }
-    path_lower == root_lower || path_lower.starts_with(&format!("{root_lower}\\"))
-}
-
-fn is_non_blocking_helper_exe(dos_lower: &str) -> bool {
-    let name = dos_lower.rsplit('\\').next().unwrap_or(dos_lower);
-    NON_BLOCKING_HELPER_EXES.contains(&name)
-}
-
-fn is_obvious_sensor_noise(dos_lower: &str) -> bool {
-    dos_lower.contains("\\windows\\")
-        || dos_lower.contains("\\shadercache\\")
-        || dos_lower.contains("\\gpucache\\")
-        || dos_lower.contains("\\dxcache\\")
-        || dos_lower.contains("\\crashpad\\")
-        || dos_lower.ends_with(".log")
-        || dos_lower.ends_with(".etl")
 }

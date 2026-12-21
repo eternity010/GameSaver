@@ -46,6 +46,9 @@ onMounted(async () => {
     }),
     await onAppEvent(APP_EVENTS.SESSION_EXITED, (p) => {
       session.applySessionExited(p);
+      if (p.exitError) {
+        toast.push(`游戏已退出，但自动提交快照失败：${p.exitError}`, "warn", 6000);
+      }
       void library.loadGames();
       if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
     }),

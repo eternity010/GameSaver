@@ -258,4 +258,67 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
     expect(wrapper.find('[data-testid="sync-last-feedback"]').text()).toContain("已是最新");
     wrapper.unmount();
   });
+
+  it("auto-hides stale UpToDate sync feedback once a newer local snapshot advances head, and clears running state on exitError", async () => {
+    const baseBundle = makeSampleWorkbench("hollow_knight");
+    let currentBundle = structuredClone(baseBundle);
+    mockCtrl.handlers.vault_get_workbench = () => structuredClone(currentBundle);
+    mockCtrl.handlers.sync_run_game = () => ({
+      game_id: "hollow_knight",
+      branch_name: "main",
+      outcome: "UpToDate",
+    });
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    // 1. 首次同步返回 UpToDate：反馈条显示「已是最新」
+    await wrapper.find('[data-testid="sync-branch-btn"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="sync-last-feedback"]').text()).toContain("已是最新");
+
+    // 2. 游戏中产生新 autosave，head 前进且云端落后 -> 顶部徽章变为「本地有新快照待上传」，旧的「已是最新」必须自动消失
+    currentBundle = {
+      ...currentBundle,
+      game: { ...currentBundle.game, head_snapshot_id: "snap-hk-auto-new" },
+      syncRefs: currentBundle.syncRefs.map((r) => ({ ...r, inSyncWithHead: false })),
+    };
+    mockCtrl.emit(APP_EVENTS.SESSION_STARTED, {
+      sessionId: "sess-exit-err",
+      gameId: "hollow_knight",
+      pid: 7777,
+      mode: "GuardAndAdapt",
+    });
+    mockCtrl.emit(APP_EVENTS.SESSION_HOT_SNAPSHOT, {
+      gameId: "hollow_knight",
+      snapshotId: "snap-hk-auto-new",
+      createdAt: 1735000900,
+      storedBytes: 2048,
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="sync-status-badge"]').text()).toContain("本地有新快照待上传");
+    expect(wrapper.find('[data-testid="sync-last-feedback"]').exists()).toBe(false);
+
+    // 3. 游戏退出但遇退出快照锁死错误：仍必须清除「守护运行中」状态并向用户弹出提示
+    expect(wrapper.find('[data-testid="live-session-pill"]').exists()).toBe(true);
+    mockCtrl.emit(APP_EVENTS.SESSION_EXITED, {
+      sessionId: "sess-exit-err",
+      gameId: "hollow_knight",
+      exitSnapshotId: null,
+      exitError: "存档文件仍被独占占用",
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="live-session-pill"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain("存档文件仍被独占占用");
+    wrapper.unmount();
+  });
 });

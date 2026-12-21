@@ -130,6 +130,10 @@ impl EtwEventSource for WindowsLiveEtwSource {
         }
         Ok(())
     }
+
+    fn supports_os_pid_liveness_probe(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(windows)]
@@ -142,14 +146,28 @@ fn handle_process_event(
     if event_id != 1 && event_id != 2 {
         return;
     }
+    let ts_ms = now_unix_ms();
     let Ok(schema) = schema_locator.event_schema(record) else {
+        if event_id == 2 {
+            let header_pid = record.process_id();
+            if header_pid > 4 {
+                let _ = sink.try_send(RawKernelEvent::ProcessStop {
+                    ts_ms,
+                    pid: header_pid,
+                    exit_code: 0,
+                });
+            }
+        }
         return;
     };
     let parser = Parser::create(record, &schema);
-    let ts_ms = now_unix_ms();
 
     if event_id == 1 {
-        let pid: u32 = parser.try_parse("ProcessID").unwrap_or_else(|_| record.process_id());
+        let pid: u32 = parser
+            .try_parse::<u32>("ProcessID")
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| record.process_id());
         let ppid: u32 = parser.try_parse("ParentProcessID").unwrap_or(0);
         let session_id: u32 = parser.try_parse("SessionID").unwrap_or(0);
         let image_nt_path: String = parser.try_parse("ImageName").unwrap_or_default();
@@ -163,13 +181,19 @@ fn handle_process_event(
             });
         }
     } else if event_id == 2 {
-        let pid: u32 = parser.try_parse("ProcessID").unwrap_or_else(|_| record.process_id());
+        let pid: u32 = parser
+            .try_parse::<u32>("ProcessID")
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| record.process_id());
         let exit_code: i32 = parser.try_parse("ExitCode").unwrap_or(0);
-        let _ = sink.try_send(RawKernelEvent::ProcessStop {
-            ts_ms,
-            pid,
-            exit_code,
-        });
+        if pid > 0 {
+            let _ = sink.try_send(RawKernelEvent::ProcessStop {
+                ts_ms,
+                pid,
+                exit_code,
+            });
+        }
     }
 }
 

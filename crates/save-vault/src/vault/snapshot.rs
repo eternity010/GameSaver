@@ -152,6 +152,77 @@ impl Vault {
         }))
     }
 
+    /// 安全撤销刚写入且尚未被其它分支引用的当前 Head 快照（用于局内热备防撕裂回滚）
+    pub fn discard_head_snapshot(
+        &self,
+        game_id: &str,
+        snapshot_id: &str,
+    ) -> Result<bool, VaultError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let head_id: Option<String> = tx
+            .query_row(
+                "SELECT head_snapshot_id FROM games WHERE game_id = ?1",
+                params![game_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if head_id.as_deref() != Some(snapshot_id) {
+            return Ok(false);
+        }
+
+        let snap_row: Option<(Option<String>, String, i64)> = tx
+            .query_row(
+                "SELECT parent_id, branch_name, pinned FROM snapshots WHERE snapshot_id = ?1 AND game_id = ?2",
+                params![snapshot_id, game_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((parent_id, branch_name, pinned)) = snap_row else {
+            return Ok(false);
+        };
+        if pinned != 0 {
+            return Ok(false);
+        }
+
+        let other_branch_refs: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM branches WHERE game_id = ?1 AND tip_snapshot_id = ?2 AND branch_name != ?3",
+            params![game_id, snapshot_id, branch_name],
+            |row| row.get(0),
+        )?;
+        if other_branch_refs > 0 {
+            return Ok(false);
+        }
+
+        let now = now_unix();
+        if let Some(prev) = &parent_id {
+            tx.execute(
+                "UPDATE branches SET tip_snapshot_id = ?1, updated_at = ?2
+                 WHERE game_id = ?3 AND branch_name = ?4 AND tip_snapshot_id = ?5",
+                params![prev, now, game_id, branch_name, snapshot_id],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM branches WHERE game_id = ?1 AND branch_name = ?2 AND tip_snapshot_id = ?3",
+                params![game_id, branch_name, snapshot_id],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE games SET head_snapshot_id = ?1, updated_at = ?2
+             WHERE game_id = ?3 AND head_snapshot_id = ?4",
+            params![parent_id, now, game_id, snapshot_id],
+        )?;
+        tx.execute(
+            "DELETE FROM snapshots WHERE snapshot_id = ?1",
+            params![snapshot_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// 只读比对工作区相对 `head_snapshot` 的增量差异（绝不向 CAS 写入任何对象）
     pub fn inspect_workspace_diff(&self, game_id: &str) -> Result<WorkspaceDiff, VaultError> {
         let game = self.get_game(game_id)?;

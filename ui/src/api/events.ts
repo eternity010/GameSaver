@@ -33,6 +33,7 @@ export interface AppEventPayloads {
     gameId: string;
     exitSnapshotId?: string | null;
     hadTelemetryGap?: boolean;
+    exitError?: string | null;
   };
   "rule://suggestion-ready": {
     gameId: string;

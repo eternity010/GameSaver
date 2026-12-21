@@ -4,7 +4,7 @@ pub mod nt_paths;
 #[cfg(windows)]
 pub mod windows_live;
 
-pub use aggregator::{AggregatorConfig, TelemetryAggregator};
+pub use aggregator::{is_os_pid_alive, AggregatorConfig, TelemetryAggregator};
 pub use events::{
     EtwEventSource, RawKernelEvent, ReplayEventSource, SensorError, ETW_SESSION_NAME,
     KERNEL_FILE_KEYWORDS, KERNEL_FILE_PROVIDER_GUID, KERNEL_PROCESS_KEYWORDS,

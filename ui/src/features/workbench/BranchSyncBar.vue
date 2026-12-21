@@ -31,9 +31,15 @@ const isInspecting = computed(() =>
 const activeStage = computed(() =>
   game.value ? sync.activeStageByGame[game.value.game_id] ?? null : null,
 );
-const lastFeedback = computed(() =>
-  game.value ? sync.lastFeedbackByGame[game.value.game_id] ?? null : null,
-);
+const lastFeedback = computed(() => {
+  if (!game.value) return null;
+  const fb = sync.lastFeedbackByGame[game.value.game_id];
+  if (!fb) return null;
+  // 若本地已产生新快照或切换了分支，旧的同步反馈已过期，自动隐藏避免与顶部状态徽章矛盾
+  if (fb.branchName !== game.value.active_branch) return null;
+  if (fb.headSnapshotId !== game.value.head_snapshot_id) return null;
+  return fb;
+});
 
 const currentRef = computed(() => {
   if (!vault.syncRefs.length) return null;
@@ -78,6 +84,7 @@ async function handleSync() {
       primaryRemote.value.remoteId,
       game.value.game_id,
       game.value.active_branch,
+      game.value.head_snapshot_id,
     );
     const info = formatSyncOutcome(rep.outcome, primaryRemote.value.name);
     toast.push(info.text, info.tone, 5000);

@@ -1,7 +1,8 @@
 use crate::security::{current_process_rss_bytes, DaemonError};
 use crossbeam_channel::{bounded, never, select, tick};
 use gamesaver_etw_sensor::{
-    AggregatorConfig, EtwEventSource, NtPathMapper, RawKernelEvent, TelemetryAggregator,
+    is_os_pid_alive, AggregatorConfig, EtwEventSource, NtPathMapper, RawKernelEvent,
+    TelemetryAggregator,
 };
 use gamesaver_ipc_proto::{
     read_frame, write_frame, ActiveProviders, AgentToDaemon, DaemonToAgent, IpcError,
@@ -97,6 +98,8 @@ where
     let mut aggregator = TelemetryAggregator::new(verified_user_sid, mapper, config.aggregator.clone());
     let mut io_providers_on = false;
     let ticker = tick(config.tick_interval);
+    let enable_os_liveness = etw_source.supports_os_pid_liveness_probe();
+    let mut last_liveness_probe_ms = now_unix_ms();
 
     let loop_result: Result<(), DaemonError> = (|| {
         while !shutdown.load(Ordering::Relaxed) {
@@ -128,7 +131,15 @@ where
                     }
                 }
                 recv(ticker) -> _ => {
-                    let outgoing = aggregator.tick(now_unix_ms());
+                    let now_ms = now_unix_ms();
+                    if enable_os_liveness
+                        && aggregator.active_session_count() > 0
+                        && now_ms - last_liveness_probe_ms >= 2_000
+                    {
+                        last_liveness_probe_ms = now_ms;
+                        aggregator.reconcile_process_liveness(now_ms, is_os_pid_alive);
+                    }
+                    let outgoing = aggregator.tick(now_ms);
                     for m in outgoing {
                         write_frame(&mut writer, &m)?;
                     }

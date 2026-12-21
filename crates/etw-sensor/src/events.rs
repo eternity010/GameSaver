@@ -93,6 +93,11 @@ pub trait EtwEventSource: Send {
     fn start(&mut self, sink: Sender<RawKernelEvent>) -> Result<(), SensorError>;
     fn set_io_providers_enabled(&mut self, enabled: bool) -> Result<(), SensorError>;
     fn stop(&mut self) -> Result<(), SensorError>;
+
+    /// 是否应对活跃会话启用真实操作系统 PID 存活兜底对账（真实 ETW 返回 true，离线回放返回 false）
+    fn supports_os_pid_liveness_probe(&self) -> bool {
+        false
+    }
 }
 
 /// 确定性离线回放源（毫秒级回放真实录制的内核事件流）

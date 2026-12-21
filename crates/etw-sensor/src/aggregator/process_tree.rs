@@ -1,0 +1,190 @@
+use super::process_filter::{
+    classify_child_process, is_non_blocking_helper_exe, path_is_under, ChildProcessRole,
+};
+use super::{ActiveSessionState, TelemetryAggregator};
+use gamesaver_ipc_proto::{DaemonToAgent, ProcessNodeInfo};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+impl TelemetryAggregator {
+    pub(super) fn handle_process_start(
+        &mut self,
+        ts_ms: i64,
+        pid: u32,
+        ppid: u32,
+        dos_path: String,
+        dos_lower: String,
+        out: &mut Vec<DaemonToAgent>,
+    ) {
+        // 情况 A：父进程已在追踪进程树内（严格做边界隔离，防止 Steam/浏览器等外部常驻进程劫持会话寿命）
+        if let Some(sid) = self.pid_to_session.get(&ppid).cloned() {
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                match classify_child_process(
+                    &dos_lower,
+                    &sess.install_root_lower,
+                    &sess.executable_paths_lower,
+                ) {
+                    ChildProcessRole::Ignore => return,
+                    ChildProcessRole::NonBlockingTracked => {
+                        sess.all_pids.insert(pid);
+                        sess.last_activity_ms = ts_ms;
+                        self.pid_to_session.insert(pid, sid.clone());
+                        out.push(DaemonToAgent::ProcessTreeUpdated {
+                            session_id: sid,
+                            added_pids: vec![ProcessNodeInfo {
+                                pid,
+                                ppid,
+                                image_path: dos_path,
+                                started_at_ms: ts_ms,
+                            }],
+                        });
+                    }
+                    ChildProcessRole::Blocking => {
+                        sess.all_pids.insert(pid);
+                        sess.blocking_pids.insert(pid);
+                        sess.handoff_deadline_ms = None;
+                        sess.last_activity_ms = ts_ms;
+                        self.pid_to_session.insert(pid, sid.clone());
+                        out.push(DaemonToAgent::ProcessTreeUpdated {
+                            session_id: sid,
+                            added_pids: vec![ProcessNodeInfo {
+                                pid,
+                                ppid,
+                                image_path: dos_path,
+                                started_at_ms: ts_ms,
+                            }],
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        let is_non_blocking_helper = is_non_blocking_helper_exe(&dos_lower);
+
+        // 情况 B：存在正处于 Launcher Handoff 宽限态的同目录游戏会话
+        let handoff_sid = self
+            .sessions
+            .values()
+            .find(|s| {
+                s.handoff_deadline_ms.is_some()
+                    && !s.install_root_lower.is_empty()
+                    && path_is_under(&dos_lower, &s.install_root_lower)
+            })
+            .map(|s| s.session_id.clone());
+
+        if let Some(sid) = handoff_sid {
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                sess.all_pids.insert(pid);
+                if !is_non_blocking_helper {
+                    sess.blocking_pids.insert(pid);
+                    sess.handoff_deadline_ms = None;
+                }
+                sess.last_activity_ms = ts_ms;
+                self.pid_to_session.insert(pid, sid.clone());
+                out.push(DaemonToAgent::ProcessTreeUpdated {
+                    session_id: sid,
+                    added_pids: vec![ProcessNodeInfo {
+                        pid,
+                        ppid,
+                        image_path: dos_path,
+                        started_at_ms: ts_ms,
+                    }],
+                });
+            }
+            return;
+        }
+
+        // 情况 C：匹配 Watchlist 中已知游戏主程序（包括脱离平台从桌面/Steam 直接启动）
+        if let Some(wl) = self
+            .watchlist
+            .iter()
+            .find(|w| w.executable_paths.contains(&dos_lower))
+            .cloned()
+        {
+            if let Some(existing_sid) = self
+                .sessions
+                .values()
+                .find(|s| s.game_id == wl.game_id)
+                .map(|s| s.session_id.clone())
+            {
+                if let Some(sess) = self.sessions.get_mut(&existing_sid) {
+                    sess.all_pids.insert(pid);
+                    if !is_non_blocking_helper {
+                        sess.blocking_pids.insert(pid);
+                        sess.handoff_deadline_ms = None;
+                    }
+                    self.pid_to_session.insert(pid, existing_sid.clone());
+                    out.push(DaemonToAgent::ProcessTreeUpdated {
+                        session_id: existing_sid,
+                        added_pids: vec![ProcessNodeInfo {
+                            pid,
+                            ppid,
+                            image_path: dos_path,
+                            started_at_ms: ts_ms,
+                        }],
+                    });
+                }
+                return;
+            }
+
+            let session_id = Uuid::new_v4().to_string();
+            let state = ActiveSessionState {
+                session_id: session_id.clone(),
+                game_id: wl.game_id.clone(),
+                install_root_lower: wl.install_root.clone(),
+                executable_paths_lower: wl.executable_paths.clone(),
+                mode: wl.default_mode,
+                started_at_ms: ts_ms,
+                blocking_pids: HashSet::from([pid]),
+                all_pids: HashSet::from([pid]),
+                handoff_deadline_ms: None,
+                last_activity_ms: ts_ms,
+                pending_files: Vec::new(),
+                pending_regs: Vec::new(),
+                last_flush_ms: ts_ms,
+                total_file_events: 0,
+                total_registry_events: 0,
+                had_telemetry_gap: false,
+                protected_file_prefixes: wl.protected_file_prefixes.clone(),
+            };
+            self.sessions.insert(session_id.clone(), state);
+            self.pid_to_session.insert(pid, session_id.clone());
+            out.push(DaemonToAgent::GameSessionStarted {
+                session_id,
+                game_id: wl.game_id,
+                root_pid: pid,
+                image_path: dos_path,
+                started_at_ms: ts_ms,
+                mode: wl.default_mode,
+            });
+        }
+    }
+
+    pub(super) fn handle_process_stop(
+        &mut self,
+        ts_ms: i64,
+        pid: u32,
+        _out: &mut Vec<DaemonToAgent>,
+    ) {
+        self.open_files.retain(|(p, _), _| *p != pid);
+        self.recent_written_paths.retain(|(p, _), _| *p != pid);
+
+        let Some(sid) = self.pid_to_session.get(&pid).cloned() else {
+            return;
+        };
+        if let Some(sess) = self.sessions.get_mut(&sid) {
+            sess.blocking_pids.remove(&pid);
+            if sess.blocking_pids.is_empty() && sess.handoff_deadline_ms.is_none() {
+                let runtime_ms = ts_ms - sess.started_at_ms;
+                let grace = if runtime_ms < self.config.short_session_threshold_ms {
+                    // 短命进程退出 -> 进入 180s Launcher Handoff 宽限期等待真游戏进程接管
+                    self.config.launcher_handoff_window_ms
+                } else {
+                    self.config.normal_exit_flush_ms
+                };
+                sess.handoff_deadline_ms = Some(ts_ms + grace);
+            }
+        }
+    }
+}

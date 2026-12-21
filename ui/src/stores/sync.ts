@@ -27,6 +27,20 @@ export interface SyncFeedbackRecord {
   text: string;
   tone: "success" | "info" | "warn";
   ts: number;
+  branchName: string;
+  headSnapshotId: string | null;
+}
+
+function resolveOutcomeHeadId(
+  outcome: SyncExecutionOutcome,
+  fallbackHeadId: string | null,
+): string | null {
+  if (typeof outcome === "object" && outcome !== null) {
+    if ("Pushed" in outcome) return outcome.Pushed.tip_snapshot_id;
+    if ("PulledFastForward" in outcome) return outcome.PulledFastForward.tip_snapshot_id;
+    if ("ConflictPreserved" in outcome) return outcome.ConflictPreserved.local_tip;
+  }
+  return fallbackHeadId;
 }
 
 export function formatSyncOutcome(
@@ -179,11 +193,24 @@ export const useSyncStore = defineStore("sync", () => {
     activeStageByGame.value = next;
   }
 
-  function setLastFeedback(gameId: string, text: string, tone: SyncFeedbackRecord["tone"]) {
+  function setLastFeedback(
+    gameId: string,
+    text: string,
+    tone: SyncFeedbackRecord["tone"],
+    branchName: string,
+    headSnapshotId: string | null,
+  ) {
     lastFeedbackByGame.value = {
       ...lastFeedbackByGame.value,
-      [gameId]: { text, tone, ts: Date.now() },
+      [gameId]: { text, tone, ts: Date.now(), branchName, headSnapshotId },
     };
+  }
+
+  function clearLastFeedback(gameId: string) {
+    if (!(gameId in lastFeedbackByGame.value)) return;
+    const next = { ...lastFeedbackByGame.value };
+    delete next[gameId];
+    lastFeedbackByGame.value = next;
   }
 
   async function inspectGame(remoteId: string, gameId: string, branch: string) {
@@ -195,7 +222,13 @@ export const useSyncStore = defineStore("sync", () => {
       statusByGame.value = { ...statusByGame.value, [gameId]: rep };
       const remoteName = remotes.value.find((r) => r.remoteId === remoteId)?.name ?? remoteId;
       const summary = formatDagRelation(rep.relation, remoteName);
-      setLastFeedback(gameId, summary.text, summary.tone);
+      setLastFeedback(
+        gameId,
+        summary.text,
+        summary.tone,
+        rep.branch_name || branch,
+        rep.local_tip ?? null,
+      );
       return rep;
     } finally {
       const done = new Set(inspectingGameIds.value);
@@ -204,7 +237,12 @@ export const useSyncStore = defineStore("sync", () => {
     }
   }
 
-  async function runSync(remoteId: string, gameId: string, branch: string) {
+  async function runSync(
+    remoteId: string,
+    gameId: string,
+    branch: string,
+    currentHeadId: string | null = null,
+  ) {
     const s = new Set(syncingGameIds.value);
     s.add(gameId);
     syncingGameIds.value = s;
@@ -213,7 +251,13 @@ export const useSyncStore = defineStore("sync", () => {
       const report = await syncRunGame(remoteId, gameId, branch);
       const remoteName = remotes.value.find((r) => r.remoteId === remoteId)?.name ?? remoteId;
       const summary = formatSyncOutcome(report.outcome, remoteName);
-      setLastFeedback(gameId, summary.text, summary.tone);
+      setLastFeedback(
+        gameId,
+        summary.text,
+        summary.tone,
+        report.branch_name || branch,
+        resolveOutcomeHeadId(report.outcome, currentHeadId),
+      );
       return report;
     } finally {
       const done = new Set(syncingGameIds.value);
@@ -269,6 +313,7 @@ export const useSyncStore = defineStore("sync", () => {
     setTransferStage,
     clearTransferStage,
     setLastFeedback,
+    clearLastFeedback,
     loadRemotes,
     saveRemote,
     deleteRemote,
