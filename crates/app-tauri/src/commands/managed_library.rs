@@ -171,6 +171,34 @@ pub fn migrate_game_to_managed_inner(
     }
 
     let managed_dir = copy_game_dir_into_managed_library(state, game_id, &game.install_root)?;
+
+    // 迁移到统一托管库前，将活跃规则中任何指向原游戏目录的绝对路径或裸相对路径自动归一化为 `<gameRoot>/...`
+    if let Ok(mut active_rule) = state.vault.get_active_rule(game_id) {
+        let mut changed = false;
+        for scope in &mut active_rule.scopes {
+            if let gamesaver_rule_engine::ScopeRule::File(f) = scope {
+                if !f.root.trim().starts_with('<') {
+                    if let Ok(resolved) = state.resolver.resolve_file_template(
+                        &f.root,
+                        &game.install_root,
+                        game.steam_id_override.as_deref(),
+                    ) {
+                        let cand = state
+                            .resolver
+                            .canonicalize_to_template(&resolved.canonical_root, &game.install_root);
+                        if cand.template != f.root {
+                            f.root = cand.template;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            let _ = state.vault.set_active_rule(game_id, active_rule);
+        }
+    }
+
     let updated = state
         .vault
         .update_game_managed_location(game_id, &managed_dir, "managed_body")?;

@@ -57,19 +57,28 @@ const SAVE_DIR_HINTS: &[&str] = &[
     "save",
     "saves",
     "savedata",
+    "saveddata",
     "savegames",
     "savegame",
+    "gamesave",
+    "gamesaves",
     "profile",
     "profiles",
     "slot",
     "slots",
     "remote",
     "userdata",
+    "user_data",
+    "steamdata",
+    "steam_data",
+    "naninoveldata",
+    "utage",
+    "saveotoless",
 ];
 
 const STRONG_SAVE_EXTENSIONS: &[&str] = &[
-    "sav", "save", "rpgsave", "rmmzsave", "es3", "sl2", "ksd", "kdt", "sol", "gsv", "rvdata2",
-    "rxdata", "rsv", "bkp", "dat",
+    "sav", "save", "savedata", "rpgsave", "rmmzsave", "es3", "nson", "sl2", "ksd", "kdt", "sol",
+    "gsv", "rvdata2", "rvdata", "rxdata", "rsv", "sav2", "slot", "savefile", "bkp", "dat",
 ];
 
 const CONFIG_ONLY_FILENAMES: &[&str] = &[

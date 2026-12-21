@@ -6,6 +6,7 @@ pub mod matcher;
 pub mod model;
 pub mod path_vars;
 pub mod plugins;
+pub mod portable_saves;
 pub mod scoring;
 
 pub use discovery::{
@@ -36,6 +37,9 @@ pub use path_vars::{
 pub use plugins::{
     DetectCondition, EnginePluginRegistry, EnginePluginSpec, ExtractorSpec, PluginMatchResult,
     PluginScopeTemplate,
+};
+pub use portable_saves::{
+    discover_portable_relative_scopes, merge_unique_scopes, PortableRelativeDiscovery,
 };
 pub use scoring::{
     is_shared_non_expandable_root, score_learning_session, CandidateVerdict, EvaluatedPath,
@@ -139,31 +143,87 @@ impl RecognitionEngine {
             gog_id,
             candidate_titles,
         };
-        if let Some(hit) = match_manifest(&self.manifest, self.resolver.as_ref(), &manifest_query)? {
+        if let Some(mut hit) =
+            match_manifest(&self.manifest, self.resolver.as_ref(), &manifest_query)?
+        {
+            let mut explanations = vec![hit.explanation];
+            let portable = discover_portable_relative_scopes(&input.install_root);
+            if !portable.scopes.is_empty() {
+                let added = merge_unique_scopes(&mut hit.rule, portable.scopes);
+                if !added.is_empty() {
+                    let note = format!("已补充游戏目录相对存档路径：{}", added.join(", "));
+                    hit.rule.notes.push(note.clone());
+                    explanations.push(note);
+                }
+            }
             return Ok(RecognitionOutcome {
                 tier: RecognitionTier::L0Manifest,
                 confidence: hit.confidence,
                 direct_activate: hit.confidence >= 85,
                 rule: Some(hit.rule),
                 candidates_for_etw: Vec::new(),
-                explanations: vec![hit.explanation],
+                explanations,
             });
         }
 
-        // Tier 1: L1 YAML Engine & Emulator Plugins
-        if let Some(hit) = self.plugins.match_directory(
+        // Tier 1: L1 YAML Engine & Emulator Plugins（同步合并游戏目录下真实存在的相对路径存档）
+        let portable = discover_portable_relative_scopes(&input.install_root);
+        if let Some(mut hit) = self.plugins.match_directory(
             &input.game_id,
             &input.install_root,
             &input.executable_rel,
             self.resolver.as_ref(),
         )? {
+            let mut explanations = vec![hit.explanation];
+            let mut confidence = hit.confidence;
+            let mut direct_activate = hit.direct_activate;
+            if !portable.scopes.is_empty() {
+                let added = merge_unique_scopes(&mut hit.rule, portable.scopes);
+                if !added.is_empty() {
+                    let note = format!("已自动纳入游戏目录相对存档路径：{}", added.join(", "));
+                    hit.rule.notes.push(note.clone());
+                    explanations.push(note);
+                    confidence = confidence.max(90);
+                    direct_activate = true;
+                }
+            }
             return Ok(RecognitionOutcome {
                 tier: RecognitionTier::L1EnginePlugin,
-                confidence: hit.confidence,
-                direct_activate: hit.direct_activate,
+                confidence,
+                direct_activate,
                 rule: Some(hit.rule),
                 candidates_for_etw: hit.hint_roots,
-                explanations: vec![hit.explanation],
+                explanations,
+            });
+        }
+
+        // Tier 1.5: 通用便携相对存档目录/根存档直通（覆盖非主流引擎的 <gameRoot>/save、SteamData、Tyrano 等）
+        if !portable.scopes.is_empty() {
+            let confidence = if portable.has_confirmed_save_files {
+                88
+            } else {
+                85
+            };
+            let explanation = format!(
+                "检测到游戏目录相对存档路径（{}），已自动直通保护",
+                portable.matched_templates.join(", ")
+            );
+            let rule = SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: input.game_id.clone(),
+                source: RuleSource::EnginePlugin,
+                confidence,
+                steam_id_format: None,
+                scopes: portable.scopes,
+                notes: vec![explanation.clone()],
+            };
+            return Ok(RecognitionOutcome {
+                tier: RecognitionTier::L1EnginePlugin,
+                confidence,
+                direct_activate: true,
+                rule: Some(rule),
+                candidates_for_etw: Vec::new(),
+                explanations: vec![explanation],
             });
         }
 

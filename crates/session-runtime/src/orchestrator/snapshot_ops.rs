@@ -5,7 +5,8 @@ use crate::lock_check::{
 };
 use gamesaver_ipc_proto::SessionCaptureMode;
 use gamesaver_rule_engine::{
-    normalize_for_compare, score_learning_session, CompiledFileScopeMatcher, LearningTraceSession,
+    merge_unique_scopes, normalize_for_compare, score_learning_session, CompiledFileScopeMatcher,
+    LearningTraceSession,
 };
 use gamesaver_save_vault::{CommitSnapshotRequest, SnapshotKind, SnapshotSummary};
 use std::collections::BTreeMap;
@@ -175,7 +176,8 @@ impl SessionOrchestrator {
                     pruned_autosaves: gc.pruned_snapshots,
                 });
 
-                // 3. 持续自适应发现：若受保护范围之外也出现了高置信新存档（如新 DLC 目录），入队建议
+                // 3. 持续自适应发现：若受保护范围之外也出现了高置信新存档（如相对路径 GameSave 或新 DLC 目录），
+                //    安全合并进现有活跃规则后入队建议，绝不覆盖丢失原有保护范围
                 if !sess.adaptive_extra_files.is_empty() || !sess.adaptive_extra_regs.is_empty() {
                     let trace = LearningTraceSession {
                         game_id: sess.game_id.clone(),
@@ -186,23 +188,45 @@ impl SessionOrchestrator {
                         file_events: sess.adaptive_extra_files,
                         registry_events: sess.adaptive_extra_regs,
                     };
-                    let proposal = score_learning_session(&trace, self.resolver.as_ref());
+                    let mut proposal = score_learning_session(&trace, self.resolver.as_ref());
                     if proposal.overall_confidence >= 60 && !proposal.suggested_rule.scopes.is_empty()
                     {
-                        let summary_json = serde_json::to_string(&proposal).unwrap_or_default();
-                        let suggestion_id = self.vault.insert_rule_suggestion(
-                            &sess.game_id,
-                            &sess.session_id,
-                            &proposal.suggested_rule,
-                            &summary_json,
-                        )?;
-                        notifications.push(SessionNotification::RuleSuggestionReady {
-                            game_id: sess.game_id,
-                            suggestion_id,
-                            confidence: proposal.overall_confidence,
-                            scope_count: proposal.suggested_rule.scopes.len(),
-                            filtered_noise_count: proposal.filtered_noise_count,
-                        });
+                        let merged_rule = if let Ok(mut existing) =
+                            self.vault.get_active_rule(&sess.game_id)
+                        {
+                            let added =
+                                merge_unique_scopes(&mut existing, proposal.suggested_rule.scopes);
+                            if added.is_empty() {
+                                None
+                            } else {
+                                existing.notes.push(format!(
+                                    "增量自适应合并：保留既有保护范围并新增 {}",
+                                    added.join(", ")
+                                ));
+                                Some(existing)
+                            }
+                        } else {
+                            Some(proposal.suggested_rule)
+                        };
+
+                        if let Some(final_rule) = merged_rule {
+                            let scope_count = final_rule.scopes.len();
+                            proposal.suggested_rule = final_rule.clone();
+                            let summary_json = serde_json::to_string(&proposal).unwrap_or_default();
+                            let suggestion_id = self.vault.insert_rule_suggestion(
+                                &sess.game_id,
+                                &sess.session_id,
+                                &final_rule,
+                                &summary_json,
+                            )?;
+                            notifications.push(SessionNotification::RuleSuggestionReady {
+                                game_id: sess.game_id,
+                                suggestion_id,
+                                confidence: proposal.overall_confidence,
+                                scope_count,
+                                filtered_noise_count: proposal.filtered_noise_count,
+                            });
+                        }
                     }
                 }
             }

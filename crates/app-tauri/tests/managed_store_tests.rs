@@ -323,3 +323,64 @@ fn body_archive_store_defaults_enabled_for_fresh_and_legacy_settings_but_respect
     let respected = DesktopAppState::initialize(explicit_off_dir).unwrap();
     assert!(!respected.settings.lock().unwrap().body_archive_extension_enabled);
 }
+
+#[test]
+fn manual_relative_rule_normalizes_to_gameroot_and_survives_managed_migration() {
+    let tmp = TempDir::new().unwrap();
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let managed_root = tmp.path().join("ManagedLib");
+    state.settings.lock().unwrap().managed_library_root =
+        Some(managed_root.to_string_lossy().into_owned());
+
+    let src_dir = tmp.path().join("Downloads/ZombieGame");
+    fs::create_dir_all(src_dir.join("GameSave")).unwrap();
+    fs::write(src_dir.join("Zombie.exe"), b"MZ").unwrap();
+    fs::write(src_dir.join("GameSave/savefile.savedata"), b"v1").unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "zombie-rel".into(),
+            display_name: "尸姬之梦".into(),
+            install_root: src_dir.clone(),
+            executable_rel: "Zombie.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    // 1. 手动规则直接填裸相对路径 `GameSave` 应自动标准化为 `<gameRoot>/GameSave`
+    let saved = save_manual_rule_inner(
+        &state,
+        "zombie-rel",
+        vec![ScopeRule::File(FileScopeRule {
+            id: String::new(),
+            root: "GameSave".into(),
+            policy: FileScopePolicy::WholeSubtree,
+            include: vec![],
+            exclude: vec![],
+            max_file_bytes: 64 * 1024 * 1024,
+            max_file_count: 1000,
+        })],
+    )
+    .unwrap();
+    assert!(matches!(
+        &saved.scopes[0],
+        ScopeRule::File(f) if f.root == "<gameRoot>/GameSave"
+    ));
+
+    // 2. 即使规则里原本存了旧目录的绝对路径，迁移进统一托管库时也应自动转为 `<gameRoot>/GameSave`
+    let mut abs_rule = saved.clone();
+    if let ScopeRule::File(f) = &mut abs_rule.scopes[0] {
+        f.root = src_dir.join("GameSave").to_string_lossy().into_owned();
+    }
+    state.vault.set_active_rule("zombie-rel", abs_rule).unwrap();
+
+    let migrated = migrate_game_to_managed_inner(&state, "zombie-rel").unwrap();
+    assert_eq!(migrated.install_root, managed_root.join("zombie-rel"));
+    let post_rule = state.vault.get_active_rule("zombie-rel").unwrap();
+    assert!(matches!(
+        &post_rule.scopes[0],
+        ScopeRule::File(f) if f.root == "<gameRoot>/GameSave"
+    ));
+}

@@ -299,22 +299,33 @@ impl PathResolver for DefaultPathResolver {
                     })?
             };
             start_idx = 1;
+        } else if segments[0].starts_with('<') && segments[0].ends_with('>') {
+            return Err(RuleEngineError::InvalidPathTemplate {
+                template: template.to_string(),
+                reason: format!("不支持的路径变量占位符：{}", segments[0]),
+            });
         } else {
-            // 允许直接传入绝对路径（例如手动指定盘符目录）
             let p = PathBuf::from(trimmed);
-            if !p.is_absolute() {
-                return Err(RuleEngineError::InvalidPathTemplate {
-                    template: template.to_string(),
-                    reason: "非变量路径必须是绝对路径".to_string(),
+            if p.is_absolute() {
+                // 允许直接传入绝对路径（例如手动指定盘符目录）
+                validate_no_parent_traversal(&p, template)?;
+                return Ok(ResolvedPath {
+                    canonical_root: strip_verbatim_prefix(&p),
+                    used_vars,
+                    resolved_steam_id: None,
                 });
             }
-            // 校验绝对路径不含 ..
-            validate_no_parent_traversal(&p, template)?;
-            return Ok(ResolvedPath {
-                canonical_root: strip_verbatim_prefix(&p),
-                used_vars,
-                resolved_steam_id: None,
-            });
+            // 拒绝无根盘符相对路径（如 `C:foo`）或 UNC 残缺路径
+            if segments[0].contains(':') || trimmed.starts_with('\\') || trimmed.starts_with('/') {
+                return Err(RuleEngineError::InvalidPathTemplate {
+                    template: template.to_string(),
+                    reason: "非变量路径必须是绝对路径或游戏目录相对路径（如 GameSave）".to_string(),
+                });
+            }
+            // 干净的相对路径（如 `GameSave`、`./save`、`risohiki_data/savedata`）自动按 `<gameRoot>` 展开
+            used_vars.push(PathVar::GameRoot);
+            base_path = strip_verbatim_prefix(game_root);
+            start_idx = 0;
         }
 
         let base_root_guard = base_path.clone();

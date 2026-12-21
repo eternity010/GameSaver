@@ -9,7 +9,6 @@ use gamesaver_save_vault::{
     CommitSnapshotRequest, RestoreReport, RetentionPolicy, SnapshotDiff, SnapshotKind,
     SnapshotSummary,
 };
-use std::path::Path;
 use tauri::{AppHandle, State};
 
 #[tauri::command]
@@ -217,9 +216,17 @@ pub fn save_manual_rule_inner(
                     return Err(AppErrorPayload::validation("存档目录路径不能为空"));
                 }
                 if !trimmed.starts_with('<') {
+                    let resolved = state
+                        .resolver
+                        .resolve_file_template(
+                            trimmed,
+                            &game.install_root,
+                            game.steam_id_override.as_deref(),
+                        )
+                        .map_err(|e| AppErrorPayload::validation(format!("存档路径无效：{e}")))?;
                     let cand = state
                         .resolver
-                        .canonicalize_to_template(Path::new(trimmed), &game.install_root);
+                        .canonicalize_to_template(&resolved.canonical_root, &game.install_root);
                     f.root = cand.template;
                 } else {
                     f.root = trimmed.replace('\\', "/");

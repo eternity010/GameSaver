@@ -209,7 +209,7 @@ async function handleSave() {
               手动配置存档规则 · {{ vault.game?.display_name }}
             </DialogTitle>
             <DialogDescription class="mt-0.5 text-xs text-slate-400">
-              可直接选择本地存档文件夹或具体文件，保存时自动转换为跨机变量（如 &lt;winAppData&gt; / &lt;gameRoot&gt;）。
+              支持直接填游戏目录相对路径（如 GameSave、www/save）或选绝对路径，保存时自动转换为跨机变量（&lt;gameRoot&gt; / &lt;winAppData&gt; 等）。
             </DialogDescription>
           </div>
           <DialogClose
@@ -248,7 +248,7 @@ async function handleSave() {
                   v-model="draft.root"
                   type="text"
                   :data-testid="`rule-file-root-input-${idx}`"
-                  placeholder="例如：C:\Users\...\AppData\LocalLow\Studio\Game 或 <gameRoot>/saves"
+                  placeholder="例如：GameSave、www/save、<gameRoot>/SaveData 或绝对路径"
                   class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-surface px-3 py-1.5 font-mono text-xs text-white focus:border-brand focus:outline-none"
                 />
                 <button
