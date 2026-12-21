@@ -14,6 +14,7 @@ import {
   FolderInput,
   FolderSync,
   HardDrive,
+  Pencil,
   Save,
   Trash2,
 } from "lucide-vue-next";
@@ -32,6 +33,8 @@ const settings = useSettingsStore();
 const sync = useSyncStore();
 const toast = useToastStore();
 
+const newDisplayName = ref("");
+const savingName = ref(false);
 const newInstallRoot = ref("");
 const savingRoot = ref(false);
 const packaging = ref(false);
@@ -52,12 +55,27 @@ const storageModeLabel = computed(() => {
 });
 
 watch(
-  () => vault.game?.install_root,
-  (val) => {
-    newInstallRoot.value = val ?? "";
+  () => [vault.game?.install_root, vault.game?.display_name] as const,
+  ([root, name]) => {
+    newInstallRoot.value = root ?? "";
+    newDisplayName.value = name ?? "";
   },
   { immediate: true },
 );
+
+async function handleRenameGame() {
+  if (!vault.game || !newDisplayName.value.trim()) return;
+  savingName.value = true;
+  try {
+    await library.renameGame(vault.game.game_id, newDisplayName.value.trim());
+    await vault.loadWorkbench(vault.game.game_id);
+    toast.push("游戏显示名称已更新（Game ID 与所有快照不受影响）", "success");
+  } catch (err) {
+    toast.push(`重命名失败：${extractErrorMessage(err)}`, "error");
+  } finally {
+    savingName.value = false;
+  }
+}
 
 async function handleRebindRoot() {
   if (!vault.game || !newInstallRoot.value.trim()) return;
@@ -183,6 +201,29 @@ async function handleQuickPackageBody() {
             卸载本地本体释放空间
           </button>
         </div>
+      </div>
+      <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-4">
+        <span class="flex items-center gap-1 text-xs text-slate-400">
+          <Pencil :size="12" />
+          游戏名称
+        </span>
+        <input
+          v-model="newDisplayName"
+          data-testid="rename-game-input"
+          type="text"
+          class="min-w-48 flex-1 rounded-lg border border-slate-700 bg-canvas px-3 py-1.5 text-xs text-white focus:border-brand focus:outline-none"
+          @keyup.enter="handleRenameGame"
+        />
+        <span class="font-mono text-[11px] text-slate-500">ID: {{ vault.game.game_id }}</span>
+        <button
+          type="button"
+          data-testid="rename-game-btn"
+          :disabled="savingName"
+          class="rounded-lg border border-slate-700 bg-elevated px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+          @click="handleRenameGame"
+        >
+          {{ savingName ? "保存中..." : "保存名称" }}
+        </button>
       </div>
     </div>
 

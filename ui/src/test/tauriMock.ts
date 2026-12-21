@@ -477,6 +477,19 @@ function createDefaultHandlers(): Record<
       }));
     },
     library_update_install_root: () => undefined,
+    library_rename_game: (args) => ({
+      game_id: String(args?.gameId ?? "indie_mystery"),
+      display_name: String(args?.displayName ?? "Renamed Game"),
+      install_root: "D:\\Games\\IndieMystery",
+      executable_rel: "game.exe",
+      platform_source: "local",
+      platform_app_id: null,
+      steam_id_override: null,
+      active_branch: "main",
+      head_snapshot_id: null,
+      created_at: 1735000000,
+      updated_at: 1735004500,
+    }),
     library_migrate_to_managed: (args) => {
       const gameId = String(args?.gameId ?? "indie_mystery");
       return {

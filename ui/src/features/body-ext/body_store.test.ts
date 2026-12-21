@@ -145,8 +145,22 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     });
     await flushPromises();
 
-    // 1. 拖入本地单机游戏：应默认勾选「复制进统一托管库（保留原目录备份）」并提交 importToManagedLibrary: true
+    // 1. 拖入本地单机游戏：可清晰看到并修改「游戏名称」和「Game ID」，同时默认勾选复制进统一托管库
     useLibraryStore(pinia).openDialogWithDroppedPaths(["E:\\Downloads\\RJ01234567\\Game.exe"]);
+    await flushPromises();
+
+    const nameInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="preview-display-name-0"]',
+    );
+    const idInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="preview-game-id-0"]',
+    );
+    expect(nameInput?.value).toBe("救生员狂热");
+    expect(idInput?.value).toBe("dlsite-rj01234567");
+    nameInput!.value = "救生员狂热（中文版）";
+    nameInput!.dispatchEvent(new Event("input"));
+    idInput!.value = "lifeguard-custom-id";
+    idInput!.dispatchEvent(new Event("input"));
     await flushPromises();
 
     const checkbox = document.body.querySelector<HTMLInputElement>(
@@ -163,7 +177,16 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
 
     const regCall = mockCtrl.invocations.find((i) => i.cmd === "library_register_games");
-    expect((regCall?.args?.items as Array<{ importToManagedLibrary?: boolean }>)[0]?.importToManagedLibrary).toBe(true);
+    const submittedItem = (
+      regCall?.args?.items as Array<{
+        gameId: string;
+        displayName: string;
+        importToManagedLibrary?: boolean;
+      }>
+    )[0];
+    expect(submittedItem?.displayName).toBe("救生员狂热（中文版）");
+    expect(submittedItem?.gameId).toBe("lifeguard-custom-id");
+    expect(submittedItem?.importToManagedLibrary).toBe(true);
 
     // 2. 在工作台「启动与环境」页将已有 local 单机游戏迁移复制到统一托管库，再测试托管副本安全卸载
     const managedWb = structuredClone(makeSampleWorkbench("indie_mystery"));
@@ -198,6 +221,14 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
     expect(mockCtrl.invocations.some((i) => i.cmd === "library_migrate_to_managed")).toBe(true);
     expect(wrapper.find('[data-testid="storage-mode-badge"]').text()).toContain("统一单机托管库");
+
+    // 验证可在工作台内修改游戏显示名称
+    const renameInput = wrapper.find('[data-testid="rename-game-input"]');
+    await renameInput.setValue("独立神作");
+    await wrapper.find('[data-testid="rename-game-btn"]').trigger("click");
+    await flushPromises();
+    const renameCall = mockCtrl.invocations.find((i) => i.cmd === "library_rename_game");
+    expect(renameCall?.args).toEqual({ gameId: "indie_mystery", displayName: "独立神作" });
 
     // 点击「卸载本地本体释放空间」弹出 Reka AlertDialog 并确认卸载
     await wrapper.find('[data-testid="uninstall-managed-btn"]').trigger("click");

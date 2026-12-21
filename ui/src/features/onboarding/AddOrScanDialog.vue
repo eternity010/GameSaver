@@ -28,7 +28,7 @@ import { useLibraryStore } from "../../stores/library";
 import { useSettingsStore } from "../../stores/settings";
 import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage } from "../../utils/format";
-import ScanResultList from "./ScanResultList.vue";
+import ScanResultList, { type EditableScanItem } from "./ScanResultList.vue";
 
 const library = useLibraryStore();
 const settings = useSettingsStore();
@@ -39,15 +39,15 @@ const scanPath = ref("");
 const singlePath = ref("");
 const scanning = ref(false);
 const registering = ref(false);
-const results = ref<ScannedGamePreview[]>([]);
-const selectedIds = ref<Set<string>>(new Set());
+const items = ref<EditableScanItem[]>([]);
+const selectedKeys = ref<Set<string>>(new Set());
 const importToManaged = ref(true);
 
 const hasManagedRoot = computed(() => Boolean(settings.settings.managedLibraryRoot?.trim()));
 const selectedLocalCount = computed(
   () =>
-    results.value.filter(
-      (r) => selectedIds.value.has(r.suggestedGameId) && r.platformSource === "local",
+    items.value.filter(
+      (entry) => selectedKeys.value.has(entry.rowKey) && entry.preview.platformSource === "local",
     ).length,
 );
 const willCopyAnyToManaged = computed(
@@ -55,8 +55,23 @@ const willCopyAnyToManaged = computed(
 );
 
 function applyResults(found: ScannedGamePreview[]) {
-  results.value = found;
-  selectedIds.value = new Set(found.map((r) => r.suggestedGameId));
+  items.value = found.map((preview, idx) => ({
+    rowKey: `${idx}:${preview.installRoot}:${preview.executableRel}`,
+    preview,
+    displayName: preview.displayName,
+    gameId: preview.suggestedGameId,
+  }));
+  selectedKeys.value = new Set(items.value.map((e) => e.rowKey));
+}
+
+function updateItemDisplayName(rowKey: string, val: string) {
+  const target = items.value.find((e) => e.rowKey === rowKey);
+  if (target) target.displayName = val;
+}
+
+function updateItemGameId(rowKey: string, val: string) {
+  const target = items.value.find((e) => e.rowKey === rowKey);
+  if (target) target.gameId = val;
 }
 
 async function probeDroppedPaths(paths: string[]) {
@@ -156,28 +171,30 @@ async function pickSingleDir() {
   }
 }
 
-function toggleSelect(id: string) {
-  const next = new Set(selectedIds.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
-  selectedIds.value = next;
+function toggleSelect(rowKey: string) {
+  const next = new Set(selectedKeys.value);
+  if (next.has(rowKey)) next.delete(rowKey);
+  else next.add(rowKey);
+  selectedKeys.value = next;
 }
 
 async function submitRegister() {
-  const chosen = results.value.filter((r) => selectedIds.value.has(r.suggestedGameId));
+  const chosen = items.value.filter((entry) => selectedKeys.value.has(entry.rowKey));
   if (!chosen.length) return;
   registering.value = true;
   try {
-    const payload: RegisterGameInput[] = chosen.map((item) => ({
-      gameId: item.suggestedGameId,
-      displayName: item.displayName,
-      installRoot: item.installRoot,
-      executableRel: item.executableRel,
-      platformSource: item.platformSource,
-      platformAppId: item.platformAppId,
-      initialRule: item.recognition.direct_activate ? item.recognition.rule : null,
+    const payload: RegisterGameInput[] = chosen.map((entry) => ({
+      gameId: entry.gameId.trim(),
+      displayName: entry.displayName.trim(),
+      installRoot: entry.preview.installRoot,
+      executableRel: entry.preview.executableRel,
+      platformSource: entry.preview.platformSource,
+      platformAppId: entry.preview.platformAppId,
+      initialRule: entry.preview.recognition.direct_activate
+        ? entry.preview.recognition.rule
+        : null,
       importToManagedLibrary:
-        importToManaged.value && hasManagedRoot.value && item.platformSource === "local",
+        importToManaged.value && hasManagedRoot.value && entry.preview.platformSource === "local",
     }));
     const managedCount = payload.filter((p) => p.importToManagedLibrary).length;
     await library.registerGamesBatch(payload);
@@ -188,7 +205,7 @@ async function submitRegister() {
       "success",
     );
     library.scanDialogOpen = false;
-    results.value = [];
+    items.value = [];
   } catch (err) {
     toast.push(`注册失败：${extractErrorMessage(err)}`, "error");
   } finally {
@@ -325,13 +342,15 @@ function goConfigureManagedRoot() {
           </TabsContent>
 
           <ScanResultList
-            :results="results"
-            :selected-ids="selectedIds"
+            :items="items"
+            :selected-keys="selectedKeys"
             :selected-local-count="selectedLocalCount"
             :has-managed-root="hasManagedRoot"
             :managed-library-root="settings.settings.managedLibraryRoot"
             :import-to-managed="importToManaged"
             @toggle-select="toggleSelect"
+            @update-display-name="updateItemDisplayName"
+            @update-game-id="updateItemGameId"
             @update:import-to-managed="importToManaged = $event"
             @configure-managed-root="goConfigureManagedRoot"
           />
@@ -345,7 +364,7 @@ function goConfigureManagedRoot() {
           </DialogClose>
           <button
             type="button"
-            :disabled="!selectedIds.size || registering"
+            :disabled="!selectedKeys.size || registering"
             class="flex items-center gap-1.5 rounded-lg bg-guard px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40 cursor-pointer"
             @click="submitRegister"
           >
@@ -354,8 +373,8 @@ function goConfigureManagedRoot() {
               registering
                 ? "正在导入并复制本体..."
                 : willCopyAnyToManaged
-                  ? `复制进统一库并纳管 (${selectedIds.size})`
-                  : `零拷贝纳管已选 (${selectedIds.size})`
+                  ? `复制进统一库并纳管 (${selectedKeys.size})`
+                  : `零拷贝纳管已选 (${selectedKeys.size})`
             }}
           </button>
         </div>

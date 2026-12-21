@@ -208,16 +208,22 @@ fn probe_unity_identity(install_root: &Path) -> Option<GameIdentityFingerprint> 
 
     let bytes = read_bounded(&ggm_path)?;
     let (company, product) = parse_unity_company_product(&bytes)?;
-    if is_generic_engine_product(&product) {
+    let clean_product = strip_title_noise(&product);
+    let effective_product = if clean_product.is_empty() {
+        product.clone()
+    } else {
+        clean_product
+    };
+    if is_generic_engine_product(&effective_product) {
         return None;
     }
     let key = format!(
         "unity:{}:{}",
         canonical_unicode_key(&company),
-        canonical_unicode_key(&product)
+        canonical_unicode_key(&effective_product)
     );
     Some(GameIdentityFingerprint {
-        game_id: format_hashed_id("unity", &product, &key),
+        game_id: format_hashed_id("unity", &effective_product, &key),
         basis: IdentityBasis::UnityProduct,
         basis_detail: format!("Unity 产物 {company}/{product}"),
     })

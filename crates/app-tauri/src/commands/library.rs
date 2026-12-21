@@ -414,26 +414,42 @@ pub fn register_games_inner(
 ) -> Result<Vec<GameRecord>, AppErrorPayload> {
     let mut records = Vec::with_capacity(items.len());
     for item in items {
+        let game_id = item.game_id.trim().to_string();
+        if game_id.is_empty()
+            || !game_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(AppErrorPayload::validation(
+                "game_id 不能为空且仅支持英文字母、数字、连字符(-)与下划线(_)",
+            ));
+        }
+        let display_name = item.display_name.trim().to_string();
+        if display_name.is_empty() {
+            return Err(AppErrorPayload::validation("游戏名称不能为空"));
+        }
+
         let mut install_root = PathBuf::from(&item.install_root);
         let mut platform_source = item.platform_source;
 
         // 对非官方单机游戏：若用户勾选「复制到统一托管库」，先完整复制到托管目录（保留原目录备份）
         if item.import_to_managed_library && platform_source == PlatformSource::Local {
             install_root =
-                copy_game_dir_into_managed_library(state, &item.game_id, &install_root)?;
+                copy_game_dir_into_managed_library(state, &game_id, &install_root)?;
             platform_source = PlatformSource::ManagedBody;
         }
 
         let record = state.vault.register_game(RegisterGameRequest {
-            game_id: item.game_id.clone(),
-            display_name: item.display_name,
+            game_id: game_id.clone(),
+            display_name,
             install_root,
             executable_rel: PathBuf::from(item.executable_rel),
             platform_source,
             platform_app_id: item.platform_app_id,
         })?;
-        if let Some(rule) = item.initial_rule {
-            state.vault.set_active_rule(&item.game_id, rule)?;
+        if let Some(mut rule) = item.initial_rule {
+            rule.game_id = game_id.clone();
+            state.vault.set_active_rule(&game_id, rule)?;
         }
         records.push(record);
     }
@@ -447,6 +463,27 @@ pub fn library_register_games(
     items: Vec<RegisterGameInput>,
 ) -> Result<Vec<GameRecord>, AppErrorPayload> {
     register_games_inner(&state, items)
+}
+
+pub fn rename_game_inner(
+    state: &DesktopAppState,
+    game_id: &str,
+    display_name: &str,
+) -> Result<GameRecord, AppErrorPayload> {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return Err(AppErrorPayload::validation("游戏显示名称不能为空"));
+    }
+    Ok(state.vault.rename_game(game_id, trimmed)?)
+}
+
+#[tauri::command]
+pub fn library_rename_game(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    display_name: String,
+) -> Result<GameRecord, AppErrorPayload> {
+    rename_game_inner(&state, &game_id, &display_name)
 }
 
 #[tauri::command]

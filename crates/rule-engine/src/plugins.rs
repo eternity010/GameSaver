@@ -635,10 +635,12 @@ fn parse_ini_key(content: &str, target_section: Option<&str>, target_key: &str) 
 }
 
 /// 从 Unity `globalgamemanagers` PlayerSettings 序列化流中提取 `(companyName, productName)`。
-/// Unity PlayerSettings 以小端 4 字节对齐长度前缀字符串依次紧邻写入 `companyName` 与 `productName`
-/// （常见于 `productName` 前紧邻 `companyName` 及随后紧跟 `defaultCursor` / `version` 或 `bundleVersion`）。
+/// 实测覆盖 Unity 2019 / 2021 / 2022 / 2023 / Unity 6 (6000.x)：
+/// 1. 优先匹配文本调试格式与测试哨兵 `PlayerSettings\0`；
+/// 2. 锚定 `PlayerSettings` 内部固定出现的 `public.app-category.` 字符串，向前 768B 窗口内提取首个合法对齐 `(company, product)` 字符串对；
+/// 3. 兼容不含 `public.app-category.` 的早期 Unity，在前 16 KiB 内定位首个合法非版本号对齐字符串对。
 pub fn parse_unity_company_product(bytes: &[u8]) -> Option<(String, String)> {
-    // 兼容文本/合成格式（便于轻量测试及某些 Unity 调试配置）与标准二进制长度前缀格式
+    // 兼容文本/合成格式（便于轻量测试及某些 Unity 调试配置）
     if let Ok(as_text) = std::str::from_utf8(bytes) {
         if let (Some(c), Some(p)) = (
             parse_ini_key(as_text, None, "companyName"),
@@ -648,8 +650,6 @@ pub fn parse_unity_company_product(bytes: &[u8]) -> Option<(String, String)> {
         }
     }
 
-    // 在二进制资产里扫描形如 [u32 len1][ascii/utf8 company][4B pad][u32 len2][ascii/utf8 product][4B pad]
-    // 后面通常紧跟 `DefaultCompany` / 版本号或 `unity` 标识段。优先查找带明确哨兵或合法双字符串对。
     const MARKER: &[u8] = b"PlayerSettings\0";
     if let Some(pos) = find_subslice(bytes, MARKER) {
         if let Some(pair) = read_two_aligned_strings(&bytes[pos + MARKER.len()..]) {
@@ -657,19 +657,28 @@ pub fn parse_unity_company_product(bytes: &[u8]) -> Option<(String, String)> {
         }
     }
 
-    // 通用启发式扫描：定位长度为 1..=64 的对齐双有效字符串对，且紧跟版本号或全 0 游标结构
-    let mut offset = 0usize;
-    while offset + 16 < bytes.len() {
+    // 锚点法：真实 Unity globalgamemanagers 中 `public.app-category.` 紧随 companyName/productName 后约 280~450 字节
+    const APP_CAT_ANCHOR: &[u8] = b"public.app-category.";
+    if let Some(anchor_pos) = find_subslice(bytes, APP_CAT_ANCHOR) {
+        let win_start = (anchor_pos.saturating_sub(768) + 3) & !3;
+        let win_end = anchor_pos.saturating_sub(16);
+        if let Some(pair) = scan_aligned_ident_pair(bytes, win_start, win_end) {
+            return Some(pair);
+        }
+    }
+
+    // 早期 Unity 兜底：在前 16 KiB 的 PlayerSettings 区域定位首个合法非版本号双字符串对
+    let early_end = bytes.len().saturating_sub(16).min(16_384);
+    scan_aligned_ident_pair(bytes, 0, early_end)
+}
+
+fn scan_aligned_ident_pair(bytes: &[u8], start: usize, end: usize) -> Option<(String, String)> {
+    let mut offset = (start + 3) & !3;
+    while offset < end {
         if let Some((s1, next1)) = read_aligned_string(bytes, offset) {
-            if let Some((s2, next2)) = read_aligned_string(bytes, next1) {
-                if looks_like_unity_ident(&s1) && looks_like_unity_ident(&s2) {
-                    // 校验后续紧跟 PlayerSettings 典型字段（全 0 游标或 version 字符串）
-                    let has_tail_sig = next2 + 12 <= bytes.len()
-                        && (bytes[next2..next2 + 8].iter().all(|b| *b == 0)
-                            || read_aligned_string(bytes, next2)
-                                .map(|(v, _)| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
-                                .unwrap_or(false));
-                    if has_tail_sig {
+            if looks_like_unity_ident(&s1) {
+                if let Some((s2, _)) = read_aligned_string(bytes, next1) {
+                    if looks_like_unity_ident(&s2) {
                         return Some((
                             sanitize_extracted_segment(&s1),
                             sanitize_extracted_segment(&s2),
@@ -718,11 +727,64 @@ fn read_aligned_string(bytes: &[u8], offset: usize) -> Option<(String, usize)> {
 }
 
 fn looks_like_unity_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        && s.chars().any(|c| c.is_alphanumeric())
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    // 必须包含至少一个字母或中日韩文字，绝不把 `1.0`、`0.1`、`2022.3` 等纯数字/版本号误判为公司/产品名
+    if !trimmed.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    // 排除 Unity 内置画质档位、输入轴、版本号前缀等常见非产品名字符串
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "very low"
+            | "low"
+            | "medium"
+            | "high"
+            | "very high"
+            | "ultra"
+            | "fantastic"
+            | "beautiful"
+            | "good"
+            | "simple"
+            | "fast"
+            | "fastest"
+            | "horizontal"
+            | "vertical"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "submit"
+            | "cancel"
+            | "fire1"
+            | "fire2"
+            | "fire3"
+            | "jump"
+            | "mouse x"
+            | "mouse y"
+            | "mouse scrollwheel"
+    ) || lower.starts_with("public.app-category.")
+    {
+        return false;
+    }
+    // 排除形如 `v1.0` / `v1.00` 的短版本字面量
+    if lower.starts_with('v')
+        && lower.len() <= 8
+        && lower[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+        && lower[1..].chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    true
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

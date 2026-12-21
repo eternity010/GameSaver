@@ -8,6 +8,7 @@ import {
   libraryProbePaths,
   libraryProbeSingle,
   libraryRegisterGames,
+  libraryRenameGame,
   libraryScanDirectory,
   librarySetCoverFile,
   librarySetCoverUrl,
@@ -166,6 +167,12 @@ export const useLibraryStore = defineStore("library", () => {
     await loadGames();
   }
 
+  async function renameGame(gameId: string, displayName: string) {
+    const updated = await libraryRenameGame(gameId, displayName);
+    await loadGames();
+    return updated;
+  }
+
   async function migrateToManaged(gameId: string) {
     const updated = await libraryMigrateToManaged(gameId);
     await loadGames();
@@ -218,6 +225,7 @@ export const useLibraryStore = defineStore("library", () => {
     openDialogWithDroppedPaths,
     consumeDroppedPaths,
     registerGamesBatch,
+    renameGame,
     rebindInstallRoot,
     migrateToManaged,
     uninstallManagedBody,

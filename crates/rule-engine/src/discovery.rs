@@ -1,4 +1,5 @@
 use crate::error::RuleEngineError;
+use crate::plugins::parse_unity_company_product;
 use pelite::pe32::{Pe as Pe32, PeFile as PeFile32};
 use pelite::pe64::{Pe as Pe64, PeFile as PeFile64};
 use pelite::resources::version_info::VersionInfo;
@@ -130,6 +131,20 @@ pub fn inspect_single_game_dir(
 
     let (platform_source, platform_app_id) = detect_platform_ids(install_root, override_steam_id);
 
+    let dir_name = install_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let exe_stem = best
+        .relative_path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_generic_pe_name(s))
+        .map(ToString::to_string);
+
     let display_name = override_name
         .or_else(|| {
             pe_metadata
@@ -138,11 +153,13 @@ pub fn inspect_single_game_dir(
                 .filter(|s| !s.is_empty() && !is_generic_pe_name(s))
         })
         .or_else(|| {
-            install_root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(ToString::to_string)
+            // 若外层目录名本身可读且非 UUID/随机哈希（例如用户已命名的中文目录「救生员狂热」），优先沿用；
+            // 若外层目录是旧版托管库 UUID（如 `a4a0d666-946a-...`），优先用引擎产物名或 .exe 名称！
+            dir_name.clone().filter(|d| !looks_like_opaque_folder_id(d))
         })
+        .or_else(|| extract_engine_display_name(install_root))
+        .or(exe_stem)
+        .or(dir_name)
         .unwrap_or_else(|| "Unknown Game".to_string());
 
     Ok(Some(DiscoveredGame {
@@ -366,4 +383,77 @@ fn is_generic_pe_name(name: &str) -> bool {
         lower.as_str(),
         "unity" | "unreal engine" | "nwjs" | "electron" | "game" | "bootstrap" | "launcher"
     )
+}
+
+/// 识别旧版托管库 UUID 目录（如 `a4a0d666-946a-4aa3-82b3-a8e1dffc6c30`）或纯 16 进制长哈希目录名
+fn looks_like_opaque_folder_id(name: &str) -> bool {
+    let s = name.trim();
+    if s.len() == 36 {
+        let bytes = s.as_bytes();
+        let hyphen_ok = bytes[8] == b'-' && bytes[13] == b'-' && bytes[18] == b'-' && bytes[23] == b'-';
+        let hex_ok = bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+        if hyphen_ok && hex_ok {
+            return true;
+        }
+    }
+    s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_engine_display_name(install_root: &Path) -> Option<String> {
+    // 1. Unity `*_Data/globalgamemanagers`
+    if let Some(ggm) = WalkDir::new(install_root)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .find(|e| {
+            e.file_type().is_file()
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("globalgamemanagers"))
+                && e.path()
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with("_data"))
+        })
+    {
+        if let Ok(meta) = fs::metadata(ggm.path()) {
+            if meta.len() <= 16 * 1024 * 1024 {
+                if let Ok(bytes) = fs::read(ggm.path()) {
+                    if let Some((_, product)) = parse_unity_company_product(&bytes) {
+                        if !product.is_empty() && !is_generic_pe_name(&product) {
+                            return Some(product);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. RPG Maker MV/MZ `System.json`
+    for sys in [
+        install_root.join("data").join("System.json"),
+        install_root.join("www").join("data").join("System.json"),
+    ] {
+        if sys.is_file() {
+            if let Ok(bytes) = fs::read(&sys) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(title) = val
+                        .get("gameTitle")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(title.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }

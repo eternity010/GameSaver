@@ -1,8 +1,10 @@
 use gamesaver_ipc_proto::{FileSemanticOp, NormalizedFileEvent};
+use gamesaver_rule_engine::plugins::parse_unity_company_product;
 use gamesaver_rule_engine::{
-    score_learning_session, DefaultPathResolver, FileScopePolicy, GameProbeInput,
-    LearningTraceSession, MachinePathContext, PathResolver, PathVar, PlatformSource,
-    RecognitionEngine, RecognitionTier, RuleEngineError, ScopeRule,
+    derive_game_identity, inspect_single_game_dir, score_learning_session, DefaultPathResolver,
+    FileScopePolicy, GameProbeInput, IdentityProbeInput, LearningTraceSession, MachinePathContext,
+    PathResolver, PathVar, PlatformSource, RecognitionEngine, RecognitionTier, RuleEngineError,
+    ScopeRule,
 };
 use std::fs;
 use std::sync::Arc;
@@ -258,4 +260,67 @@ fn l3_scoring_recognizes_gamesave_dir_and_savedata_and_nson_extensions() {
         .scopes
         .iter()
         .any(|s| matches!(s, ScopeRule::File(f) if f.root == "<gameRoot>/GameSave")));
+}
+
+fn push_aligned_str(buf: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    buf.extend_from_slice(b);
+    let pad = ((b.len() + 3) & !3) - b.len();
+    buf.extend(std::iter::repeat_n(0u8, pad));
+}
+
+#[test]
+fn unity_player_settings_anchor_parses_real_2022_layout_skips_versions_and_avoids_uuid_folder_name() {
+    let tmp = TempDir::new().unwrap();
+    let uuid_dir = tmp
+        .path()
+        .join("a4a0d666-946a-4aa3-82b3-a8e1dffc6c30");
+    fs::create_dir_all(uuid_dir.join("DreamOfLadyZombie_Data")).unwrap();
+    fs::create_dir_all(uuid_dir.join("GameSave")).unwrap();
+    fs::write(uuid_dir.join("DreamOfLadyZombie.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(uuid_dir.join("UnityPlayer.dll"), b"MZ").unwrap();
+    fs::write(uuid_dir.join("GameSave/savefile.savedata"), b"save").unwrap();
+
+    // 复现真实 Unity 2022.3 globalgamemanagers 布局：
+    // [头部] + ("HT3Studio", "DreamOfLadyZombie", "#") + 约 320B 字段 + "public.app-category.games" + ("1.0", "1.0", "0.1")
+    let mut ggm = vec![0u8; 1300];
+    push_aligned_str(&mut ggm, "HT3Studio");
+    push_aligned_str(&mut ggm, "DreamOfLadyZombie");
+    push_aligned_str(&mut ggm, "#");
+    ggm.extend(std::iter::repeat_n(0u8, 320));
+    push_aligned_str(&mut ggm, "public.app-category.games");
+    ggm.extend(std::iter::repeat_n(0u8, 120));
+    push_aligned_str(&mut ggm, "1.0");
+    push_aligned_str(&mut ggm, "1.0");
+    push_aligned_str(&mut ggm, "0.1");
+    fs::write(uuid_dir.join("DreamOfLadyZombie_Data/globalgamemanagers"), &ggm).unwrap();
+
+    let parsed = parse_unity_company_product(&ggm).expect("should parse Unity 2022 PlayerSettings");
+    assert_eq!(
+        parsed,
+        ("HT3Studio".to_string(), "DreamOfLadyZombie".to_string()),
+        "绝不可误判后续的 (1.0, 1.0) 版本号对"
+    );
+
+    // 外层目录名是旧版 UUID 时，应自动采用 Unity 产品名 DreamOfLadyZombie 而非 UUID
+    let discovered = inspect_single_game_dir(&uuid_dir, None, None)
+        .unwrap()
+        .expect("should inspect game dir");
+    assert_eq!(discovered.display_name, "DreamOfLadyZombie");
+
+    let fp = derive_game_identity(&IdentityProbeInput {
+        install_root: &uuid_dir,
+        executable_rel: &discovered.executable_rel,
+        display_name: &discovered.display_name,
+        platform_source: PlatformSource::Local,
+        platform_app_id: None,
+        pe_metadata: None,
+    });
+    assert!(
+        fp.game_id.starts_with("dreamofladyzombie-"),
+        "应生成可读 slug ID 而非 unity-97319e1cdb，实际得到：{}",
+        fp.game_id
+    );
+    assert!(fp.basis_detail.contains("HT3Studio/DreamOfLadyZombie"));
 }

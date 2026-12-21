@@ -108,6 +108,26 @@ impl Vault {
         self.get_game(game_id)
     }
 
+    pub fn rename_game(
+        &self,
+        game_id: &str,
+        display_name: &str,
+    ) -> Result<GameRecord, VaultError> {
+        let trimmed = display_name.trim();
+        let now = now_unix();
+        {
+            let conn = self.conn.lock().unwrap();
+            let affected = conn.execute(
+                "UPDATE games SET display_name = ?1, updated_at = ?2 WHERE game_id = ?3",
+                params![trimmed, now, game_id],
+            )?;
+            if affected == 0 {
+                return Err(VaultError::GameNotFound(game_id.to_string()));
+            }
+        }
+        self.get_game(game_id)
+    }
+
     pub fn set_steam_id_override(
         &self,
         game_id: &str,

@@ -44,6 +44,7 @@ pub fn run() {
             commands::library_probe_single,
             commands::library_probe_paths,
             commands::library_register_games,
+            commands::library_rename_game,
             commands::library_update_install_root,
             commands::library_migrate_to_managed,
             commands::library_uninstall_managed_body,

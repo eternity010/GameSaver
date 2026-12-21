@@ -1,6 +1,6 @@
 use gamesaver_app_lib::commands::{
     delete_remote_version_inner, install_remote_body_inner, list_store_catalog_inner,
-    migrate_game_to_managed_inner, package_game_inner, register_games_inner,
+    migrate_game_to_managed_inner, package_game_inner, register_games_inner, rename_game_inner,
     save_manual_rule_inner, set_cover_file_inner, uninstall_managed_body_inner, RegisterGameInput,
 };
 use gamesaver_app_lib::state::{DesktopAppState, StoredRemoteConfig};
@@ -383,4 +383,26 @@ fn manual_relative_rule_normalizes_to_gameroot_and_survives_managed_migration() 
         &post_rule.scopes[0],
         ScopeRule::File(f) if f.root == "<gameRoot>/GameSave"
     ));
+
+    // 3. 验证重命名游戏仅更新 display_name，不影响 game_id 与目录路径
+    let renamed = rename_game_inner(&state, "zombie-rel", "尸姬之梦·完整版").unwrap();
+    assert_eq!(renamed.display_name, "尸姬之梦·完整版");
+    assert_eq!(renamed.game_id, "zombie-rel");
+    assert_eq!(renamed.install_root, managed_root.join("zombie-rel"));
+
+    // 4. 验证非法 game_id（含空格/路径分隔符）在注册阶段即被拒绝
+    let bad = register_games_inner(
+        &state,
+        vec![RegisterGameInput {
+            game_id: "../bad id".into(),
+            display_name: "Bad".into(),
+            install_root: src_dir.to_string_lossy().into_owned(),
+            executable_rel: "Zombie.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+            initial_rule: None,
+            import_to_managed_library: false,
+        }],
+    );
+    assert_eq!(bad.unwrap_err().code, "VALIDATION_ERROR");
 }

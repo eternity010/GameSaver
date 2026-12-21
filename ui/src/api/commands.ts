@@ -47,6 +47,8 @@ export const libraryProbePaths = (paths: string[]) =>
   invoke<ScannedGamePreview[]>("library_probe_paths", { paths });
 export const libraryRegisterGames = (items: RegisterGameInput[]) =>
   invoke<GameRecord[]>("library_register_games", { items });
+export const libraryRenameGame = (gameId: string, displayName: string) =>
+  invoke<GameRecord>("library_rename_game", { gameId, displayName });
 export const libraryUpdateInstallRoot = (gameId: string, newRoot: string) =>
   invoke<void>("library_update_install_root", { gameId, newRoot });
 export const libraryMigrateToManaged = (gameId: string) =>
