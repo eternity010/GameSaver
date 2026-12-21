@@ -424,6 +424,7 @@ export interface DaemonStatusView {
 export interface AppSettings {
   hotSnapshotEnabled: boolean;
   hotSnapshotCooldownSec: number;
+  autoSyncOnExit: boolean;
   retentionPolicy: RetentionPolicy;
   bodyArchiveExtensionEnabled: boolean;
   managedLibraryRoot: string | null;

@@ -2,6 +2,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { SwitchRoot, SwitchThumb } from "reka-ui";
 import {
+  CloudUpload,
   Database,
   FolderArchive,
   FolderOpen,
@@ -40,6 +41,18 @@ async function toggleHotSnapshot(val: boolean) {
   try {
     await settingsStore.update({ hotSnapshotEnabled: val });
     toast.push(val ? "已开启局内 5s 防抖自动热备" : "已关闭局内自动热备", "info");
+  } catch (err) {
+    toast.push(`更新失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function toggleAutoSyncOnExit(val: boolean) {
+  try {
+    await settingsStore.update({ autoSyncOnExit: val });
+    toast.push(
+      val ? "已开启关闭游戏后自动同步云端存档" : "已关闭游戏退出自动同步云端",
+      "info",
+    );
   } catch (err) {
     toast.push(`更新失败：${extractErrorMessage(err)}`, "error");
   }
@@ -169,6 +182,28 @@ async function runScrubAndGc() {
             data-testid="switch-hot-snapshot"
             class="relative h-6 w-11 rounded-full bg-slate-700 transition data-[state=checked]:bg-guard cursor-pointer"
             @update:model-value="toggleHotSnapshot"
+          >
+            <SwitchThumb
+              class="block h-5 w-5 translate-x-0.5 rounded-full bg-white shadow transition data-[state=checked]:translate-x-5"
+            />
+          </SwitchRoot>
+        </div>
+
+        <div class="flex items-center justify-between gap-3 border-t border-slate-800 pt-4">
+          <div>
+            <h2 class="flex items-center gap-1.5 text-sm font-semibold text-white">
+              <CloudUpload :size="15" class="text-brand" />
+              关闭游戏后自动同步云端
+            </h2>
+            <p class="mt-0.5 text-slate-400">
+              游戏退出并提交本地新快照后，后台自动增量推送到已启用的云端远端（若发生多机分叉则自动保留冲突分支）。
+            </p>
+          </div>
+          <SwitchRoot
+            :model-value="settingsStore.settings.autoSyncOnExit"
+            data-testid="switch-auto-sync-on-exit"
+            class="relative h-6 w-11 shrink-0 rounded-full bg-slate-700 transition data-[state=checked]:bg-guard cursor-pointer"
+            @update:model-value="toggleAutoSyncOnExit"
           >
             <SwitchThumb
               class="block h-5 w-5 translate-x-0.5 rounded-full bg-white shadow transition data-[state=checked]:translate-x-5"

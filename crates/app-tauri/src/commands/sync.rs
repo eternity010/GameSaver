@@ -1,6 +1,7 @@
 use crate::commands::dto::{
     RemoteConfigInput, RemoteHealthView, SyncRemoteSummary, UnlockE2eResult,
 };
+use crate::commands::catalog_sync::sync_local_custom_covers_up;
 use crate::error::AppErrorPayload;
 use crate::events::{
     emit_event, EVENT_SYNC_COMPLETED, EVENT_SYNC_CONFLICT_DETECTED, EVENT_SYNC_TRANSFER_PROGRESS,
@@ -206,56 +207,71 @@ pub async fn sync_inspect_game(
     Ok(coord.inspect_sync_status(&game_id, &branch).await?)
 }
 
-#[tauri::command]
-pub async fn sync_run_game(
-    app: AppHandle,
-    state: State<'_, DesktopAppState>,
-    remote_id: String,
-    game_id: String,
-    branch: String,
+/// 核心单游戏云同步执行器（供手动同步按钮与「关闭游戏自动云同步」共同复用）
+pub async fn run_game_sync_inner(
+    app: Option<&AppHandle>,
+    state: &DesktopAppState,
+    remote_id: &str,
+    game_id: &str,
+    branch: &str,
+    auto_triggered: bool,
 ) -> Result<SyncExecutionReport, AppErrorPayload> {
     let transfer_id = uuid::Uuid::new_v4().to_string();
     let game_name = state
         .vault
-        .get_game(&game_id)
+        .get_game(game_id)
         .map(|g| g.display_name)
-        .unwrap_or_else(|_| game_id.clone());
-    emit_event(
-        &app,
-        EVENT_SYNC_TRANSFER_PROGRESS,
-        serde_json::json!({
-            "transferId": transfer_id,
-            "gameId": game_id,
-            "gameName": game_name,
-            "direction": "push",
-            "kind": "save_sync",
-            "stage": "正在连接云端并比对分支快照...",
-            "doneBytes": 0,
-            "totalBytes": 0,
-            "percent": 15,
-            "status": "running",
-        }),
-    );
+        .unwrap_or_else(|_| game_id.to_string());
+    let start_stage = if auto_triggered {
+        "游戏已退出，正在自动同步云端存档..."
+    } else {
+        "正在连接云端并比对分支快照..."
+    };
+    if let Some(a) = app {
+        emit_event(
+            a,
+            EVENT_SYNC_TRANSFER_PROGRESS,
+            serde_json::json!({
+                "transferId": transfer_id,
+                "gameId": game_id,
+                "gameName": game_name,
+                "direction": "push",
+                "kind": "save_sync",
+                "stage": start_stage,
+                "doneBytes": 0,
+                "totalBytes": 0,
+                "percent": 15,
+                "status": "running",
+            }),
+        );
+    }
 
-    let (storage, codec) = match state.get_or_open_plain_remote(&remote_id) {
+    let (storage, codec) = match state.get_or_open_plain_remote(remote_id) {
         Ok(pair) => pair,
         Err(err) => {
-            emit_event(
-                &app,
-                EVENT_SYNC_TRANSFER_PROGRESS,
-                serde_json::json!({
-                    "transferId": transfer_id,
-                    "gameId": game_id,
-                    "gameName": game_name,
-                    "direction": "push",
-                    "kind": "save_sync",
-                    "stage": format!("存档同步失败：{}", err.message),
-                    "doneBytes": 0,
-                    "totalBytes": 0,
-                    "percent": 0,
-                    "status": "error",
-                }),
-            );
+            if let Some(a) = app {
+                let fail_prefix = if auto_triggered {
+                    "退出自动云同步失败"
+                } else {
+                    "存档同步失败"
+                };
+                emit_event(
+                    a,
+                    EVENT_SYNC_TRANSFER_PROGRESS,
+                    serde_json::json!({
+                        "transferId": transfer_id,
+                        "gameId": game_id,
+                        "gameName": game_name,
+                        "direction": "push",
+                        "kind": "save_sync",
+                        "stage": format!("{fail_prefix}：{}", err.message),
+                        "doneBytes": 0,
+                        "totalBytes": 0,
+                        "percent": 0,
+                        "status": "error",
+                    }),
+                );
+            }
             return Err(err);
         }
     };
@@ -268,82 +284,93 @@ pub async fn sync_run_game(
         .map(|r| r.e2e_enabled)
         .unwrap_or(false);
     let coord = SyncCoordinator::new(
-        remote_id.clone(),
+        remote_id.to_string(),
         state.vault.clone(),
-        storage,
+        storage.clone(),
         codec,
         state.device_identity(),
     );
-    let report = match coord.sync_game_auto(&game_id, &branch).await {
+    let report = match coord.sync_game_auto(game_id, branch).await {
         Ok(r) => r,
         Err(err) => {
             let payload: AppErrorPayload = err.into();
-            emit_event(
-                &app,
-                EVENT_SYNC_TRANSFER_PROGRESS,
-                serde_json::json!({
-                    "transferId": transfer_id,
-                    "gameId": game_id,
-                    "gameName": game_name,
-                    "direction": "push",
-                    "kind": "save_sync",
-                    "stage": format!("存档同步失败：{}", payload.message),
-                    "doneBytes": 0,
-                    "totalBytes": 0,
-                    "percent": 0,
-                    "status": "error",
-                }),
-            );
+            if let Some(a) = app {
+                let fail_prefix = if auto_triggered {
+                    "退出自动云同步失败"
+                } else {
+                    "存档同步失败"
+                };
+                emit_event(
+                    a,
+                    EVENT_SYNC_TRANSFER_PROGRESS,
+                    serde_json::json!({
+                        "transferId": transfer_id,
+                        "gameId": game_id,
+                        "gameName": game_name,
+                        "direction": "push",
+                        "kind": "save_sync",
+                        "stage": format!("{fail_prefix}：{}", payload.message),
+                        "doneBytes": 0,
+                        "totalBytes": 0,
+                        "percent": 0,
+                        "status": "error",
+                    }),
+                );
+            }
             return Err(payload);
         }
     };
+    let prefix = if auto_triggered { "自动云同步：" } else { "" };
     let (done_dir, done_stage) = match &report.outcome {
-        SyncExecutionOutcome::ConflictPreserved { .. } => {
-            ("pull", "检测到云端分叉冲突，已保留双边分支".to_string())
-        }
+        SyncExecutionOutcome::ConflictPreserved { .. } => (
+            "pull",
+            format!("{prefix}检测到云端分叉冲突，已保留双边分支"),
+        ),
         SyncExecutionOutcome::Pushed {
             uploaded_packs,
             uploaded_objects,
             ..
         } => (
             "push",
-            format!("已推送 {uploaded_objects} 个存档对象（{uploaded_packs} 个增量包）"),
+            format!("{prefix}已推送 {uploaded_objects} 个存档对象（{uploaded_packs} 个增量包）"),
         ),
         SyncExecutionOutcome::PulledFastForward {
             workspace_updated, ..
         } => (
             "pull",
             if *workspace_updated {
-                "已拉取云端最新存档并更新本地工作区".to_string()
+                format!("{prefix}已拉取云端最新存档并更新本地工作区")
             } else {
-                "已拉取云端最新快照到本地金库".to_string()
+                format!("{prefix}已拉取云端最新快照到本地金库")
             },
         ),
-        SyncExecutionOutcome::UpToDate => ("push", "云端与本地存档已是最新".to_string()),
+        SyncExecutionOutcome::UpToDate => ("push", format!("{prefix}云端与本地存档已是最新")),
     };
-    emit_event(
-        &app,
-        EVENT_SYNC_TRANSFER_PROGRESS,
-        serde_json::json!({
-            "transferId": transfer_id,
-            "gameId": game_id,
-            "gameName": game_name,
-            "direction": done_dir,
-            "kind": "save_sync",
-            "stage": done_stage,
-            "doneBytes": 0,
-            "totalBytes": 0,
-            "percent": 100,
-            "status": "done",
-        }),
-    );
+    if let Some(a) = app {
+        emit_event(
+            a,
+            EVENT_SYNC_TRANSFER_PROGRESS,
+            serde_json::json!({
+                "transferId": transfer_id,
+                "gameId": game_id,
+                "gameName": game_name,
+                "direction": done_dir,
+                "kind": "save_sync",
+                "stage": done_stage,
+                "doneBytes": 0,
+                "totalBytes": 0,
+                "percent": 100,
+                "status": "done",
+            }),
+        );
+    }
     match &report.outcome {
         SyncExecutionOutcome::ConflictPreserved {
             conflict_branches, ..
         } => {
-            if let Some(first) = conflict_branches.first() {
+            if let (Some(a), Some(first)) = (app, conflict_branches.first()) {
                 emit_event(
-                    &app,
+                    a,
                     EVENT_SYNC_CONFLICT_DETECTED,
                     serde_json::json!({
                         "gameId": game_id,
@@ -355,42 +382,126 @@ pub async fn sync_run_game(
         }
         SyncExecutionOutcome::Pushed { tip_snapshot_id, .. }
         | SyncExecutionOutcome::PulledFastForward { tip_snapshot_id, .. } => {
-            // 同步成功后顺手发布最新跨机平台目录与已识别规则（仅几 KB，失败不影响主同步结果）
+            // 同步成功后顺手发布最新跨机平台目录、已识别规则与自定义封面
             let _ = coord.publish_device_catalog().await;
-            emit_event(
-                &app,
-                EVENT_SYNC_COMPLETED,
-                serde_json::json!({
-                    "gameId": game_id,
-                    "remoteId": remote_id,
-                    "tipSnapshotId": tip_snapshot_id,
-                }),
-            );
-        }
-        SyncExecutionOutcome::UpToDate => {
-            let _ = coord.publish_device_catalog().await;
-            if let Ok(game) = state.vault.get_game(&game_id) {
-                let _ = state.vault.upsert_sync_ref(
-                    &remote_id,
-                    &driver_name,
-                    e2e_enabled,
-                    &game_id,
-                    &branch,
-                    game.head_snapshot_id.as_deref(),
-                );
+            sync_local_custom_covers_up(state, storage.as_ref()).await;
+            if let Some(a) = app {
                 emit_event(
-                    &app,
+                    a,
                     EVENT_SYNC_COMPLETED,
                     serde_json::json!({
                         "gameId": game_id,
                         "remoteId": remote_id,
-                        "tipSnapshotId": game.head_snapshot_id,
+                        "tipSnapshotId": tip_snapshot_id,
                     }),
                 );
             }
         }
+        SyncExecutionOutcome::UpToDate => {
+            let _ = coord.publish_device_catalog().await;
+            if let Ok(game) = state.vault.get_game(game_id) {
+                let _ = state.vault.upsert_sync_ref(
+                    remote_id,
+                    &driver_name,
+                    e2e_enabled,
+                    game_id,
+                    branch,
+                    game.head_snapshot_id.as_deref(),
+                );
+                if let Some(a) = app {
+                    emit_event(
+                        a,
+                        EVENT_SYNC_COMPLETED,
+                        serde_json::json!({
+                            "gameId": game_id,
+                            "remoteId": remote_id,
+                            "tipSnapshotId": game.head_snapshot_id,
+                        }),
+                    );
+                }
+            }
+        }
     }
     Ok(report)
+}
+
+/// 判断游戏退出后是否存在尚未推送到已启用云端远端的本地快照（兼顾退出快照与局内热备）
+pub fn game_needs_exit_cloud_sync(
+    state: &DesktopAppState,
+    game_id: &str,
+    committed_exit_snapshot: bool,
+) -> bool {
+    if !state.settings.lock().unwrap().auto_sync_on_exit {
+        return false;
+    }
+    let Ok(remotes) = state.vault.list_sync_remotes() else {
+        return false;
+    };
+    let enabled_remotes: Vec<_> = remotes.into_iter().filter(|r| r.enabled).collect();
+    if enabled_remotes.is_empty() {
+        return false;
+    }
+    if committed_exit_snapshot {
+        return true;
+    }
+    let Ok(game) = state.vault.get_game(game_id) else {
+        return false;
+    };
+    let Some(head) = game.head_snapshot_id else {
+        return false;
+    };
+    let refs = state
+        .vault
+        .list_sync_refs_for_game(game_id, &game.active_branch)
+        .unwrap_or_default();
+    enabled_remotes.iter().any(|r| {
+        let matched = refs.iter().find(|sr| sr.remote_id == r.remote_id);
+        matched.and_then(|sr| sr.remote_tip_id.as_deref()) != Some(head.as_str())
+    })
+}
+
+/// 游戏退出后后台自动同步已启用且就绪的云端远端（跳过尚未输入口令解锁的 E2E 远端）
+pub async fn auto_sync_game_on_exit_inner(
+    app: Option<&AppHandle>,
+    state: &DesktopAppState,
+    game_id: &str,
+    branch: &str,
+) -> Vec<(String, Result<SyncExecutionReport, AppErrorPayload>)> {
+    if !state.settings.lock().unwrap().auto_sync_on_exit {
+        return Vec::new();
+    }
+    let Ok(remotes) = state.vault.list_sync_remotes() else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for rec in remotes.into_iter().filter(|r| r.enabled) {
+        if rec.e2e_enabled {
+            let unlocked = state
+                .active_remotes
+                .lock()
+                .unwrap()
+                .get(&rec.remote_id)
+                .map(|c| c.e2e_unlocked)
+                .unwrap_or(false);
+            if !unlocked {
+                continue;
+            }
+        }
+        let res = run_game_sync_inner(app, state, &rec.remote_id, game_id, branch, true).await;
+        results.push((rec.remote_id, res));
+    }
+    results
+}
+
+#[tauri::command]
+pub async fn sync_run_game(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+    game_id: String,
+    branch: String,
+) -> Result<SyncExecutionReport, AppErrorPayload> {
+    run_game_sync_inner(Some(&app), &state, &remote_id, &game_id, &branch, false).await
 }
 
 #[tauri::command]

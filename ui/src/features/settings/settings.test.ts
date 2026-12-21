@@ -99,4 +99,30 @@ describe("Settings: Optional Extensions & System Policies", () => {
     );
     wrapper.unmount();
   });
+
+  it("enables auto-sync-on-exit by default and persists toggle changes", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).setView("settings");
+    await flushPromises();
+
+    const exitSyncSwitch = wrapper.find('[data-testid="switch-auto-sync-on-exit"]');
+    expect(exitSyncSwitch.exists()).toBe(true);
+    expect(exitSyncSwitch.attributes("data-state")).toBe("checked");
+
+    await exitSyncSwitch.trigger("click");
+    await flushPromises();
+    const lastUpdate = mockCtrl.invocations
+      .filter((i) => i.cmd === "settings_update")
+      .pop();
+    expect((lastUpdate?.args?.settings as { autoSyncOnExit?: boolean })?.autoSyncOnExit).toBe(
+      false,
+    );
+    wrapper.unmount();
+  });
 });

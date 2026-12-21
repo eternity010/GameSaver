@@ -61,6 +61,8 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
                 ..
             } => {
                 let snap_id = snapshot.as_ref().map(|s| s.snapshot_id.clone());
+                let committed = snapshot.is_some();
+                let sync_branch = snapshot.as_ref().map(|s| s.branch_name.clone());
                 emit_event(
                     app,
                     EVENT_SESSION_EXITED,
@@ -80,6 +82,24 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
                             "activeBranch": s.branch_name,
                         }),
                     );
+                }
+                let state = app.state::<DesktopAppState>();
+                if crate::commands::game_needs_exit_cloud_sync(&state, &game_id, committed) {
+                    let branch = sync_branch
+                        .or_else(|| state.vault.get_game(&game_id).ok().map(|g| g.active_branch))
+                        .unwrap_or_else(|| "main".to_string());
+                    let app_handle = app.clone();
+                    let gid = game_id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_handle.state::<DesktopAppState>();
+                        let _ = crate::commands::auto_sync_game_on_exit_inner(
+                            Some(&app_handle),
+                            &st,
+                            &gid,
+                            &branch,
+                        )
+                        .await;
+                    });
                 }
             }
             SessionNotification::RuleSuggestionReady {

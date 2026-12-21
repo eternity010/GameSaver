@@ -319,6 +319,24 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
       ),
     ).toBe(true);
     expect(wrapper.find('[data-testid="notif-task-tx-live-cancel"]').exists()).toBe(false);
+
+    // 5. 推送「关闭游戏自动云同步」完成事件：应自动写入通知历史与任务记录
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "tx-auto-exit-1",
+      gameId: "hollow_knight",
+      gameName: "Hollow Knight",
+      direction: "push",
+      kind: "save_sync",
+      stage: "自动云同步：已推送 3 个存档对象（1 个增量包）",
+      doneBytes: 0,
+      totalBytes: 0,
+      percent: 100,
+      status: "done",
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="notif-history-list"]').text()).toContain(
+      "Hollow Knight · 自动云同步：已推送 3 个存档对象",
+    );
     wrapper.unmount();
   });
 });

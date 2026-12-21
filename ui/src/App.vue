@@ -72,6 +72,13 @@ onMounted(async () => {
       } else {
         sync.setTransferStage(p.gameId, p.stage);
       }
+      if (p.kind === "save_sync") {
+        if (p.status === "done" && p.stage.startsWith("自动云同步：")) {
+          toast.push(`${p.gameName ?? p.gameId} · ${p.stage}`, "success");
+        } else if (p.status === "error" && p.stage.startsWith("退出自动云同步失败")) {
+          toast.push(`${p.gameName ?? p.gameId} · ${p.stage}`, "warn", 6000);
+        }
+      }
       session.pushFeed(
         p.gameId,
         p.stage,

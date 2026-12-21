@@ -7,6 +7,7 @@ export const useSettingsStore = defineStore("settings", () => {
   const settings = ref<AppSettings>({
     hotSnapshotEnabled: true,
     hotSnapshotCooldownSec: 60,
+    autoSyncOnExit: true,
     retentionPolicy: {
       keep_versions_per_branch: 20,
       keep_autosaves_per_game: 2,

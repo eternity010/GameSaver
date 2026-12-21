@@ -549,3 +549,111 @@ fn desktop_state_auto_migrates_legacy_unity_player_session_registry_exclusion() 
         other => panic!("expected registry scope, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn auto_sync_on_exit_respects_toggle_pushes_unpushed_head_and_skips_when_already_in_sync() {
+    use gamesaver_app_lib::commands::{auto_sync_game_on_exit_inner, game_needs_exit_cloud_sync};
+    use gamesaver_rule_engine::{
+        FileScopePolicy, FileScopeRule, RuleSource, SaveRuleDocument, ScopeRule,
+        RULE_SCHEMA_VERSION,
+    };
+    use gamesaver_save_vault::{CommitSnapshotRequest, SnapshotKind};
+
+    let tmp = TempDir::new().unwrap();
+    let cloud_root = tmp.path().join("cloud-fs");
+    fs::create_dir_all(&cloud_root).unwrap();
+    let game_dir = tmp.path().join("GameExitSync");
+    fs::create_dir_all(game_dir.join("GameSave")).unwrap();
+    fs::write(game_dir.join("Hero.exe"), b"MZ").unwrap();
+    fs::write(game_dir.join("GameSave/slot1.sav"), b"save-v1").unwrap();
+
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    assert!(
+        state.settings.lock().unwrap().auto_sync_on_exit,
+        "关闭游戏自动同步云端默认应为开启"
+    );
+
+    // 注册远端存储与游戏规则
+    let sealed = state
+        .seal_remote_config(&StoredRemoteConfig::OpenDal(OpenDalDriverConfig::Fs {
+            root: cloud_root.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+    state
+        .vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "cloud-exit".into(),
+            name: "Local Cloud".into(),
+            driver: "fs".into(),
+            config_encrypted: sealed,
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+    state
+        .vault
+        .register_game(gamesaver_save_vault::RegisterGameRequest {
+            game_id: "exit-sync-game".into(),
+            display_name: "Exit Sync Game".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Hero.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    state
+        .vault
+        .set_active_rule(
+            "exit-sync-game",
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: "exit-sync-game".into(),
+                source: RuleSource::UserManual,
+                confidence: 100,
+                steam_id_format: None,
+                scopes: vec![ScopeRule::File(FileScopeRule {
+                    id: "saves".into(),
+                    root: "<gameRoot>/GameSave".into(),
+                    policy: FileScopePolicy::WholeSubtree,
+                    include: vec![],
+                    exclude: vec![],
+                    max_file_bytes: 64 * 1024 * 1024,
+                    max_file_count: 1000,
+                })],
+                notes: vec![],
+            },
+        )
+        .unwrap();
+
+    // 提交一份本地快照（模拟局内热备或退出快照）
+    state
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "exit-sync-game".into(),
+            kind: SnapshotKind::Exit,
+            device_id: "dev-1".into(),
+            note: Some("退出快照".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap();
+
+    // 1. 当关闭自动同步开关时，应跳过云端同步
+    state.settings.lock().unwrap().auto_sync_on_exit = false;
+    assert!(!game_needs_exit_cloud_sync(&state, "exit-sync-game", true));
+    let skipped = auto_sync_game_on_exit_inner(None, &state, "exit-sync-game", "main").await;
+    assert!(skipped.is_empty());
+
+    // 2. 开启开关后，即使本次退出无新增改动但本地 head 领先云端，也应触发推送
+    state.settings.lock().unwrap().auto_sync_on_exit = true;
+    assert!(game_needs_exit_cloud_sync(&state, "exit-sync-game", false));
+    let res = auto_sync_game_on_exit_inner(None, &state, "exit-sync-game", "main").await;
+    assert_eq!(res.len(), 1);
+    assert!(matches!(
+        res[0].1.as_ref().unwrap().outcome,
+        gamesaver_sync_engine::SyncExecutionOutcome::Pushed { .. }
+    ));
+
+    // 3. 同步完成且无新改动退出时，不再触发多余云端请求
+    assert!(!game_needs_exit_cloud_sync(&state, "exit-sync-game", false));
+}
