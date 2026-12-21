@@ -12,6 +12,7 @@ export const useSettingsStore = defineStore("settings", () => {
       keep_autosaves_per_game: 2,
     },
     bodyArchiveExtensionEnabled: false,
+    managedLibraryRoot: null,
     customEnginePluginsDir: null,
     deviceId: "local",
     deviceName: "Local-PC",

@@ -83,6 +83,31 @@ impl Vault {
         Ok(())
     }
 
+    pub fn update_game_managed_location(
+        &self,
+        game_id: &str,
+        new_root: &Path,
+        platform_source: &str,
+    ) -> Result<GameRecord, VaultError> {
+        let now = now_unix();
+        {
+            let conn = self.conn.lock().unwrap();
+            let affected = conn.execute(
+                "UPDATE games SET install_root = ?1, platform_source = ?2, updated_at = ?3 WHERE game_id = ?4",
+                params![
+                    new_root.to_string_lossy().as_ref(),
+                    platform_source,
+                    now,
+                    game_id
+                ],
+            )?;
+            if affected == 0 {
+                return Err(VaultError::GameNotFound(game_id.to_string()));
+            }
+        }
+        self.get_game(game_id)
+    }
+
     pub fn set_steam_id_override(
         &self,
         game_id: &str,

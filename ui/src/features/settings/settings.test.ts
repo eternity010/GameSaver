@@ -14,6 +14,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn().mockResolvedValue(null),
+}));
+
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (eventName: string, cb: (ev: { event: string; payload: unknown }) => void) => {
     let set = mockCtrl.listeners.get(eventName);
@@ -61,6 +65,32 @@ describe("Settings: Optional Extensions & System Policies", () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain("本体云库");
+    wrapper.unmount();
+  });
+
+  it("saves unified managed standalone library root directory from SettingsPage", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).setView("settings");
+    await flushPromises();
+
+    const rootInput = wrapper.find('[data-testid="managed-library-root-input"]');
+    expect(rootInput.exists()).toBe(true);
+    await rootInput.setValue("E:\\MyUnifiedGames");
+    await wrapper.find('[data-testid="save-managed-root-btn"]').trigger("click");
+    await flushPromises();
+
+    const updateCall = mockCtrl.invocations
+      .filter((i) => i.cmd === "settings_update")
+      .pop();
+    expect((updateCall?.args?.settings as { managedLibraryRoot?: string })?.managedLibraryRoot).toBe(
+      "E:\\MyUnifiedGames",
+    );
     wrapper.unmount();
   });
 });

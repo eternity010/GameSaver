@@ -47,6 +47,8 @@ pub struct RegisterGameInput {
     pub platform_source: PlatformSource,
     pub platform_app_id: Option<String>,
     pub initial_rule: Option<SaveRuleDocument>,
+    #[serde(default)]
+    pub import_to_managed_library: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,12 +4,14 @@ import {
   libraryClearCover,
   libraryGetCover,
   libraryListGames,
+  libraryMigrateToManaged,
   libraryProbePaths,
   libraryProbeSingle,
   libraryRegisterGames,
   libraryScanDirectory,
   librarySetCoverFile,
   librarySetCoverUrl,
+  libraryUninstallManagedBody,
   libraryUpdateInstallRoot,
 } from "../api/commands";
 import type {
@@ -164,6 +166,18 @@ export const useLibraryStore = defineStore("library", () => {
     await loadGames();
   }
 
+  async function migrateToManaged(gameId: string) {
+    const updated = await libraryMigrateToManaged(gameId);
+    await loadGames();
+    return updated;
+  }
+
+  async function uninstallManagedBody(gameId: string) {
+    const report = await libraryUninstallManagedBody(gameId);
+    await loadGames();
+    return report;
+  }
+
   function markConflict(gameId: string, hasConflict: boolean) {
     const item = games.value.find((g) => g.gameId === gameId);
     if (item) item.hasConflictBranch = hasConflict;
@@ -205,6 +219,8 @@ export const useLibraryStore = defineStore("library", () => {
     consumeDroppedPaths,
     registerGamesBatch,
     rebindInstallRoot,
+    migrateToManaged,
+    uninstallManagedBody,
     markConflict,
     bumpSuggestion,
   };

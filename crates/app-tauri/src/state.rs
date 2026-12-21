@@ -22,6 +22,8 @@ pub struct AppSettings {
     pub hot_snapshot_cooldown_sec: u64,
     pub retention_policy: RetentionPolicy,
     pub body_archive_extension_enabled: bool,
+    #[serde(default)]
+    pub managed_library_root: Option<String>,
     pub custom_engine_plugins_dir: Option<String>,
     pub device_id: String,
     pub device_name: String,
@@ -36,7 +38,8 @@ impl Default for AppSettings {
             hot_snapshot_enabled: true,
             hot_snapshot_cooldown_sec: 60,
             retention_policy: RetentionPolicy::default(),
-            body_archive_extension_enabled: false,
+            body_archive_extension_enabled: true,
+            managed_library_root: None,
             custom_engine_plugins_dir: None,
             device_id: uuid::Uuid::new_v4().to_string(),
             device_name: host,

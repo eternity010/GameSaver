@@ -1,4 +1,4 @@
-use crate::commands::covers::{find_custom_cover_path, save_cover_bytes_inner};
+use crate::commands::covers::{find_custom_cover_path, write_cover_bytes_unchecked};
 use crate::commands::library::infer_root_and_exe_rel;
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
@@ -15,7 +15,10 @@ use tauri::State;
 const MAX_CLOUD_COVER_BYTES: usize = 2 * 1024 * 1024;
 const CLOUD_COVER_EXTS: &[&str] = &["jpg", "png", "webp", "jpeg"];
 
-async fn sync_local_custom_covers_up(state: &DesktopAppState, storage: &dyn RemoteStorage) {
+pub(crate) async fn sync_local_custom_covers_up(
+    state: &DesktopAppState,
+    storage: &dyn RemoteStorage,
+) {
     let Ok(games) = state.vault.list_games() else {
         return;
     };
@@ -47,7 +50,7 @@ async fn sync_local_custom_covers_up(state: &DesktopAppState, storage: &dyn Remo
     }
 }
 
-async fn try_pull_remote_cover(
+pub(crate) async fn try_pull_remote_cover(
     state: &DesktopAppState,
     storage: &dyn RemoteStorage,
     remote_game_id: &str,
@@ -60,7 +63,7 @@ async fn try_pull_remote_cover(
         let remote_path = format!("gamesaver-v2/covers/{remote_game_id}.{ext}");
         if let Ok(Some(_)) = storage.head(&remote_path).await {
             if let Ok(bytes) = storage.read(&remote_path).await {
-                if save_cover_bytes_inner(state, local_game_id, &bytes).is_ok() {
+                if write_cover_bytes_unchecked(state, local_game_id, &bytes).is_ok() {
                     return;
                 }
             }

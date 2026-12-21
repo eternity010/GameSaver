@@ -291,12 +291,11 @@ pub fn get_cover_inner(
     Ok(None)
 }
 
-pub fn save_cover_bytes_inner(
+pub(crate) fn write_cover_bytes_unchecked(
     state: &DesktopAppState,
     game_id: &str,
     bytes: &[u8],
 ) -> Result<CoverAssetView, AppErrorPayload> {
-    let _ = state.vault.get_game(game_id)?;
     if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
         return Err(AppErrorPayload::validation(
             "封面图片为空或超过 8 MB 体积上限",
@@ -318,6 +317,15 @@ pub fn save_cover_bytes_inner(
         data_url: format!("data:{mime};base64,{}", encode_base64(bytes)),
         source: "custom".to_string(),
     })
+}
+
+pub fn save_cover_bytes_inner(
+    state: &DesktopAppState,
+    game_id: &str,
+    bytes: &[u8],
+) -> Result<CoverAssetView, AppErrorPayload> {
+    let _ = state.vault.get_game(game_id)?;
+    write_cover_bytes_unchecked(state, game_id, bytes)
 }
 
 pub fn set_cover_file_inner(

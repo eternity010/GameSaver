@@ -125,6 +125,14 @@ export interface RegisterGameInput {
   platformSource: PlatformSource;
   platformAppId: string | null;
   initialRule: SaveRuleDocument | null;
+  importToManagedLibrary?: boolean;
+}
+
+export interface UninstallManagedBodyReport {
+  gameId: string;
+  removedDir: string;
+  reclaimedBytes: number;
+  safetySnapshotId: string | null;
 }
 
 export interface RuleSuggestionRecord {
@@ -407,6 +415,7 @@ export interface AppSettings {
   hotSnapshotCooldownSec: number;
   retentionPolicy: RetentionPolicy;
   bodyArchiveExtensionEnabled: boolean;
+  managedLibraryRoot: string | null;
   customEnginePluginsDir: string | null;
   deviceId: string;
   deviceName: string;
@@ -438,4 +447,29 @@ export interface BodyInstallReport {
   install_dir: string;
   extracted_files: number;
   executable_rel: string;
+}
+
+export interface StoreBodyCardView {
+  gameId: string;
+  displayName: string;
+  executableRel: string;
+  latestVersionId: string;
+  latestArchiveBytes: number;
+  latestTotalRawBytes: number;
+  latestFileCount: number;
+  latestCreatedAt: number;
+  versionCount: number;
+  versions: RemoteBodyManifest[];
+  inLocalLibrary: boolean;
+  localBodyPresent: boolean;
+  localInstallRoot: string | null;
+  cover: CoverAssetView | null;
+}
+
+export interface StoreBodyInstallResult {
+  install: BodyInstallReport;
+  registeredInLibrary: boolean;
+  ruleImported: boolean;
+  savesRestored: boolean;
+  safetySnapshotId: string | null;
 }

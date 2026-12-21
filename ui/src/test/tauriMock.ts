@@ -348,6 +348,7 @@ function createDefaultHandlers(): Record<
       keep_autosaves_per_game: 2,
     },
     bodyArchiveExtensionEnabled: false,
+    managedLibraryRoot: "D:\\GameSaverLibrary",
     customEnginePluginsDir: null,
     deviceId: "dev-desktop",
     deviceName: "Desktop-PC",
@@ -476,6 +477,31 @@ function createDefaultHandlers(): Record<
       }));
     },
     library_update_install_root: () => undefined,
+    library_migrate_to_managed: (args) => {
+      const gameId = String(args?.gameId ?? "indie_mystery");
+      return {
+        game_id: gameId,
+        display_name: "Indie Mystery",
+        install_root: `D:\\GameSaverLibrary\\${gameId}`,
+        executable_rel: "game.exe",
+        platform_source: "managed_body",
+        platform_app_id: null,
+        steam_id_override: null,
+        active_branch: "main",
+        head_snapshot_id: null,
+        created_at: 1735000000,
+        updated_at: 1735004000,
+      };
+    },
+    library_uninstall_managed_body: (args) => {
+      const gameId = String(args?.gameId ?? "indie_mystery");
+      return {
+        gameId,
+        removedDir: `D:\\GameSaverLibrary\\${gameId}`,
+        reclaimedBytes: 524_288_000,
+        safetySnapshotId: "snap-pre-uninstall-1",
+      };
+    },
     library_get_cover: (args) =>
       args?.gameId === "hollow_knight"
         ? { dataUrl: "data:image/png;base64,iVBORw0KGgo=", source: "steam_cache" }
@@ -608,6 +634,133 @@ function createDefaultHandlers(): Record<
     settings_update: (args) => {
       Object.assign(settings, args?.settings ?? {});
       return { ...settings };
+    },
+    body_ext_package_game: (args) => ({
+      format_version: 1,
+      game_id: String(args?.gameId ?? "indie_mystery"),
+      version_id: "v-1735005000",
+      display_name: "Indie Mystery",
+      executable_rel: "game.exe",
+      file_count: 128,
+      total_raw_bytes: 512_000_000,
+      archive_bytes: 210_000_000,
+      archive_blake3: "deadbeef01234567",
+      excluded_patterns: ["<gameRoot>/saves"],
+      created_at: 1735005000,
+    }),
+    body_ext_list_remote: (args) => [
+      {
+        format_version: 1,
+        game_id: String(args?.gameId ?? "indie_mystery"),
+        version_id: "v-1735005000",
+        display_name: "Indie Mystery",
+        executable_rel: "game.exe",
+        file_count: 128,
+        total_raw_bytes: 512_000_000,
+        archive_bytes: 210_000_000,
+        archive_blake3: "deadbeef01234567",
+        excluded_patterns: ["<gameRoot>/saves"],
+        created_at: 1735005000,
+      },
+    ],
+    body_ext_list_store: () => [
+      {
+        gameId: "indie_mystery",
+        displayName: "Indie Mystery",
+        executableRel: "game.exe",
+        latestVersionId: "v-1735005000",
+        latestArchiveBytes: 210_000_000,
+        latestTotalRawBytes: 512_000_000,
+        latestFileCount: 128,
+        latestCreatedAt: 1735005000,
+        versionCount: 2,
+        versions: [
+          {
+            format_version: 1,
+            game_id: "indie_mystery",
+            version_id: "v-1735005000",
+            display_name: "Indie Mystery",
+            executable_rel: "game.exe",
+            file_count: 128,
+            total_raw_bytes: 512_000_000,
+            archive_bytes: 210_000_000,
+            archive_blake3: "deadbeef01234567",
+            excluded_patterns: ["<gameRoot>/saves"],
+            created_at: 1735005000,
+          },
+          {
+            format_version: 1,
+            game_id: "indie_mystery",
+            version_id: "v-1735001000",
+            display_name: "Indie Mystery",
+            executable_rel: "game.exe",
+            file_count: 120,
+            total_raw_bytes: 480_000_000,
+            archive_bytes: 198_000_000,
+            archive_blake3: "cafebabe01234567",
+            excluded_patterns: ["<gameRoot>/saves"],
+            created_at: 1735001000,
+          },
+        ],
+        inLocalLibrary: true,
+        localBodyPresent: true,
+        localInstallRoot: "D:\\Games\\IndieMystery",
+        cover: null,
+      },
+      {
+        gameId: "dlsite-rj01234567",
+        displayName: "救生员狂热",
+        executableRel: "Game.exe",
+        latestVersionId: "v-1735006000",
+        latestArchiveBytes: 420_000_000,
+        latestTotalRawBytes: 860_000_000,
+        latestFileCount: 342,
+        latestCreatedAt: 1735006000,
+        versionCount: 1,
+        versions: [
+          {
+            format_version: 1,
+            game_id: "dlsite-rj01234567",
+            version_id: "v-1735006000",
+            display_name: "救生员狂热",
+            executable_rel: "Game.exe",
+            file_count: 342,
+            total_raw_bytes: 860_000_000,
+            archive_bytes: 420_000_000,
+            archive_blake3: "aabbccdd01234567",
+            excluded_patterns: ["<gameRoot>/www/save"],
+            created_at: 1735006000,
+          },
+        ],
+        inLocalLibrary: false,
+        localBodyPresent: false,
+        localInstallRoot: null,
+        cover: {
+          dataUrl: "data:image/png;base64,iVBORw0KGgoStoreCover==",
+          source: "custom",
+        },
+      },
+    ],
+    body_ext_delete_version: () => undefined,
+    body_ext_install: (args) => {
+      const gameId = String(args?.gameId ?? "dlsite-rj01234567");
+      const versionId = String(args?.versionId ?? "v-1735006000");
+      const targetDir = args?.targetDir
+        ? String(args.targetDir)
+        : `D:\\GameSaverLibrary\\${gameId}`;
+      return {
+        install: {
+          game_id: gameId,
+          version_id: versionId,
+          install_dir: targetDir,
+          extracted_files: 342,
+          executable_rel: "Game.exe",
+        },
+        registeredInLibrary: gameId === "dlsite-rj01234567",
+        ruleImported: true,
+        savesRestored: true,
+        safetySnapshotId: null,
+      };
     },
   };
 }

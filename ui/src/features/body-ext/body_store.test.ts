@@ -1,0 +1,216 @@
+import { flushPromises, mount } from "@vue/test-utils";
+import { createPinia, setActivePinia } from "pinia";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMockTauriController, makeSampleWorkbench } from "../../test/tauriMock";
+
+const mockCtrl = createMockTauriController();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (cmd: string, args?: Record<string, unknown>) => {
+    mockCtrl.invocations.push({ cmd, args });
+    const fn = mockCtrl.handlers[cmd];
+    if (!fn) return Promise.reject(new Error(`Unhandled mock command: ${cmd}`));
+    return Promise.resolve(fn(args));
+  },
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn().mockResolvedValue(null),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (eventName: string, cb: (ev: { event: string; payload: unknown }) => void) => {
+    let set = mockCtrl.listeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      mockCtrl.listeners.set(eventName, set);
+    }
+    set.add(cb);
+    return Promise.resolve(() => {
+      set?.delete(cb);
+    });
+  },
+}));
+
+import App from "../../App.vue";
+import { useLibraryStore } from "../../stores/library";
+import { useSettingsStore } from "../../stores/settings";
+
+describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
+  beforeEach(() => {
+    mockCtrl.reset();
+    document.body.innerHTML = "";
+    setActivePinia(createPinia());
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("renders Cloud Body Store cover cards, installs a game into unified library, and deletes a version", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    // 开启本体云库扩展并切换到商店视图
+    await useSettingsStore(pinia).update({ bodyArchiveExtensionEnabled: true });
+    useLibraryStore(pinia).setView("body_ext");
+    await flushPromises();
+
+    expect(mockCtrl.invocations.some((i) => i.cmd === "body_ext_list_store")).toBe(true);
+    const indieCard = wrapper.find('[data-testid="store-card-indie_mystery"]');
+    const dlsiteCard = wrapper.find('[data-testid="store-card-dlsite-rj01234567"]');
+    expect(indieCard.exists()).toBe(true);
+    expect(dlsiteCard.exists()).toBe(true);
+    expect(indieCard.text()).toContain("已在游戏库");
+    expect(dlsiteCard.text()).toContain("可下载");
+
+    // 点击未安装游戏卡片打开详情弹窗并一键安装到统一单机库
+    await dlsiteCard.trigger("click");
+    await flushPromises();
+
+    const detail = document.body.querySelector('[data-testid="body-store-detail-dialog"]');
+    expect(detail).toBeTruthy();
+    expect(detail!.textContent).toContain("救生员狂热");
+    expect(detail!.textContent).toContain("D:\\GameSaverLibrary\\dlsite-rj01234567");
+
+    detail!
+      .querySelector<HTMLButtonElement>('[data-testid="store-install-body-btn"]')!
+      .click();
+    await flushPromises();
+
+    const installCall = mockCtrl.invocations.find((i) => i.cmd === "body_ext_install");
+    expect(installCall?.args).toEqual({
+      remoteId: "remote-1",
+      gameId: "dlsite-rj01234567",
+      versionId: "v-1735006000",
+      targetDir: null,
+    });
+
+    // 打开已有游戏的版本列表并通过二次确认删除历史版本
+    await indieCard.trigger("click");
+    await flushPromises();
+    const indieDetail = document.body.querySelector('[data-testid="body-store-detail-dialog"]')!;
+    const delBtn = indieDetail.querySelector<HTMLButtonElement>(
+      '[data-testid="delete-version-v-1735001000"]',
+    )!;
+    delBtn.click();
+    await flushPromises();
+    expect(delBtn.textContent).toContain("确认删除");
+    delBtn.click();
+    await flushPromises();
+
+    const delCall = mockCtrl.invocations.find((i) => i.cmd === "body_ext_delete_version");
+    expect(delCall?.args).toEqual({
+      remoteId: "remote-1",
+      gameId: "indie_mystery",
+      versionId: "v-1735001000",
+    });
+    wrapper.unmount();
+  });
+
+  it("supports copy-import checkbox in AddOrScanDialog and migrate/uninstall lifecycle in GameEnvTab", async () => {
+    mockCtrl.handlers.library_probe_paths = () => [
+      {
+        suggestedGameId: "dlsite-rj01234567",
+        displayName: "救生员狂热",
+        installRoot: "E:\\Downloads\\RJ01234567",
+        executableRel: "Game.exe",
+        platformSource: "local",
+        platformAppId: null,
+        identityBasis: "dlsite_work_code",
+        identityDetail: "DLsite 作品号 RJ01234567",
+        recognition: {
+          tier: "l1_engine_plugin",
+          confidence: 88,
+          direct_activate: true,
+          rule: {
+            schema_version: 2,
+            game_id: "dlsite-rj01234567",
+            source: "engine_plugin",
+            confidence: 88,
+            scopes: [],
+          },
+          candidates_for_etw: [],
+          explanations: ["RPG Maker 引擎直通"],
+        },
+      },
+    ];
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    // 1. 拖入本地单机游戏：应默认勾选「复制进统一托管库（保留原目录备份）」并提交 importToManagedLibrary: true
+    useLibraryStore(pinia).openDialogWithDroppedPaths(["E:\\Downloads\\RJ01234567\\Game.exe"]);
+    await flushPromises();
+
+    const checkbox = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="import-managed-checkbox"]',
+    );
+    expect(checkbox).toBeTruthy();
+    expect(checkbox!.checked).toBe(true);
+
+    const submitBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("复制进统一库并纳管"),
+    );
+    expect(submitBtn).toBeTruthy();
+    submitBtn!.click();
+    await flushPromises();
+
+    const regCall = mockCtrl.invocations.find((i) => i.cmd === "library_register_games");
+    expect((regCall?.args?.items as Array<{ importToManagedLibrary?: boolean }>)[0]?.importToManagedLibrary).toBe(true);
+
+    // 2. 在工作台「启动与环境」页将已有 local 单机游戏迁移复制到统一托管库，再测试托管副本安全卸载
+    const managedWb = structuredClone(makeSampleWorkbench("indie_mystery"));
+    let migrated = false;
+    mockCtrl.handlers.vault_get_workbench = () => {
+      const wb = structuredClone(managedWb);
+      if (migrated) {
+        wb.game.platform_source = "managed_body";
+        wb.game.install_root = "D:\\GameSaverLibrary\\indie_mystery";
+      }
+      return wb;
+    };
+    mockCtrl.handlers.library_migrate_to_managed = () => {
+      migrated = true;
+      return {
+        ...managedWb.game,
+        platform_source: "managed_body",
+        install_root: "D:\\GameSaverLibrary\\indie_mystery",
+      };
+    };
+
+    useLibraryStore(pinia).selectGame("indie_mystery");
+    await flushPromises();
+
+    const envTab = wrapper.findAll("button").find((b) => b.text().includes("启动与环境"));
+    expect(envTab).toBeTruthy();
+    envTab!.element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    await envTab!.trigger("click");
+    await flushPromises();
+
+    await wrapper.find('[data-testid="migrate-to-managed-btn"]').trigger("click");
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "library_migrate_to_managed")).toBe(true);
+    expect(wrapper.find('[data-testid="storage-mode-badge"]').text()).toContain("统一单机托管库");
+
+    // 点击「卸载本地本体释放空间」弹出 Reka AlertDialog 并确认卸载
+    await wrapper.find('[data-testid="uninstall-managed-btn"]').trigger("click");
+    await flushPromises();
+    const confirm = document.body.querySelector('[data-testid="uninstall-managed-confirm-dialog"]');
+    expect(confirm).toBeTruthy();
+    confirm!
+      .querySelector<HTMLButtonElement>('[data-testid="confirm-uninstall-managed-btn"]')!
+      .click();
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "library_uninstall_managed_body")).toBe(true);
+    wrapper.unmount();
+  });
+});

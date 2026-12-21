@@ -20,17 +20,18 @@ import {
   FolderOpen,
   FolderSearch,
   Loader2,
-  ShieldCheck,
-  Sparkles,
   X,
 } from "lucide-vue-next";
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import type { RegisterGameInput, ScannedGamePreview } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
+import { useSettingsStore } from "../../stores/settings";
 import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage } from "../../utils/format";
+import ScanResultList from "./ScanResultList.vue";
 
 const library = useLibraryStore();
+const settings = useSettingsStore();
 const toast = useToastStore();
 
 const activeTab = ref<"scan" | "single">("single");
@@ -40,6 +41,18 @@ const scanning = ref(false);
 const registering = ref(false);
 const results = ref<ScannedGamePreview[]>([]);
 const selectedIds = ref<Set<string>>(new Set());
+const importToManaged = ref(true);
+
+const hasManagedRoot = computed(() => Boolean(settings.settings.managedLibraryRoot?.trim()));
+const selectedLocalCount = computed(
+  () =>
+    results.value.filter(
+      (r) => selectedIds.value.has(r.suggestedGameId) && r.platformSource === "local",
+    ).length,
+);
+const willCopyAnyToManaged = computed(
+  () => importToManaged.value && hasManagedRoot.value && selectedLocalCount.value > 0,
+);
 
 function applyResults(found: ScannedGamePreview[]) {
   results.value = found;
@@ -163,9 +176,17 @@ async function submitRegister() {
       platformSource: item.platformSource,
       platformAppId: item.platformAppId,
       initialRule: item.recognition.direct_activate ? item.recognition.rule : null,
+      importToManagedLibrary:
+        importToManaged.value && hasManagedRoot.value && item.platformSource === "local",
     }));
+    const managedCount = payload.filter((p) => p.importToManagedLibrary).length;
     await library.registerGamesBatch(payload);
-    toast.push(`已零拷贝纳管 ${payload.length} 款游戏`, "success");
+    toast.push(
+      managedCount > 0
+        ? `已纳管 ${payload.length} 款游戏（${managedCount} 款单机本体已复制进统一库，原目录保留）`
+        : `已零拷贝纳管 ${payload.length} 款游戏`,
+      "success",
+    );
     library.scanDialogOpen = false;
     results.value = [];
   } catch (err) {
@@ -173,6 +194,11 @@ async function submitRegister() {
   } finally {
     registering.value = false;
   }
+}
+
+function goConfigureManagedRoot() {
+  library.scanDialogOpen = false;
+  library.setView("settings");
 }
 </script>
 
@@ -298,52 +324,17 @@ async function submitRegister() {
             </div>
           </TabsContent>
 
-          <div
-            v-if="results.length"
-            class="mt-4 flex-1 space-y-2 overflow-y-auto rounded-lg border border-slate-800 bg-canvas p-3"
-          >
-            <label
-              v-for="item in results"
-              :key="item.suggestedGameId"
-              class="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-800/80 bg-surface px-3 py-2.5 hover:border-slate-700"
-            >
-              <div class="flex min-w-0 items-center gap-3">
-                <input
-                  type="checkbox"
-                  :checked="selectedIds.has(item.suggestedGameId)"
-                  class="h-4 w-4 accent-blue-500"
-                  @change="toggleSelect(item.suggestedGameId)"
-                />
-                <div class="min-w-0">
-                  <div class="truncate text-xs font-semibold text-white">
-                    {{ item.displayName }}
-                  </div>
-                  <div class="truncate text-[11px] text-slate-500">
-                    {{ item.executableRel }} · {{ item.installRoot }}
-                  </div>
-                  <div class="mt-0.5 truncate font-mono text-[10px] text-slate-500">
-                    ID: {{ item.suggestedGameId }} · {{ item.identityDetail }}
-                  </div>
-                </div>
-              </div>
-
-              <span
-                v-if="item.recognition.direct_activate"
-                class="inline-flex shrink-0 items-center gap-1 rounded-full bg-guard/15 px-2.5 py-1 text-[11px] font-medium text-guard"
-              >
-                <ShieldCheck :size="12" />
-                {{ item.recognition.tier === "l0_manifest" ? "L0 知识库直通" : "L1 引擎直通" }}
-                ({{ item.recognition.confidence }}%)
-              </span>
-              <span
-                v-else
-                class="inline-flex shrink-0 items-center gap-1 rounded-full bg-live/15 px-2.5 py-1 text-[11px] font-medium text-live"
-              >
-                <Sparkles :size="12" />
-                首次游玩自动学习
-              </span>
-            </label>
-          </div>
+          <ScanResultList
+            :results="results"
+            :selected-ids="selectedIds"
+            :selected-local-count="selectedLocalCount"
+            :has-managed-root="hasManagedRoot"
+            :managed-library-root="settings.settings.managedLibraryRoot"
+            :import-to-managed="importToManaged"
+            @toggle-select="toggleSelect"
+            @update:import-to-managed="importToManaged = $event"
+            @configure-managed-root="goConfigureManagedRoot"
+          />
         </TabsRoot>
 
         <div class="flex items-center justify-end gap-2 border-t border-slate-800 px-5 py-3">
@@ -359,7 +350,13 @@ async function submitRegister() {
             @click="submitRegister"
           >
             <Check :size="14" />
-            零拷贝纳管已选 ({{ selectedIds.size }})
+            {{
+              registering
+                ? "正在导入并复制本体..."
+                : willCopyAnyToManaged
+                  ? `复制进统一库并纳管 (${selectedIds.size})`
+                  : `零拷贝纳管已选 (${selectedIds.size})`
+            }}
           </button>
         </div>
       </DialogContent>

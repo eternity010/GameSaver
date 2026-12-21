@@ -1,4 +1,5 @@
 use crate::commands::dto::{GameListItem, RegisterGameInput, ScannedGamePreview};
+use crate::commands::managed_library::copy_game_dir_into_managed_library;
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
 use gamesaver_rule_engine::{
@@ -407,19 +408,28 @@ pub fn probe_paths_inner(
     Ok(previews)
 }
 
-#[tauri::command]
-pub fn library_register_games(
-    state: State<'_, DesktopAppState>,
+pub fn register_games_inner(
+    state: &DesktopAppState,
     items: Vec<RegisterGameInput>,
 ) -> Result<Vec<GameRecord>, AppErrorPayload> {
     let mut records = Vec::with_capacity(items.len());
     for item in items {
+        let mut install_root = PathBuf::from(&item.install_root);
+        let mut platform_source = item.platform_source;
+
+        // 对非官方单机游戏：若用户勾选「复制到统一托管库」，先完整复制到托管目录（保留原目录备份）
+        if item.import_to_managed_library && platform_source == PlatformSource::Local {
+            install_root =
+                copy_game_dir_into_managed_library(state, &item.game_id, &install_root)?;
+            platform_source = PlatformSource::ManagedBody;
+        }
+
         let record = state.vault.register_game(RegisterGameRequest {
             game_id: item.game_id.clone(),
             display_name: item.display_name,
-            install_root: PathBuf::from(item.install_root),
+            install_root,
             executable_rel: PathBuf::from(item.executable_rel),
-            platform_source: item.platform_source,
+            platform_source,
             platform_app_id: item.platform_app_id,
         })?;
         if let Some(rule) = item.initial_rule {
@@ -429,6 +439,14 @@ pub fn library_register_games(
     }
     state.sync_daemon_watchlist();
     Ok(records)
+}
+
+#[tauri::command]
+pub fn library_register_games(
+    state: State<'_, DesktopAppState>,
+    items: Vec<RegisterGameInput>,
+) -> Result<Vec<GameRecord>, AppErrorPayload> {
+    register_games_inner(&state, items)
 }
 
 #[tauri::command]

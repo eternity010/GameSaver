@@ -1,14 +1,17 @@
 <script setup lang="ts">
+import { open } from "@tauri-apps/plugin-dialog";
 import { SwitchRoot, SwitchThumb } from "reka-ui";
 import {
   Database,
   FolderArchive,
+  FolderOpen,
+  HardDrive,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Wrench,
 } from "lucide-vue-next";
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import type { VerifyAndGcResult } from "../../api/types";
 import { useSessionStore } from "../../stores/session";
 import { useSettingsStore } from "../../stores/settings";
@@ -23,6 +26,15 @@ const toast = useToastStore();
 
 const scrubbing = ref(false);
 const lastScrub = ref<VerifyAndGcResult | null>(null);
+const managedRootInput = ref("");
+
+watch(
+  () => settingsStore.settings.managedLibraryRoot,
+  (val) => {
+    managedRootInput.value = val ?? "";
+  },
+  { immediate: true },
+);
 
 async function toggleHotSnapshot(val: boolean) {
   try {
@@ -37,11 +49,40 @@ async function toggleBodyExt(val: boolean) {
   try {
     await settingsStore.update({ bodyArchiveExtensionEnabled: val });
     toast.push(
-      val ? "已启用「便携版本体云库」可选扩展" : "已隐藏「便携版本体云库」可选扩展",
+      val ? "已启用「本体云库」单机游戏商店" : "已隐藏「本体云库」导航入口",
       "info",
     );
   } catch (err) {
     toast.push(`更新失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function saveManagedRoot() {
+  try {
+    const trimmed = managedRootInput.value.trim();
+    await settingsStore.update({ managedLibraryRoot: trimmed || null });
+    toast.push(
+      trimmed ? `统一单机游戏库根目录已设为 ${trimmed}` : "已清空统一单机游戏库根目录",
+      "success",
+    );
+  } catch (err) {
+    toast.push(`保存目录失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function pickManagedRoot() {
+  try {
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "选择统一单机游戏库根目录",
+    });
+    if (typeof picked === "string" && picked) {
+      managedRootInput.value = picked;
+      await saveManagedRoot();
+    }
+  } catch (err) {
+    toast.push(`打开目录选择器失败：${extractErrorMessage(err)}`, "error");
   }
 }
 
@@ -184,27 +225,62 @@ async function runScrubAndGc() {
         </div>
       </div>
 
-      <!-- 可选本体云库扩展开关 (ADR-007) -->
-      <div class="flex items-center justify-between rounded-xl border border-slate-800 bg-surface p-5 text-xs">
-        <div>
-          <h2 class="flex items-center gap-1.5 text-sm font-semibold text-white">
-            <FolderArchive :size="15" class="text-brand" />
-            便携版免安装本体云库扩展 (Body Archive Ext)
-          </h2>
-          <p class="mt-0.5 text-slate-400">
-            默认关闭以保持主流程纯净零拷贝；开启后将在顶部导航显示「本体云库」，支持纯净本体打包与云端安装。
-          </p>
+      <!-- 双轨制：统一单机托管库与本体云库商店 -->
+      <div class="space-y-4 rounded-xl border border-slate-800 bg-surface p-5 text-xs">
+        <div class="flex items-center justify-between gap-3">
+          <div>
+            <h2 class="flex items-center gap-1.5 text-sm font-semibold text-white">
+              <FolderArchive :size="15" class="text-brand" />
+              单机统一托管库 & 本体云库商店
+            </h2>
+            <p class="mt-0.5 text-slate-400">
+              Steam / Epic / GOG 官方平台保持原地零拷贝；非官方免安装单机游戏可统一复制到托管目录管理并支持云端商店一键安装。
+            </p>
+          </div>
+          <SwitchRoot
+            :model-value="settingsStore.settings.bodyArchiveExtensionEnabled"
+            data-testid="switch-body-ext"
+            class="relative h-6 w-11 shrink-0 rounded-full bg-slate-700 transition data-[state=checked]:bg-brand cursor-pointer"
+            @update:model-value="toggleBodyExt"
+          >
+            <SwitchThumb
+              class="block h-5 w-5 translate-x-0.5 rounded-full bg-white shadow transition data-[state=checked]:translate-x-5"
+            />
+          </SwitchRoot>
         </div>
-        <SwitchRoot
-          :model-value="settingsStore.settings.bodyArchiveExtensionEnabled"
-          data-testid="switch-body-ext"
-          class="relative h-6 w-11 shrink-0 rounded-full bg-slate-700 transition data-[state=checked]:bg-brand cursor-pointer"
-          @update:model-value="toggleBodyExt"
-        >
-          <SwitchThumb
-            class="block h-5 w-5 translate-x-0.5 rounded-full bg-white shadow transition data-[state=checked]:translate-x-5"
-          />
-        </SwitchRoot>
+
+        <div class="space-y-2 border-t border-slate-800 pt-4">
+          <label class="flex items-center gap-1.5 font-medium text-slate-300">
+            <HardDrive :size="13" class="text-live" />
+            统一单机游戏库根目录（导入单机本体时自动复制至此，保留原目录备份）
+          </label>
+          <div class="flex flex-wrap gap-2">
+            <input
+              v-model="managedRootInput"
+              data-testid="managed-library-root-input"
+              type="text"
+              placeholder="例如：E:\GameSaverLibrary"
+              class="min-w-64 flex-1 rounded-lg border border-slate-700 bg-canvas px-3 py-1.5 font-mono text-white placeholder:text-slate-500"
+              @keyup.enter="saveManagedRoot"
+            />
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-elevated px-3 py-1.5 text-slate-200 hover:bg-slate-700 cursor-pointer"
+              @click="pickManagedRoot"
+            >
+              <FolderOpen :size="13" />
+              浏览目录
+            </button>
+            <button
+              type="button"
+              data-testid="save-managed-root-btn"
+              class="rounded-lg bg-brand px-4 py-1.5 font-semibold text-white hover:bg-blue-500 cursor-pointer"
+              @click="saveManagedRoot"
+            >
+              保存目录
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- 知识库与金库完整性 -->

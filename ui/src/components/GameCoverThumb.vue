@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Gamepad2 } from "lucide-vue-next";
 import { computed } from "vue";
+import type { CoverAssetView } from "../api/types";
 import { useLibraryStore } from "../stores/library";
 
 const props = withDefaults(
@@ -8,13 +9,18 @@ const props = withDefaults(
     gameId: string;
     displayName: string;
     size?: "rail" | "card" | "hero";
+    coverOverride?: CoverAssetView | null;
   }>(),
-  { size: "card" },
+  { size: "card", coverOverride: undefined },
 );
 
 const library = useLibraryStore();
 
-const cover = computed(() => library.coversByGameId[props.gameId] ?? null);
+const cover = computed(() =>
+  props.coverOverride !== undefined
+    ? props.coverOverride
+    : (library.coversByGameId[props.gameId] ?? null),
+);
 
 const GRADIENT_PALETTES = [
   "from-indigo-900 via-slate-900 to-cyan-950",

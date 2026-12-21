@@ -1,0 +1,277 @@
+use gamesaver_app_lib::commands::{
+    delete_remote_version_inner, install_remote_body_inner, list_store_catalog_inner,
+    migrate_game_to_managed_inner, package_game_inner, register_games_inner,
+    save_manual_rule_inner, set_cover_file_inner, uninstall_managed_body_inner, RegisterGameInput,
+};
+use gamesaver_app_lib::state::{DesktopAppState, StoredRemoteConfig};
+use gamesaver_rule_engine::{FileScopePolicy, FileScopeRule, PlatformSource, ScopeRule};
+use gamesaver_save_vault::{
+    CommitSnapshotRequest, RegisterGameRequest, SnapshotKind, SyncRemoteRecord,
+};
+use gamesaver_sync_engine::{OpenDalDriverConfig, SyncCoordinator};
+use std::fs;
+use tempfile::TempDir;
+
+#[test]
+fn managed_library_copy_import_preserves_original_and_uninstall_enforces_safety_guard() {
+    let tmp = TempDir::new().unwrap();
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let managed_root = tmp.path().join("ManagedLibrary");
+    state.settings.lock().unwrap().managed_library_root =
+        Some(managed_root.to_string_lossy().into_owned());
+
+    // 1. 准备一款散落磁盘的非官方单机游戏与一款 Steam 官方游戏
+    let standalone_src = tmp.path().join("Downloads/PortableRPG");
+    fs::create_dir_all(standalone_src.join("saves")).unwrap();
+    fs::write(standalone_src.join("RPG.exe"), b"MZ-standalone").unwrap();
+    fs::write(standalone_src.join("saves/slot1.sav"), b"save-v1").unwrap();
+
+    let steam_src = tmp.path().join("Steam/steamapps/common/OfficialGame");
+    fs::create_dir_all(&steam_src).unwrap();
+    fs::write(steam_src.join("Official.exe"), b"MZ-steam").unwrap();
+
+    // 2. 同时纳管两者并勾选复制到统一托管库：单机复制进托管库且原目录保留，Steam 保持原地零拷贝
+    let registered = register_games_inner(
+        &state,
+        vec![
+            RegisterGameInput {
+                game_id: "portable-rpg".into(),
+                display_name: "Portable RPG".into(),
+                install_root: standalone_src.to_string_lossy().into_owned(),
+                executable_rel: "RPG.exe".into(),
+                platform_source: PlatformSource::Local,
+                platform_app_id: None,
+                initial_rule: None,
+                import_to_managed_library: true,
+            },
+            RegisterGameInput {
+                game_id: "steam-official".into(),
+                display_name: "Official Game".into(),
+                install_root: steam_src.to_string_lossy().into_owned(),
+                executable_rel: "Official.exe".into(),
+                platform_source: PlatformSource::Steam,
+                platform_app_id: Some("999999".into()),
+                initial_rule: None,
+                import_to_managed_library: true,
+            },
+        ],
+    )
+    .unwrap();
+
+    let managed_rec = registered
+        .iter()
+        .find(|r| r.game_id == "portable-rpg")
+        .unwrap();
+    assert_eq!(managed_rec.platform_source, "managed_body");
+    assert_eq!(managed_rec.install_root, managed_root.join("portable-rpg"));
+    assert!(managed_rec.install_root.join("RPG.exe").is_file());
+    assert!(
+        standalone_src.join("RPG.exe").is_file(),
+        "复制到统一托管库后必须保留原目录备份"
+    );
+
+    let steam_rec = registered
+        .iter()
+        .find(|r| r.game_id == "steam-official")
+        .unwrap();
+    assert_eq!(steam_rec.platform_source, "steam");
+    assert_eq!(steam_rec.install_root, steam_src);
+
+    // 3. 官方 Steam 游戏绝不允许迁移或卸载本体
+    assert!(migrate_game_to_managed_inner(&state, "steam-official").is_err());
+    let uninstall_steam_err = uninstall_managed_body_inner(&state, "steam-official").unwrap_err();
+    assert_eq!(uninstall_steam_err.code, "VALIDATION_ERROR");
+    assert!(steam_src.join("Official.exe").is_file());
+
+    // 4. 为托管单机游戏配置存档规则并写入新进度，然后卸载本地托管副本
+    save_manual_rule_inner(
+        &state,
+        "portable-rpg",
+        vec![ScopeRule::File(FileScopeRule {
+            id: "saves".into(),
+            root: "<gameRoot>/saves".into(),
+            policy: FileScopePolicy::WholeSubtree,
+            include: vec![],
+            exclude: vec![],
+            max_file_bytes: 64 * 1024 * 1024,
+            max_file_count: 1000,
+        })],
+    )
+    .unwrap();
+    fs::write(
+        managed_rec.install_root.join("saves/slot1.sav"),
+        b"save-before-uninstall",
+    )
+    .unwrap();
+
+    let report = uninstall_managed_body_inner(&state, "portable-rpg").unwrap();
+    assert!(report.reclaimed_bytes > 0);
+    assert!(
+        report.safety_snapshot_id.is_some(),
+        "卸载前工作区有未提交存档时必须先自动创建安全快照"
+    );
+    assert!(!managed_rec.install_root.exists());
+    assert!(
+        standalone_src.join("RPG.exe").is_file(),
+        "卸载托管副本不得影响用户的原始备份目录"
+    );
+}
+
+#[tokio::test]
+async fn cloud_body_store_uploads_with_cover_lists_cards_installs_with_rule_and_saves_and_deletes_version() {
+    let tmp = TempDir::new().unwrap();
+    let shared_cloud_dir = tmp.path().join("SharedCloudRemote");
+    fs::create_dir_all(&shared_cloud_dir).unwrap();
+
+    // --- 机器 A：安装单机游戏、设置封面、配置规则、提交存档、上传纯净本体到云商店 ---
+    let state_a = DesktopAppState::initialize(tmp.path().join("machine-a-data")).unwrap();
+    let game_a_dir = tmp.path().join("MachineA/RJ01234567_Game");
+    fs::create_dir_all(game_a_dir.join("www/save")).unwrap();
+    fs::write(game_a_dir.join("Game.exe"), b"MZ-body-binary").unwrap();
+    fs::write(game_a_dir.join("assets.pak"), b"pure-game-assets").unwrap();
+    fs::write(game_a_dir.join("www/save/file1.rpgsave"), b"machine-a-save-progress").unwrap();
+
+    let cover_src = tmp.path().join("cover.png");
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R',
+    ];
+    fs::write(&cover_src, png_bytes).unwrap();
+
+    state_a
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "dlsite-rj01234567".into(),
+            display_name: "救生员狂热".into(),
+            install_root: game_a_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    set_cover_file_inner(
+        &state_a,
+        "dlsite-rj01234567",
+        &cover_src.to_string_lossy(),
+    )
+    .unwrap();
+    save_manual_rule_inner(
+        &state_a,
+        "dlsite-rj01234567",
+        vec![ScopeRule::File(FileScopeRule {
+            id: "rpgm-save".into(),
+            root: "<gameRoot>/www/save".into(),
+            policy: FileScopePolicy::WholeSubtree,
+            include: vec![],
+            exclude: vec![],
+            max_file_bytes: 64 * 1024 * 1024,
+            max_file_count: 1000,
+        })],
+    )
+    .unwrap();
+
+    state_a
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "dlsite-rj01234567".into(),
+            kind: SnapshotKind::Manual,
+            device_id: state_a.device_identity().device_id,
+            note: Some("机器A进度".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap();
+
+    let remote_cfg = StoredRemoteConfig::OpenDal(OpenDalDriverConfig::Fs {
+        root: shared_cloud_dir.to_string_lossy().into_owned(),
+    });
+    let register_remote = |st: &DesktopAppState| {
+        st.vault
+            .upsert_sync_remote(&SyncRemoteRecord {
+                remote_id: "cloud-1".into(),
+                name: "Shared Cloud".into(),
+                driver: "fs".into(),
+                config_encrypted: st.seal_remote_config(&remote_cfg).unwrap(),
+                e2e_enabled: false,
+                enabled: true,
+            })
+            .unwrap();
+    };
+    register_remote(&state_a);
+
+    // 同步存档到云端，然后上传纯净本体（会自动顺手发布目录与封面）
+    let (storage_a, codec_a) = state_a.get_or_open_plain_remote("cloud-1").unwrap();
+    let coord_a = SyncCoordinator::new(
+        "cloud-1",
+        state_a.vault.clone(),
+        storage_a,
+        codec_a,
+        state_a.device_identity(),
+    );
+    coord_a
+        .sync_game_auto("dlsite-rj01234567", "main")
+        .await
+        .unwrap();
+
+    let manifest = package_game_inner(&state_a, "cloud-1", "dlsite-rj01234567")
+        .await
+        .unwrap();
+    assert_eq!(manifest.file_count, 2, "本体包应仅包含 Game.exe 与 assets.pak，剔除存档目录");
+
+    // --- 机器 B：全新空库 + 已配置统一单机库目录，在商店看到带封面的卡片并一键安装 ---
+    let state_b = DesktopAppState::initialize(tmp.path().join("machine-b-data")).unwrap();
+    let b_managed_root = tmp.path().join("MachineB/GameSaverLibrary");
+    state_b.settings.lock().unwrap().managed_library_root =
+        Some(b_managed_root.to_string_lossy().into_owned());
+    register_remote(&state_b);
+
+    let cards = list_store_catalog_inner(&state_b, "cloud-1").await.unwrap();
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    assert_eq!(card.game_id, "dlsite-rj01234567");
+    assert_eq!(card.display_name, "救生员狂热");
+    assert!(!card.in_local_library);
+    assert!(!card.local_body_present);
+    assert!(card.cover.is_some(), "商店列表应自动从云端拉取并展示封面");
+
+    // 不传 target_dir，自动安装到机器 B 的统一托管库，并自动恢复规则 + 存档
+    let installed = install_remote_body_inner(
+        &state_b,
+        "cloud-1",
+        "dlsite-rj01234567",
+        &manifest.version_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(installed.registered_in_library);
+    assert!(installed.rule_imported);
+    assert!(installed.saves_restored);
+    assert_eq!(
+        installed.install.install_dir,
+        b_managed_root.join("dlsite-rj01234567")
+    );
+    assert_eq!(
+        fs::read(installed.install.install_dir.join("Game.exe")).unwrap(),
+        b"MZ-body-binary"
+    );
+    assert_eq!(
+        fs::read(installed.install.install_dir.join("www/save/file1.rpgsave")).unwrap(),
+        b"machine-a-save-progress",
+        "一键安装本体后应自动恢复机器 A 的最新云端存档"
+    );
+
+    // 重新列出商店：状态已变为「已在游戏库」
+    let cards_after = list_store_catalog_inner(&state_b, "cloud-1").await.unwrap();
+    assert!(cards_after[0].in_local_library);
+    assert!(cards_after[0].local_body_present);
+
+    // 删除该云端本体版本后，商店列表清空
+    delete_remote_version_inner(&state_b, "cloud-1", "dlsite-rj01234567", &manifest.version_id)
+        .await
+        .unwrap();
+    assert!(list_store_catalog_inner(&state_b, "cloud-1")
+        .await
+        .unwrap()
+        .is_empty());
+}

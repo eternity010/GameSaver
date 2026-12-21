@@ -69,6 +69,19 @@ pub struct BodyInstallReport {
     pub executable_rel: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteBodyGameGroup {
+    pub game_id: String,
+    pub display_name: String,
+    pub executable_rel: String,
+    pub latest_version_id: String,
+    pub latest_archive_bytes: u64,
+    pub latest_total_raw_bytes: u64,
+    pub latest_file_count: usize,
+    pub latest_created_at: i64,
+    pub versions: Vec<RemoteBodyManifest>,
+}
+
 /// 彻底解耦的可选扩展模块（ADR-007）：
 /// - 只通过 `BodyExclusionProvider` 单向读取 `<gameRoot>` 内受保护存档排除规则；
 /// - 复用 `RemoteStorage` + `PayloadCodec`（自动继承多云后端与可选 E2E 加密）；
@@ -187,7 +200,11 @@ impl BodyArchiveService {
         game_id: &str,
     ) -> Result<Vec<RemoteBodyManifest>, BodyArchiveError> {
         let dir = format!("{BODIES_PREFIX}/{game_id}");
-        let entries = self.storage.list(&dir).await?;
+        let entries = match self.storage.list(&dir).await {
+            Ok(v) => v,
+            Err(SyncError::NotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(BodyArchiveError::Sync(e)),
+        };
         let mut out = Vec::new();
         for e in entries {
             if e.is_dir || !e.path.ends_with(".manifest.json") {
@@ -200,6 +217,69 @@ impl BodyArchiveService {
         }
         out.sort_by_key(|b| std::cmp::Reverse(b.created_at));
         Ok(out)
+    }
+
+    /// 扫描云端 `gamesaver-v2/bodies/` 下全部已上传本体的游戏与版本，供商店卡片墙直接浏览与新机一键下载
+    pub async fn list_all_remote_bodies(&self) -> Result<Vec<RemoteBodyGameGroup>, BodyArchiveError> {
+        let entries = match self.storage.list(BODIES_PREFIX).await {
+            Ok(v) => v,
+            Err(SyncError::NotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(BodyArchiveError::Sync(e)),
+        };
+
+        let mut game_ids = Vec::new();
+        for e in entries {
+            let trimmed = e.path.trim_end_matches('/');
+            if let Some(rest) = trimmed.strip_prefix(&format!("{BODIES_PREFIX}/")) {
+                if let Some(gid) = rest.split('/').next().filter(|s| !s.is_empty()) {
+                    if !game_ids.iter().any(|x| x == gid) {
+                        game_ids.push(gid.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut groups = Vec::new();
+        for gid in game_ids {
+            let versions = self.list_remote_versions(&gid).await?;
+            let Some(latest) = versions.first() else {
+                continue;
+            };
+            groups.push(RemoteBodyGameGroup {
+                game_id: latest.game_id.clone(),
+                display_name: latest.display_name.clone(),
+                executable_rel: latest.executable_rel.clone(),
+                latest_version_id: latest.version_id.clone(),
+                latest_archive_bytes: latest.archive_bytes,
+                latest_total_raw_bytes: latest.total_raw_bytes,
+                latest_file_count: latest.file_count,
+                latest_created_at: latest.created_at,
+                versions,
+            });
+        }
+        groups.sort_by(|a, b| {
+            b.latest_created_at
+                .cmp(&a.latest_created_at)
+                .then(a.display_name.cmp(&b.display_name))
+        });
+        Ok(groups)
+    }
+
+    /// 删除云端指定的某个游戏本体版本包及其清单（绝不影响本地文件与存档）
+    pub async fn delete_remote_version(
+        &self,
+        game_id: &str,
+        version_id: &str,
+    ) -> Result<(), BodyArchiveError> {
+        let man_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.manifest.json");
+        let zip_remote = format!("{BODIES_PREFIX}/{game_id}/{version_id}.zip");
+        for path in [man_remote, zip_remote] {
+            match self.storage.delete(&path).await {
+                Ok(()) | Err(SyncError::NotFound(_)) => {}
+                Err(e) => return Err(BodyArchiveError::Sync(e)),
+            }
+        }
+        Ok(())
     }
 
     pub async fn install_remote_body(

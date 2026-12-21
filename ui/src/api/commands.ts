@@ -3,7 +3,6 @@ import type {
   ActiveSessionView,
   AppSettings,
   BaiduOAuthToken,
-  BodyInstallReport,
   ConflictComparisonView,
   ConflictResolutionChoice,
   ConflictResolutionResult,
@@ -28,9 +27,12 @@ import type {
   ScopeRule,
   SnapshotDiff,
   SnapshotSummary,
+  StoreBodyCardView,
+  StoreBodyInstallResult,
   SyncExecutionReport,
   SyncRemoteSummary,
   SyncStatusReport,
+  UninstallManagedBodyReport,
   UnlockE2eResult,
   VerifyAndGcResult,
 } from "./types";
@@ -47,6 +49,10 @@ export const libraryRegisterGames = (items: RegisterGameInput[]) =>
   invoke<GameRecord[]>("library_register_games", { items });
 export const libraryUpdateInstallRoot = (gameId: string, newRoot: string) =>
   invoke<void>("library_update_install_root", { gameId, newRoot });
+export const libraryMigrateToManaged = (gameId: string) =>
+  invoke<GameRecord>("library_migrate_to_managed", { gameId });
+export const libraryUninstallManagedBody = (gameId: string) =>
+  invoke<UninstallManagedBodyReport>("library_uninstall_managed_body", { gameId });
 export const libraryGetCover = (gameId: string) =>
   invoke<CoverAssetView | null>("library_get_cover", { gameId });
 export const librarySetCoverFile = (gameId: string, filePath: string) =>
@@ -210,9 +216,19 @@ export const bodyExtPackageGame = (remoteId: string, gameId: string) =>
   invoke<RemoteBodyManifest>("body_ext_package_game", { remoteId, gameId });
 export const bodyExtListRemote = (remoteId: string, gameId: string) =>
   invoke<RemoteBodyManifest[]>("body_ext_list_remote", { remoteId, gameId });
+export const bodyExtListStore = (remoteId: string) =>
+  invoke<StoreBodyCardView[]>("body_ext_list_store", { remoteId });
+export const bodyExtDeleteVersion = (remoteId: string, gameId: string, versionId: string) =>
+  invoke<void>("body_ext_delete_version", { remoteId, gameId, versionId });
 export const bodyExtInstall = (
   remoteId: string,
   gameId: string,
   versionId: string,
-  targetDir: string,
-) => invoke<BodyInstallReport>("body_ext_install", { remoteId, gameId, versionId, targetDir });
+  targetDir?: string | null,
+) =>
+  invoke<StoreBodyInstallResult>("body_ext_install", {
+    remoteId,
+    gameId,
+    versionId,
+    targetDir: targetDir ?? null,
+  });

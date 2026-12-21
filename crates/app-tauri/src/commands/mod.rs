@@ -1,18 +1,22 @@
 pub mod baidu_oauth;
+pub mod body_ext;
 pub mod catalog_sync;
 pub mod covers;
 pub mod dto;
 pub mod library;
+pub mod managed_library;
 pub mod session;
 pub mod sync;
 pub mod system;
 pub mod vault;
 
 pub use baidu_oauth::*;
+pub use body_ext::*;
 pub use catalog_sync::*;
 pub use covers::*;
 pub use dto::*;
 pub use library::*;
+pub use managed_library::*;
 pub use session::*;
 pub use sync::*;
 pub use system::*;

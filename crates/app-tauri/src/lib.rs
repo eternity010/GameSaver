@@ -45,6 +45,8 @@ pub fn run() {
             commands::library_probe_paths,
             commands::library_register_games,
             commands::library_update_install_root,
+            commands::library_migrate_to_managed,
+            commands::library_uninstall_managed_body,
             commands::library_get_cover,
             commands::library_set_cover_file,
             commands::library_set_cover_url,
@@ -85,6 +87,8 @@ pub fn run() {
             commands::settings_update,
             commands::body_ext_package_game,
             commands::body_ext_list_remote,
+            commands::body_ext_list_store,
+            commands::body_ext_delete_version,
             commands::body_ext_install,
         ])
         .run(tauri::generate_context!())

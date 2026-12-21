@@ -1,0 +1,266 @@
+use crate::error::AppErrorPayload;
+use crate::state::DesktopAppState;
+use gamesaver_rule_engine::path_starts_with_ci;
+use gamesaver_save_vault::{CommitSnapshotRequest, GameRecord, SnapshotKind};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tauri::State;
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallManagedBodyReport {
+    pub game_id: String,
+    pub removed_dir: String,
+    pub reclaimed_bytes: u64,
+    pub safety_snapshot_id: Option<String>,
+}
+
+pub(crate) fn safe_managed_folder_name(game_id: &str) -> String {
+    let cleaned: String = game_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "managed-game".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn require_managed_library_root(
+    state: &DesktopAppState,
+) -> Result<PathBuf, AppErrorPayload> {
+    let root = state
+        .settings
+        .lock()
+        .unwrap()
+        .managed_library_root
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppErrorPayload::validation(
+                "尚未配置「统一单机游戏库根目录」，请先在「设置」中指定托管目录",
+            )
+        })?;
+    let p = PathBuf::from(&root);
+    if !p.is_absolute() {
+        return Err(AppErrorPayload::validation(
+            "统一单机游戏库根目录必须是绝对路径（例如 E:\\GameSaverLibrary）",
+        ));
+    }
+    fs::create_dir_all(&p)
+        .map_err(|e| AppErrorPayload::validation(format!("创建统一托管库目录失败：{e}")))?;
+    Ok(p)
+}
+
+/// 将单机游戏目录安全**复制**到统一托管库 `<managed_library_root>/<game_id>/`（保留原目录作为备份）：
+/// - 先复制到同级暂存目录 `.importing-<uuid>`，全部文件校验写入完成后再原子切换，避免半残目录；
+/// - 严禁源目录与目标目录互相嵌套。
+pub fn copy_game_dir_into_managed_library(
+    state: &DesktopAppState,
+    game_id: &str,
+    src_dir: &Path,
+) -> Result<PathBuf, AppErrorPayload> {
+    if !src_dir.is_dir() {
+        return Err(AppErrorPayload::validation(format!(
+            "源游戏目录不存在：{}",
+            src_dir.display()
+        )));
+    }
+    let lib_root = require_managed_library_root(state)?;
+    let dest_dir = lib_root.join(safe_managed_folder_name(game_id));
+
+    if path_starts_with_ci(&dest_dir, src_dir) || path_starts_with_ci(src_dir, &dest_dir) {
+        if src_dir.eq_ignore_ascii_case(&dest_dir) {
+            return Ok(dest_dir);
+        }
+        return Err(AppErrorPayload::validation(
+            "目标托管目录不能与源游戏目录互相包含，请更换统一托管库路径",
+        ));
+    }
+
+    let staging_dir = lib_root.join(format!(
+        ".importing-{}-{}",
+        safe_managed_folder_name(game_id),
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| AppErrorPayload::internal(format!("创建导入暂存目录失败：{e}")))?;
+
+    let copy_res: Result<(), std::io::Error> = (|| {
+        for entry in WalkDir::new(src_dir).follow_links(false) {
+            let entry = entry.map_err(std::io::Error::other)?;
+            let rel = entry
+                .path()
+                .strip_prefix(src_dir)
+                .map_err(std::io::Error::other)?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let target = staging_dir.join(rel);
+            if entry.file_type().is_dir() {
+                fs::create_dir_all(&target)?;
+            } else if entry.file_type().is_file() {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(entry.path(), &target)?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = copy_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(AppErrorPayload::internal(format!(
+            "复制游戏本体到统一托管库失败：{e}"
+        )));
+    }
+
+    if dest_dir.exists() {
+        let backup_old = lib_root.join(format!(
+            ".replacing-{}-{}",
+            safe_managed_folder_name(game_id),
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+        if let Err(e) = fs::rename(&dest_dir, &backup_old) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(AppErrorPayload::internal(format!(
+                "无法替换已有托管目录（可能有文件被占用）：{e}"
+            )));
+        }
+        if let Err(e) = fs::rename(&staging_dir, &dest_dir) {
+            let _ = fs::rename(&backup_old, &dest_dir);
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(AppErrorPayload::internal(format!(
+                "切换新托管目录失败：{e}"
+            )));
+        }
+        let _ = fs::remove_dir_all(&backup_old);
+    } else if let Err(e) = fs::rename(&staging_dir, &dest_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(AppErrorPayload::internal(format!(
+            "提交托管目录失败：{e}"
+        )));
+    }
+
+    Ok(dest_dir)
+}
+
+pub fn migrate_game_to_managed_inner(
+    state: &DesktopAppState,
+    game_id: &str,
+) -> Result<GameRecord, AppErrorPayload> {
+    let game = state.vault.get_game(game_id)?;
+    if matches!(
+        game.platform_source.as_str(),
+        "steam" | "epic" | "gog"
+    ) {
+        return Err(AppErrorPayload::validation(
+            "Steam / Epic / GOG 官方平台游戏应保持原地零拷贝托管，不建议复制搬运本体",
+        ));
+    }
+
+    let managed_dir = copy_game_dir_into_managed_library(state, game_id, &game.install_root)?;
+    let updated = state
+        .vault
+        .update_game_managed_location(game_id, &managed_dir, "managed_body")?;
+    state.sync_daemon_watchlist();
+    Ok(updated)
+}
+
+pub fn uninstall_managed_body_inner(
+    state: &DesktopAppState,
+    game_id: &str,
+) -> Result<UninstallManagedBodyReport, AppErrorPayload> {
+    let game = state.vault.get_game(game_id)?;
+    let lib_root = require_managed_library_root(state)?;
+
+    // 绝对安全红线：仅允许删除严格位于统一托管库根目录内的子目录，绝不误删 Steam 或外部原始目录
+    let strictly_inside = path_starts_with_ci(&game.install_root, &lib_root)
+        && !game.install_root.eq_ignore_ascii_case(&lib_root);
+    if !strictly_inside {
+        return Err(AppErrorPayload::validation(
+            "安全拦截：该游戏不在统一单机托管库目录内，仅允许卸载统一托管库中的副本",
+        ));
+    }
+
+    // 卸载前若受保护存档有未提交变更，自动落一条安全快照以防 <gameRoot> 内存档丢失
+    let mut safety_snapshot_id = None;
+    if state.vault.get_active_rule(game_id).is_ok() {
+        if let Ok(diff) = state.vault.inspect_workspace_diff(game_id) {
+            if diff.has_changes {
+                let device_id = state.device_identity().device_id;
+                if let Some(snap) = state.vault.commit_snapshot(CommitSnapshotRequest {
+                    game_id: game_id.to_string(),
+                    kind: SnapshotKind::PreRestore,
+                    device_id,
+                    note: Some("卸载本地托管本体前自动存档保护".to_string()),
+                    skip_if_unchanged: true,
+                    pinned: false,
+                })? {
+                    safety_snapshot_id = Some(snap.snapshot_id);
+                }
+            }
+        }
+    }
+
+    let mut reclaimed_bytes = 0u64;
+    if game.install_root.is_dir() {
+        for entry in WalkDir::new(&game.install_root)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file() {
+                reclaimed_bytes = reclaimed_bytes
+                    .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        fs::remove_dir_all(&game.install_root)
+            .map_err(|e| AppErrorPayload::internal(format!("移除本地托管本体目录失败：{e}")))?;
+    }
+
+    Ok(UninstallManagedBodyReport {
+        game_id: game_id.to_string(),
+        removed_dir: game.install_root.to_string_lossy().into_owned(),
+        reclaimed_bytes,
+        safety_snapshot_id,
+    })
+}
+
+#[tauri::command]
+pub fn library_migrate_to_managed(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+) -> Result<GameRecord, AppErrorPayload> {
+    migrate_game_to_managed_inner(&state, &game_id)
+}
+
+#[tauri::command]
+pub fn library_uninstall_managed_body(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+) -> Result<UninstallManagedBodyReport, AppErrorPayload> {
+    uninstall_managed_body_inner(&state, &game_id)
+}
+
+trait PathEqCi {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
+}
+
+impl PathEqCi for Path {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
+        gamesaver_rule_engine::normalize_for_compare(self)
+            == gamesaver_rule_engine::normalize_for_compare(other)
+    }
+}

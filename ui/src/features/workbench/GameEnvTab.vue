@@ -1,6 +1,23 @@
 <script setup lang="ts">
-import { FolderArchive, FolderSync, Save } from "lucide-vue-next";
-import { ref, watch } from "vue";
+import {
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogOverlay,
+  AlertDialogPortal,
+  AlertDialogRoot,
+  AlertDialogTitle,
+} from "reka-ui";
+import {
+  FolderArchive,
+  FolderInput,
+  FolderSync,
+  HardDrive,
+  Save,
+  Trash2,
+} from "lucide-vue-next";
+import { computed, ref, watch } from "vue";
 import { bodyExtPackageGame } from "../../api/commands";
 import { useLibraryStore } from "../../stores/library";
 import { useSettingsStore } from "../../stores/settings";
@@ -18,6 +35,21 @@ const toast = useToastStore();
 const newInstallRoot = ref("");
 const savingRoot = ref(false);
 const packaging = ref(false);
+const migrating = ref(false);
+const uninstalling = ref(false);
+const uninstallConfirmOpen = ref(false);
+
+const isOfficialPlatform = computed(() =>
+  ["steam", "epic", "gog"].includes(vault.game?.platform_source ?? ""),
+);
+const isManagedBody = computed(() => vault.game?.platform_source === "managed_body");
+const isLocalStandalone = computed(() => vault.game?.platform_source === "local");
+
+const storageModeLabel = computed(() => {
+  if (isManagedBody.value) return "统一单机托管库（副本集中管理）";
+  if (isOfficialPlatform.value) return "官方平台原地零拷贝（不搬运本体）";
+  return "本地原地索引（未纳入统一单机库）";
+});
 
 watch(
   () => vault.game?.install_root,
@@ -41,6 +73,41 @@ async function handleRebindRoot() {
   }
 }
 
+async function handleMigrateToManaged() {
+  if (!vault.game) return;
+  if (!settings.settings.managedLibraryRoot?.trim()) {
+    toast.push("请先在「设置」中配置统一单机游戏库根目录", "warn");
+    library.setView("settings");
+    return;
+  }
+  migrating.value = true;
+  try {
+    const updated = await library.migrateToManaged(vault.game.game_id);
+    await vault.loadWorkbench(vault.game.game_id);
+    toast.push(`已复制本体至统一托管库：${updated.install_root}（原目录已保留）`, "success");
+  } catch (err) {
+    toast.push(`复制到统一托管库失败：${extractErrorMessage(err)}`, "error");
+  } finally {
+    migrating.value = false;
+  }
+}
+
+async function handleUninstallManaged() {
+  if (!vault.game) return;
+  uninstalling.value = true;
+  try {
+    const rep = await library.uninstallManagedBody(vault.game.game_id);
+    uninstallConfirmOpen.value = false;
+    await vault.loadWorkbench(vault.game.game_id);
+    const snapHint = rep.safetySnapshotId ? "，并已先留存卸载前安全快照" : "";
+    toast.push(`已卸载本地托管本体，释放 ${formatBytes(rep.reclaimedBytes)}${snapHint}`, "success");
+  } catch (err) {
+    toast.push(`卸载本地本体失败：${extractErrorMessage(err)}`, "error");
+  } finally {
+    uninstalling.value = false;
+  }
+}
+
 async function handleQuickPackageBody() {
   if (!vault.game) return;
   const remote = sync.primaryRemote;
@@ -52,7 +119,7 @@ async function handleQuickPackageBody() {
   try {
     const manifest = await bodyExtPackageGame(remote.remoteId, vault.game.game_id);
     toast.push(
-      `免安装本体已上传（${manifest.file_count} 文件，归档 ${formatBytes(manifest.archive_bytes)}，已自动排除存档目录）`,
+      `纯净本体已上传至云端商店（${manifest.file_count} 文件，归档 ${formatBytes(manifest.archive_bytes)}，已自动排除存档）`,
       "success",
     );
   } catch (err) {
@@ -65,13 +132,68 @@ async function handleQuickPackageBody() {
 
 <template>
   <div v-if="vault.game" class="space-y-4">
+    <!-- 统一单机托管库与双轨存储模式 -->
+    <div class="rounded-xl border border-slate-800 bg-surface p-5">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 class="flex items-center gap-1.5 text-sm font-semibold text-white">
+            <HardDrive :size="15" class="text-live" />
+            本体存储模式
+          </h3>
+          <div class="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+            <span
+              data-testid="storage-mode-badge"
+              :class="[
+                'rounded-full px-2.5 py-0.5 font-medium',
+                isManagedBody
+                  ? 'bg-guard/15 text-guard'
+                  : isOfficialPlatform
+                    ? 'bg-brand/15 text-brand'
+                    : 'bg-slate-800 text-slate-300',
+              ]"
+            >
+              {{ storageModeLabel }}
+            </span>
+            <span class="font-mono text-[11px] text-slate-500">{{ vault.game.install_root }}</span>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="isLocalStandalone"
+            type="button"
+            data-testid="migrate-to-managed-btn"
+            :disabled="migrating"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+            @click="handleMigrateToManaged"
+          >
+            <FolderInput :size="13" />
+            {{ migrating ? "正在复制本体..." : "复制到统一托管库（保留原目录）" }}
+          </button>
+
+          <button
+            v-if="isManagedBody"
+            type="button"
+            data-testid="uninstall-managed-btn"
+            :disabled="uninstalling"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+            @click="uninstallConfirmOpen = true"
+          >
+            <Trash2 :size="13" />
+            卸载本地本体释放空间
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 原地路径管理与目录重绑 -->
     <div class="rounded-xl border border-slate-800 bg-surface p-5">
       <h3 class="flex items-center gap-1.5 text-sm font-semibold text-white">
         <FolderSync :size="15" class="text-brand" />
-        原地路径管理与安装目录重绑
+        路径管理与安装目录重绑
       </h3>
       <p class="mt-1 text-xs text-slate-400">
-        游戏在磁盘中被移动或更换盘符后，只需更新此处路径即可无缝续接所有历史快照，绝不搬运游戏本体。
+        游戏在磁盘中被移动或更换盘符后，更新此处路径即可无缝续接所有历史快照与周目分支。
       </p>
 
       <div class="mt-4 flex flex-wrap gap-2">
@@ -92,7 +214,7 @@ async function handleQuickPackageBody() {
       </div>
     </div>
 
-    <!-- 可选免安装本体云库扩展入口（默认隐藏，受 settings.bodyArchiveExtensionEnabled 控制） -->
+    <!-- 本体云库打包上传入口 -->
     <div
       v-if="settings.settings.bodyArchiveExtensionEnabled"
       class="rounded-xl border border-slate-800 bg-surface p-5"
@@ -101,10 +223,10 @@ async function handleQuickPackageBody() {
         <div>
           <h4 class="flex items-center gap-1.5 text-sm font-semibold text-white">
             <FolderArchive :size="15" class="text-live" />
-            便携版免安装本体归档扩展
+            上传纯净本体到「本体云库」
           </h4>
           <p class="mt-1 text-xs text-slate-400">
-            自动通过 Vault 排除所有受保护存档路径，仅将纯净游戏本体打包上传至云端。
+            自动通过 Vault 排除所有受保护存档目录，并同步上传游戏封面与规则，供其他设备在本体云库一键安装。
           </p>
         </div>
         <button
@@ -113,9 +235,48 @@ async function handleQuickPackageBody() {
           class="rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
           @click="handleQuickPackageBody"
         >
-          {{ packaging ? "正在排除存档并打包上传..." : "上传纯净本体包" }}
+          {{ packaging ? "正在排除存档并上传..." : "上传纯净本体包" }}
         </button>
       </div>
     </div>
+
+    <!-- 卸载本地托管本体确认框 -->
+    <AlertDialogRoot v-model:open="uninstallConfirmOpen">
+      <AlertDialogPortal>
+        <AlertDialogOverlay class="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs" />
+        <AlertDialogContent
+          data-testid="uninstall-managed-confirm-dialog"
+          class="fixed left-1/2 top-1/2 z-50 w-full max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl border border-slate-700 bg-surface p-5 shadow-2xl"
+        >
+          <AlertDialogTitle class="text-base font-semibold text-white">
+            确认卸载本地托管本体？
+          </AlertDialogTitle>
+          <AlertDialogDescription class="mt-2 space-y-2 text-xs leading-relaxed text-slate-300">
+            <p>
+              仅删除统一托管库内的游戏本体副本：
+              <code class="font-mono text-rose-300">{{ vault.game.install_root }}</code>
+            </p>
+            <p class="text-slate-400">
+              历史存档快照、云端存档与云端本体包均完整保留；若工作区有未提交存档，系统将先自动创建一份安全快照。
+            </p>
+          </AlertDialogDescription>
+          <div class="mt-5 flex justify-end gap-2">
+            <AlertDialogCancel
+              class="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs text-slate-300 hover:bg-elevated cursor-pointer"
+            >
+              取消
+            </AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="confirm-uninstall-managed-btn"
+              :disabled="uninstalling"
+              class="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+              @click.prevent="handleUninstallManaged"
+            >
+              {{ uninstalling ? "正在安全卸载..." : "确认卸载释放空间" }}
+            </AlertDialogAction>
+          </div>
+        </AlertDialogContent>
+      </AlertDialogPortal>
+    </AlertDialogRoot>
   </div>
 </template>
