@@ -41,7 +41,10 @@ async function resolveWith(choice: ConflictResolutionChoice) {
   try {
     await sync.resolveActiveConflict(choice);
     toast.push("云端冲突已按非破坏式 Merge 策略解决", "success");
-    await Promise.all([vault.loadWorkbench(gameId), library.loadGames()]);
+    await Promise.all([
+      vault.loadedGameId === gameId ? vault.loadWorkbench(gameId) : Promise.resolve(),
+      library.loadGames(),
+    ]);
   } catch (err) {
     toast.push(`冲突裁决失败：${extractErrorMessage(err)}`, "error");
   } finally {

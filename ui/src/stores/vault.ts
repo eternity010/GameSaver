@@ -44,6 +44,7 @@ export const useVaultStore = defineStore("vault", () => {
   const diffDrawerOpen = ref(false);
   const diffResult = ref<SnapshotDiff | null>(null);
   const diffLabel = ref("");
+  let diffGeneration = 0;
 
   const suggestionSheetOpen = ref(false);
   const ruleEditorOpen = ref(false);
@@ -63,6 +64,18 @@ export const useVaultStore = defineStore("vault", () => {
       snapshots.value = bundle.snapshots;
       workspaceDiff.value = bundle.workspaceDiff;
       syncRefs.value = bundle.syncRefs ?? [];
+    } catch (err) {
+      if (gen === loadGeneration.value) {
+        loadedGameId.value = null;
+        game.value = null;
+        activeRule.value = null;
+        pendingSuggestions.value = [];
+        branches.value = [];
+        snapshots.value = [];
+        workspaceDiff.value = null;
+        syncRefs.value = [];
+      }
+      throw err;
     } finally {
       if (gen === loadGeneration.value) {
         loading.value = false;
@@ -126,8 +139,11 @@ export const useVaultStore = defineStore("vault", () => {
   }
 
   async function openSnapshotDiff(fromId: string, toId: string, label: string) {
+    const gen = ++diffGeneration;
+    const res = await vaultDiffSnapshots(fromId, toId);
+    if (gen !== diffGeneration) return;
     diffLabel.value = label;
-    diffResult.value = await vaultDiffSnapshots(fromId, toId);
+    diffResult.value = res;
     diffDrawerOpen.value = true;
   }
 
@@ -177,7 +193,10 @@ export const useVaultStore = defineStore("vault", () => {
   }
 
   async function reloadBranchSnapshots(gameId: string, branch: string) {
-    snapshots.value = await vaultListSnapshots(gameId, branch, 100);
+    const list = await vaultListSnapshots(gameId, branch, 100);
+    if (loadedGameId.value === gameId) {
+      snapshots.value = list;
+    }
   }
 
   return {

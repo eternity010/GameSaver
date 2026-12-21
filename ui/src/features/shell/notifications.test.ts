@@ -35,6 +35,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import App from "../../App.vue";
 import { useLibraryStore } from "../../stores/library";
+import { useNotificationsStore } from "../../stores/notifications";
+import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 
@@ -429,6 +431,113 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
 
     resolveRetry({ ...baseTask, status: "cancelled", canCancel: false, canRetry: true });
     await flushPromises();
+    wrapper.unmount();
+  });
+
+  it("preserves recoverable body tasks past MAX_TASKS, excludes failed save_sync from recoverable, clears stale sync feedback on SYNC_COMPLETED, and honors stillArmed", async () => {
+    const completedMany = Array.from({ length: 34 }, (_, idx) => ({
+      transferId: `tx-done-${idx}`,
+      gameId: "hollow_knight",
+      gameName: "Hollow Knight",
+      remoteId: "remote-1",
+      kind: "body_upload",
+      direction: "push",
+      status: "done",
+      phase: "done",
+      stage: "完成",
+      percent: 100,
+      doneBytes: 100,
+      totalBytes: 100,
+      speedBytesPerSec: 0,
+      doneFiles: 1,
+      totalFiles: 1,
+      versionId: `v-${idx}`,
+      archiveReady: false,
+      stagingBytes: 0,
+      uploadedParts: 1,
+      totalParts: 1,
+      errorMessage: null,
+      canCancel: false,
+      canRetry: false,
+      canDiscard: true,
+      createdAt: 1735006000 - idx,
+      updatedAt: 1735006000 - idx,
+    }));
+    const oldestRecoverable = {
+      ...completedMany[0],
+      transferId: "tx-old-interrupted",
+      status: "interrupted",
+      phase: "uploading",
+      stage: "中断可重试",
+      percent: 30,
+      stagingBytes: 0,
+      canRetry: true,
+      createdAt: 1735000001,
+      updatedAt: 1735000001,
+    };
+    mockCtrl.handlers.body_ext_list_transfers = () => [...completedMany, oldestRecoverable];
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    const notifications = useNotificationsStore(pinia);
+    const sync = useSyncStore(pinia);
+    const library = useLibraryStore(pinia);
+
+    // 1. >30 条记录中，最旧的 interrupted 本体任务不得被 slice(0, 30) 裁掉
+    expect(notifications.recoverableTasks.map((t) => t.transferId)).toContain("tx-old-interrupted");
+    notifications.clearFinishedTasks();
+    expect(notifications.tasks.map((t) => t.transferId)).toEqual(["tx-old-interrupted"]);
+
+    // 2. 失败的 save_sync 不可计入「待续传」recoverableTasks
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "tx-save-err",
+      gameId: "hollow_knight",
+      gameName: "Hollow Knight",
+      direction: "push",
+      kind: "save_sync",
+      stage: "退出自动云同步失败：网络超时",
+      doneBytes: 0,
+      totalBytes: 0,
+      status: "error",
+    });
+    await flushPromises();
+    expect(notifications.recoverableTasks.some((t) => t.transferId === "tx-save-err")).toBe(false);
+
+    // 3. SYNC_COMPLETED 到达时清除旧的 lastFeedback（避免残留「本地领先 1 个快照」）
+    sync.setLastFeedback("hollow_knight", "本地领先云端 1 个快照", "info", "main", "snap-old");
+    mockCtrl.emit(APP_EVENTS.SYNC_COMPLETED, {
+      gameId: "hollow_knight",
+      remoteId: "remote-1",
+      tipSnapshotId: "snap-new",
+    });
+    await flushPromises();
+    expect(sync.lastFeedbackByGame.hollow_knight).toBeUndefined();
+
+    // 4. COVER_CAPTURE_FAILED 若 stillArmed: true 则保持快捷键待命态，false 才清掉
+    await library.armCoverCapture("hollow_knight");
+    const capId = library.armedCapture!.captureId;
+    mockCtrl.emit(APP_EVENTS.COVER_CAPTURE_FAILED, {
+      captureId: capId,
+      gameId: "hollow_knight",
+      message: "请先切到游戏窗口再按快捷键",
+      stillArmed: true,
+    });
+    await flushPromises();
+    expect(library.armedCapture?.captureId).toBe(capId);
+
+    mockCtrl.emit(APP_EVENTS.COVER_CAPTURE_FAILED, {
+      captureId: capId,
+      gameId: "hollow_knight",
+      message: "快捷键截屏已超时",
+      stillArmed: false,
+    });
+    await flushPromises();
+    expect(library.armedCapture).toBeNull();
     wrapper.unmount();
   });
 });

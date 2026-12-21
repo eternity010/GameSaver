@@ -67,7 +67,7 @@ onMounted(async () => {
     }),
     await onAppEvent(APP_EVENTS.SYNC_TRANSFER_PROGRESS, (p) => {
       notifications.applyTransferProgress(p);
-      if (p.status === "done" || p.status === "error") {
+      if (p.status === "done" || p.status === "error" || p.status === "cancelled") {
         sync.clearTransferStage(p.gameId);
       } else {
         sync.setTransferStage(p.gameId, p.stage);
@@ -93,6 +93,7 @@ onMounted(async () => {
     }),
     await onAppEvent(APP_EVENTS.SYNC_COMPLETED, (p) => {
       sync.clearTransferStage(p.gameId);
+      sync.clearLastFeedback(p.gameId);
       notifications.markGameTasksCompleted(p.gameId, "save_sync", "云端同步已完成");
       session.pushFeed(p.gameId, "云端同步已完成", "guard");
       void library.loadGames();

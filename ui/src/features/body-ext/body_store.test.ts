@@ -33,6 +33,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import App from "../../App.vue";
+import BodyStoreDetailDialog from "./BodyStoreDetailDialog.vue";
 import { useLibraryStore } from "../../stores/library";
 
 describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
@@ -241,5 +242,69 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
     expect(mockCtrl.invocations.some((i) => i.cmd === "library_uninstall_managed_body")).toBe(true);
     wrapper.unmount();
+  });
+
+  it("preserves customTargetDir across version deletion and mounts no orphan overlay when card is null", async () => {
+    let deletedV1 = false;
+    const defaultListStore = mockCtrl.handlers.body_ext_list_store;
+    mockCtrl.handlers.body_ext_list_store = (args) => {
+      const cards = structuredClone(defaultListStore(args) as Array<{ gameId: string; versions: Array<{ version_id: string }> }>);
+      if (deletedV1) {
+        const indie = cards.find((c) => c.gameId === "indie_mystery");
+        if (indie) {
+          indie.versions = indie.versions.filter((v) => v.version_id !== "v-1735001000");
+        }
+      }
+      return cards;
+    };
+    mockCtrl.handlers.body_ext_delete_version = () => {
+      deletedV1 = true;
+      return null;
+    };
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).setView("body_ext");
+    await flushPromises();
+
+    await wrapper.find('[data-testid="store-card-indie_mystery"]').trigger("click");
+    await flushPromises();
+
+    const targetInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="store-custom-target-input"]',
+    )!;
+    targetInput.value = "E:\\CustomInstall\\Indie";
+    targetInput.dispatchEvent(new Event("input"));
+    await flushPromises();
+
+    const delBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="delete-version-v-1735001000"]',
+    )!;
+    delBtn.click();
+    await flushPromises();
+    delBtn.click();
+    await flushPromises();
+
+    expect(
+      document.body.querySelector<HTMLInputElement>('[data-testid="store-custom-target-input"]')
+        ?.value,
+    ).toBe("E:\\CustomInstall\\Indie");
+    wrapper.unmount();
+
+    // open=true 且 card=null 时绝不可渲染孤儿全屏黑幕
+    const orphanWrapper = mount(BodyStoreDetailDialog, {
+      attachTo: document.body,
+      props: { open: true, card: null, remoteId: "remote-1" },
+      global: { plugins: [createPinia()] },
+    });
+    await flushPromises();
+    expect(document.body.querySelector('[data-testid="body-store-detail-dialog"]')).toBeNull();
+    expect(document.body.querySelector(".bg-black\\/75")).toBeNull();
+    orphanWrapper.unmount();
   });
 });

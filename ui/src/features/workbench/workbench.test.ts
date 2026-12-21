@@ -543,4 +543,85 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
     expect(outerEscSeen).toBe(false);
     wrapper.unmount();
   });
+
+  it("preserves RuleEditorDialog limits and comma filenames, opens ConflictResolveDialog on conflict branch click, and disarms hotkey on CoverPicker close", async () => {
+    const customWb = structuredClone(makeSampleWorkbench("hollow_knight"));
+    customWb.activeRule = {
+      schema_version: 2,
+      game_id: "hollow_knight",
+      source: "user_manual",
+      confidence: 100,
+      scopes: [
+        {
+          kind: "file",
+          id: "comma-scope",
+          root: "<gameRoot>/saves",
+          policy: "explicit_files",
+          include: ["save,1.sav", "slot_2.dat"],
+          exclude: ["**/*.log"],
+          max_file_bytes: 123456,
+          max_file_count: 77,
+        },
+      ],
+    };
+    const defaultGetWb = mockCtrl.handlers.vault_get_workbench;
+    mockCtrl.handlers.vault_get_workbench = (args) =>
+      args?.gameId === "hollow_knight" ? structuredClone(customWb) : defaultGetWb(args);
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    // 1. RuleEditorDialog：保留含逗号文件名、max_file_bytes 与 max_file_count
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+    useVaultStore(pinia).ruleEditorOpen = true;
+    await flushPromises();
+
+    const ruleDialog = document.body.querySelector('[data-testid="rule-editor-dialog"]')!;
+    expect(ruleDialog).toBeTruthy();
+    ruleDialog.querySelector<HTMLButtonElement>('[data-testid="save-manual-rule-btn"]')!.click();
+    await flushPromises();
+
+    const saveCall = mockCtrl.invocations.find((i) => i.cmd === "vault_save_manual_rule");
+    const savedScope = (
+      saveCall?.args?.scopes as Array<{
+        include?: string[];
+        max_file_bytes?: number;
+        max_file_count?: number;
+      }>
+    )[0];
+    expect(savedScope.include).toEqual(["save,1.sav", "slot_2.dat"]);
+    expect(savedScope.max_file_bytes).toBe(123456);
+    expect(savedScope.max_file_count).toBe(77);
+
+    // 2. CoverPickerDialog 关闭时自动取消仍处于待命状态的快捷键截屏
+    await wrapper.find('[data-testid="hero-cover-edit-btn"]').trigger("click");
+    await flushPromises();
+    const coverDialog = document.body.querySelector('[data-testid="cover-picker-dialog"]')!;
+    coverDialog.querySelector<HTMLButtonElement>('[data-testid="arm-hotkey-capture-btn"]')!.click();
+    await flushPromises();
+    expect(useLibraryStore(pinia).armedCapture).not.toBeNull();
+
+    coverDialog.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click();
+    await flushPromises();
+    expect(useLibraryStore(pinia).armedCapture).toBeNull();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "library_discard_cover_capture")).toBe(true);
+
+    // 3. BranchTimelineTab 点击 conflict/* 冲突分支胶囊直接打开冲突裁决，绝不切到冲突分支
+    useLibraryStore(pinia).selectGame("elden_ring");
+    await flushPromises();
+    const conflictPill = wrapper.find('[data-testid="branch-pill-conflict/main-from-deck"]');
+    expect(conflictPill.exists()).toBe(true);
+    await conflictPill.trigger("click");
+    await flushPromises();
+
+    expect(mockCtrl.invocations.some((i) => i.cmd === "vault_switch_branch")).toBe(false);
+    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_get_conflict_comparison")).toBe(true);
+    expect(document.body.querySelector('[data-testid="conflict-resolve-dialog"]')).toBeTruthy();
+    wrapper.unmount();
+  });
 });

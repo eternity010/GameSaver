@@ -28,14 +28,28 @@ const toast = useToastStore();
 const scrubbing = ref(false);
 const lastScrub = ref<VerifyAndGcResult | null>(null);
 const managedRootInput = ref("");
+const cooldownSecInput = ref("60");
+const keepVersionsInput = ref("20");
+const keepAutosavesInput = ref("10");
+const deviceNameInput = ref("");
 
 watch(
-  () => settingsStore.settings.managedLibraryRoot,
-  (val) => {
-    managedRootInput.value = val ?? "";
+  () => settingsStore.settings,
+  (s) => {
+    managedRootInput.value = s.managedLibraryRoot ?? "";
+    cooldownSecInput.value = String(s.hotSnapshotCooldownSec);
+    keepVersionsInput.value = String(s.retentionPolicy.keep_versions_per_branch);
+    keepAutosavesInput.value = String(s.retentionPolicy.keep_autosaves_per_game);
+    deviceNameInput.value = s.deviceName;
   },
-  { immediate: true },
+  { immediate: true, deep: true },
 );
+
+function parseBoundedInt(raw: string, fallback: number, min: number, max: number): number {
+  const n = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
 
 async function toggleHotSnapshot(val: boolean) {
   try {
@@ -100,11 +114,35 @@ async function pickManagedRoot() {
 }
 
 async function saveNumericPolicy() {
+  const cur = settingsStore.settings;
+  const hotSnapshotCooldownSec = parseBoundedInt(
+    cooldownSecInput.value,
+    cur.hotSnapshotCooldownSec,
+    15,
+    3600,
+  );
+  const keep_versions_per_branch = parseBoundedInt(
+    keepVersionsInput.value,
+    cur.retentionPolicy.keep_versions_per_branch,
+    1,
+    500,
+  );
+  const keep_autosaves_per_game = parseBoundedInt(
+    keepAutosavesInput.value,
+    cur.retentionPolicy.keep_autosaves_per_game,
+    1,
+    200,
+  );
+  const deviceName = deviceNameInput.value.trim() || cur.deviceName;
   try {
     await settingsStore.update({
-      hotSnapshotCooldownSec: settingsStore.settings.hotSnapshotCooldownSec,
-      retentionPolicy: { ...settingsStore.settings.retentionPolicy },
-      deviceName: settingsStore.settings.deviceName,
+      hotSnapshotCooldownSec,
+      retentionPolicy: {
+        ...cur.retentionPolicy,
+        keep_versions_per_branch,
+        keep_autosaves_per_game,
+      },
+      deviceName,
     });
     toast.push("设置已持久化保存", "success");
   } catch (err) {
@@ -215,7 +253,8 @@ async function runScrubAndGc() {
           <label class="space-y-1">
             <span class="text-slate-400">热备冷却时间 (秒)</span>
             <input
-              v-model.number="settingsStore.settings.hotSnapshotCooldownSec"
+              v-model="cooldownSecInput"
+              data-testid="input-cooldown-sec"
               type="number"
               min="15"
               class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-1.5 text-white"
@@ -224,7 +263,8 @@ async function runScrubAndGc() {
           <label class="space-y-1">
             <span class="text-slate-400">每分支保留正式快照数</span>
             <input
-              v-model.number="settingsStore.settings.retentionPolicy.keep_versions_per_branch"
+              v-model="keepVersionsInput"
+              data-testid="input-keep-versions"
               type="number"
               min="1"
               class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-1.5 text-white"
@@ -233,7 +273,8 @@ async function runScrubAndGc() {
           <label class="space-y-1">
             <span class="text-slate-400">单游戏保留热备数</span>
             <input
-              v-model.number="settingsStore.settings.retentionPolicy.keep_autosaves_per_game"
+              v-model="keepAutosavesInput"
+              data-testid="input-keep-autosaves"
               type="number"
               min="1"
               class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-1.5 text-white"
@@ -245,13 +286,15 @@ async function runScrubAndGc() {
           <label class="w-64 space-y-1">
             <span class="text-slate-400">本机设备名称（用于多机分支标记）</span>
             <input
-              v-model="settingsStore.settings.deviceName"
+              v-model="deviceNameInput"
+              data-testid="input-device-name"
               type="text"
               class="w-full rounded-lg border border-slate-700 bg-canvas px-3 py-1.5 text-white"
             />
           </label>
           <button
             type="button"
+            data-testid="save-numeric-policy-btn"
             class="rounded-lg bg-brand px-4 py-2 font-semibold text-white hover:bg-blue-500 cursor-pointer"
             @click="saveNumericPolicy"
           >

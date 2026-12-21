@@ -35,13 +35,12 @@ const imageUrl = ref("");
 const busy = ref(false);
 const capturing = ref(false);
 
-const isOpen = computed(() => Boolean(library.coverPickerGameId));
-
 const targetGame = computed(() =>
   library.coverPickerGameId
     ? library.games.find((g) => g.gameId === library.coverPickerGameId) ?? null
     : null,
 );
+const isOpen = computed(() => Boolean(library.coverPickerGameId && targetGame.value));
 
 const currentCover = computed(() =>
   targetGame.value ? library.coversByGameId[targetGame.value.gameId] ?? null : null,
@@ -63,6 +62,7 @@ const sourceLabel = computed(() => {
 
 function handleDialogOpenChange(v: boolean) {
   if (!v && !library.pendingCapturedCover) {
+    if (library.armedCapture) void library.discardCoverCapture();
     library.closeCoverPicker();
   }
 }
@@ -88,6 +88,9 @@ watch(
       window.addEventListener("paste", onWindowPaste);
     } else {
       window.removeEventListener("paste", onWindowPaste);
+      if (library.armedCapture && !library.pendingCapturedCover) {
+        void library.discardCoverCapture();
+      }
     }
   },
   { immediate: true },
@@ -95,6 +98,9 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener("paste", onWindowPaste);
+  if (library.armedCapture && !library.pendingCapturedCover) {
+    void library.discardCoverCapture();
+  }
 });
 
 async function runBusy(action: () => Promise<void>, errPrefix: string, errLevel: "error" | "warn" = "error") {

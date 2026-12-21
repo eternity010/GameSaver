@@ -11,7 +11,7 @@ import {
   Loader2,
   ShieldCheck,
 } from "lucide-vue-next";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import type { RemoteCatalogItemView } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
 import { useSyncStore } from "../../stores/sync";
@@ -27,42 +27,58 @@ const loadedOnce = ref(false);
 
 const remote = computed(() => sync.primaryRemote);
 
+watch(
+  () => remote.value?.remoteId,
+  () => {
+    loadedOnce.value = false;
+    bindingGameId.value = null;
+  },
+);
+
 async function handlePublish() {
-  if (!remote.value) return;
+  const target = remote.value;
+  if (!target) return;
   try {
-    const res = await sync.publishCatalog(remote.value.remoteId);
+    const res = await sync.publishCatalog(target.remoteId);
     toast.push(
-      `已将本机 ${res.publishedGames} 款游戏的目录与已识别存档规则上传至「${remote.value.name}」`,
+      `已将本机 ${res.publishedGames} 款游戏的目录与已识别存档规则上传至「${target.name}」`,
       "success",
       4500,
     );
-    await sync.loadRemoteCatalog(remote.value.remoteId);
-    loadedOnce.value = true;
+    if (remote.value?.remoteId === target.remoteId) {
+      await sync.loadRemoteCatalog(target.remoteId);
+      if (remote.value?.remoteId === target.remoteId) loadedOnce.value = true;
+    }
   } catch (err) {
     toast.push(`上传平台目录失败：${extractErrorMessage(err)}`, "error", 5000);
   }
 }
 
 async function handleLoad() {
-  if (!remote.value) return;
+  const target = remote.value;
+  if (!target) return;
   try {
-    const list = await sync.loadRemoteCatalog(remote.value.remoteId);
+    const list = await sync.loadRemoteCatalog(target.remoteId);
+    if (remote.value?.remoteId !== target.remoteId) return;
     loadedOnce.value = true;
     if (!list.length) {
       toast.push("云端尚无跨机游戏目录，可在主力机先点击「上传本机目录与规则」", "info");
     } else {
-      toast.push(`已从「${remote.value.name}」读取 ${list.length} 款云端游戏与规则`, "success");
+      toast.push(`已从「${target.name}」读取 ${list.length} 款云端游戏与规则`, "success");
     }
   } catch (err) {
-    toast.push(`拉取云端目录失败：${extractErrorMessage(err)}`, "error", 5000);
+    if (remote.value?.remoteId === target.remoteId) {
+      toast.push(`拉取云端目录失败：${extractErrorMessage(err)}`, "error", 5000);
+    }
   }
 }
 
 async function bindWithTarget(item: RemoteCatalogItemView, localTargetPath: string | null) {
-  if (!remote.value) return;
+  const target = remote.value;
+  if (!target) return;
   bindingGameId.value = item.gameId;
   try {
-    const rep = await sync.bindRemoteGame(remote.value.remoteId, item.gameId, {
+    const rep = await sync.bindRemoteGame(target.remoteId, item.gameId, {
       localTargetPath,
       applyRule: true,
       restoreSaves: true,

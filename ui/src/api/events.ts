@@ -96,6 +96,7 @@ export interface AppEventPayloads {
     captureId: string;
     gameId: string;
     message: string;
+    stillArmed?: boolean;
   };
 }
 

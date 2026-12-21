@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import {
   syncBindRemoteGame,
   syncDeleteRemote,
@@ -132,6 +132,14 @@ export const useSyncStore = defineStore("sync", () => {
   const remoteCatalog = ref<RemoteCatalogItemView[]>([]);
   const catalogLoading = ref(false);
   const catalogPublishing = ref(false);
+  let catalogGeneration = 0;
+  let conflictLoadGen = 0;
+
+  watch(selectedRemoteId, () => {
+    catalogGeneration += 1;
+    remoteCatalog.value = [];
+    catalogLoading.value = false;
+  });
 
   const primaryRemote = computed(
     () =>
@@ -275,13 +283,24 @@ export const useSyncStore = defineStore("sync", () => {
   }
 
   async function openConflict(target: ConflictModalTarget) {
+    const gen = ++conflictLoadGen;
     conflictTarget.value = target;
-    conflictComparison.value = await syncGetConflictComparison(
-      target.remoteId,
-      target.gameId,
-      target.localBranch,
-      target.conflictBranch,
-    );
+    conflictComparison.value = null;
+    try {
+      const comparison = await syncGetConflictComparison(
+        target.remoteId,
+        target.gameId,
+        target.localBranch,
+        target.conflictBranch,
+      );
+      if (gen !== conflictLoadGen) return;
+      conflictComparison.value = comparison;
+    } catch (err) {
+      if (gen === conflictLoadGen) {
+        conflictTarget.value = null;
+      }
+      throw err;
+    }
   }
 
   async function resolveActiveConflict(choice: ConflictResolutionChoice) {
@@ -309,13 +328,17 @@ export const useSyncStore = defineStore("sync", () => {
   }
 
   async function loadRemoteCatalog(remoteId: string) {
+    const gen = ++catalogGeneration;
     catalogLoading.value = true;
     try {
       const list = await syncListRemoteCatalog(remoteId);
+      if (gen !== catalogGeneration) return remoteCatalog.value;
       remoteCatalog.value = list;
       return list;
     } finally {
-      catalogLoading.value = false;
+      if (gen === catalogGeneration) {
+        catalogLoading.value = false;
+      }
     }
   }
 

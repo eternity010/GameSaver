@@ -9,26 +9,18 @@ import {
   AlertDialogRoot,
   AlertDialogTitle,
 } from "reka-ui";
-import {
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  FileDiff,
-  GitBranch,
-  History,
-  Pin,
-  Plus,
-  RotateCcw,
-} from "lucide-vue-next";
+import { CheckCircle2, ChevronDown, ChevronRight, FileDiff, GitBranch, History, Pin, Plus, RotateCcw } from "lucide-vue-next";
 import { computed, ref } from "vue";
 import type { SnapshotSummary } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
+import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes, formatUnixTime } from "../../utils/format";
 import BranchSyncBar from "./BranchSyncBar.vue";
 
 const library = useLibraryStore();
+const sync = useSyncStore();
 const vault = useVaultStore();
 const toast = useToastStore();
 
@@ -145,6 +137,23 @@ const syncedRemoteTips = computed(() => {
   return map;
 });
 
+async function openConflictBranch(branchName: string) {
+  if (!vault.game) return;
+  const localBranch = vault.game.active_branch.startsWith("conflict/")
+    ? (vault.branches.find((b) => !b.is_conflict)?.branch_name ?? "main")
+    : vault.game.active_branch;
+  try {
+    await sync.openConflict({
+      remoteId: sync.primaryRemote?.remoteId ?? "default",
+      gameId: vault.game.game_id,
+      localBranch,
+      conflictBranch: branchName,
+    });
+  } catch (err) {
+    toast.push(`加载冲突对比失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
 async function handleDiff(snap: SnapshotSummary) {
   if (!snap.parent_id) {
     toast.push("该快照为首个基线版本，无父节点可对比", "info");
@@ -189,7 +198,7 @@ async function handleDiff(snap: SnapshotSummary) {
                 ? 'border border-danger/50 bg-danger/15 text-rose-200 hover:bg-danger/25'
                 : 'border border-slate-700 bg-canvas text-slate-300 hover:bg-elevated',
           ]"
-          @click="!b.is_active && requestConfirm({ kind: 'switch_branch', branchName: b.branch_name })"
+          @click="b.is_conflict ? openConflictBranch(b.branch_name) : !b.is_active && requestConfirm({ kind: 'switch_branch', branchName: b.branch_name })"
         >
           {{ b.branch_name }}<span v-if="b.is_conflict" class="ml-1 text-[10px] text-rose-300">(冲突)</span>
         </button>

@@ -48,6 +48,13 @@ export const useLibraryStore = defineStore("library", () => {
     gameId: string;
     frame: CapturedScreenFrame;
   } | null>(null);
+  let gamesLoadGen = 0;
+  const coverLoadGenByGame: Record<string, number> = {};
+
+  function setCachedCover(gameId: string, view: CoverAssetView | null) {
+    coverLoadGenByGame[gameId] = (coverLoadGenByGame[gameId] ?? 0) + 1;
+    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+  }
 
   const attentionCount = computed(
     () =>
@@ -78,12 +85,17 @@ export const useLibraryStore = defineStore("library", () => {
 
   async function loadCover(gameId: string, force = false) {
     if (!force && gameId in coversByGameId.value) return coversByGameId.value[gameId];
+    const gen = (coverLoadGenByGame[gameId] ?? 0) + 1;
+    coverLoadGenByGame[gameId] = gen;
     try {
       const cover = await libraryGetCover(gameId);
+      if (coverLoadGenByGame[gameId] !== gen) return coversByGameId.value[gameId] ?? null;
       coversByGameId.value = { ...coversByGameId.value, [gameId]: cover };
       return cover;
     } catch {
-      coversByGameId.value = { ...coversByGameId.value, [gameId]: null };
+      if (coverLoadGenByGame[gameId] === gen) {
+        coversByGameId.value = { ...coversByGameId.value, [gameId]: null };
+      }
       return null;
     }
   }
@@ -98,25 +110,25 @@ export const useLibraryStore = defineStore("library", () => {
 
   async function setCoverFile(gameId: string, filePath: string) {
     const view = await librarySetCoverFile(gameId, filePath);
-    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    setCachedCover(gameId, view);
     return view;
   }
 
   async function setCoverUrl(gameId: string, imageUrl: string) {
     const view = await librarySetCoverUrl(gameId, imageUrl);
-    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    setCachedCover(gameId, view);
     return view;
   }
 
   async function setCoverClipboard(gameId: string) {
     const view = await librarySetCoverClipboard(gameId);
-    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    setCachedCover(gameId, view);
     return view;
   }
 
   async function setCoverDataUrl(gameId: string, dataUrl: string) {
     const view = await librarySetCoverDataUrl(gameId, dataUrl);
-    coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
+    setCachedCover(gameId, view);
     return view;
   }
 
@@ -170,7 +182,8 @@ export const useLibraryStore = defineStore("library", () => {
     };
   }
 
-  function handleCoverCaptureFailed(payload: { captureId: string }) {
+  function handleCoverCaptureFailed(payload: { captureId: string; stillArmed?: boolean }) {
+    if (payload.stillArmed) return;
     if (armedCapture.value?.captureId === payload.captureId) {
       armedCapture.value = null;
     }
@@ -178,14 +191,17 @@ export const useLibraryStore = defineStore("library", () => {
 
   async function clearCover(gameId: string) {
     const fallback = await libraryClearCover(gameId);
-    coversByGameId.value = { ...coversByGameId.value, [gameId]: fallback };
+    setCachedCover(gameId, fallback);
     return fallback;
   }
 
   async function loadGames() {
+    const gen = ++gamesLoadGen;
     loading.value = true;
     try {
-      games.value = await libraryListGames();
+      const list = await libraryListGames();
+      if (gen !== gamesLoadGen) return;
+      games.value = list;
       if (selectedGameId.value && !games.value.some((g) => g.gameId === selectedGameId.value)) {
         selectedGameId.value = null;
       }
@@ -195,7 +211,9 @@ export const useLibraryStore = defineStore("library", () => {
         }
       }
     } finally {
-      loading.value = false;
+      if (gen === gamesLoadGen) {
+        loading.value = false;
+      }
     }
   }
 

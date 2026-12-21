@@ -74,10 +74,11 @@ watch(
 
 async function handleRenameGame() {
   if (!vault.game || !newDisplayName.value.trim()) return;
+  const gameId = vault.game.game_id;
   savingName.value = true;
   try {
-    await library.renameGame(vault.game.game_id, newDisplayName.value.trim());
-    await vault.loadWorkbench(vault.game.game_id);
+    await library.renameGame(gameId, newDisplayName.value.trim());
+    if (vault.loadedGameId === gameId) await vault.loadWorkbench(gameId);
     toast.push("游戏显示名称已更新（Game ID 与所有快照不受影响）", "success");
   } catch (err) {
     toast.push(`重命名失败：${extractErrorMessage(err)}`, "error");
@@ -88,10 +89,11 @@ async function handleRenameGame() {
 
 async function handleRebindRoot() {
   if (!vault.game || !newInstallRoot.value.trim()) return;
+  const gameId = vault.game.game_id;
   savingRoot.value = true;
   try {
-    await library.rebindInstallRoot(vault.game.game_id, newInstallRoot.value.trim());
-    await vault.loadWorkbench(vault.game.game_id);
+    await library.rebindInstallRoot(gameId, newInstallRoot.value.trim());
+    if (vault.loadedGameId === gameId) await vault.loadWorkbench(gameId);
     toast.push("安装目录已重新绑定（历史快照与分支完全保留）", "success");
   } catch (err) {
     toast.push(`重绑失败：${extractErrorMessage(err)}`, "error");
@@ -107,10 +109,11 @@ async function handleMigrateToManaged() {
     library.setView("settings");
     return;
   }
+  const gameId = vault.game.game_id;
   migrating.value = true;
   try {
-    const updated = await library.migrateToManaged(vault.game.game_id);
-    await vault.loadWorkbench(vault.game.game_id);
+    const updated = await library.migrateToManaged(gameId);
+    if (vault.loadedGameId === gameId) await vault.loadWorkbench(gameId);
     toast.push(`已复制本体至统一托管库：${updated.install_root}（原目录已保留）`, "success");
   } catch (err) {
     toast.push(`复制到统一托管库失败：${extractErrorMessage(err)}`, "error");
@@ -121,11 +124,12 @@ async function handleMigrateToManaged() {
 
 async function handleUninstallManaged() {
   if (!vault.game) return;
+  const gameId = vault.game.game_id;
   uninstalling.value = true;
   try {
-    const rep = await library.uninstallManagedBody(vault.game.game_id);
+    const rep = await library.uninstallManagedBody(gameId);
     uninstallConfirmOpen.value = false;
-    await vault.loadWorkbench(vault.game.game_id);
+    if (vault.loadedGameId === gameId) await vault.loadWorkbench(gameId);
     const snapHint = rep.safetySnapshotId ? "，并已先留存卸载前安全快照" : "";
     toast.push(`已卸载本地托管本体，释放 ${formatBytes(rep.reclaimedBytes)}${snapHint}`, "success");
   } catch (err) {
@@ -142,9 +146,11 @@ async function handleQuickPackageBody() {
     toast.push("请先在「云同步」配置并解锁远端存储", "warn");
     return;
   }
+  const gameId = vault.game.game_id;
+  const remoteId = remote.remoteId;
   packaging.value = true;
   try {
-    const manifest = await bodyExtPackageGame(remote.remoteId, vault.game.game_id);
+    const manifest = await bodyExtPackageGame(remoteId, gameId);
     toast.push(
       `纯净本体已上传至云端商店（${manifest.file_count} 文件，归档 ${formatBytes(manifest.archive_bytes)}，已自动排除存档）`,
       "success",

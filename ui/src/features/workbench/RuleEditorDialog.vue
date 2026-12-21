@@ -24,13 +24,17 @@ interface FileScopeDraft {
   policy: FileScopePolicy;
   includeText: string;
   excludeText: string;
+  maxFileBytes?: number;
+  maxFileCount?: number;
 }
 
 interface RegistryScopeDraft {
   kind: "registry";
   id: string;
   root: string;
+  includeValues?: string[];
   excludeValuesText: string;
+  excludeSubkeys?: string[];
 }
 
 type ScopeDraft = FileScopeDraft | RegistryScopeDraft;
@@ -81,7 +85,7 @@ function makeEmptyRegistryDraft(id?: string): RegistryScopeDraft {
 
 function parseLines(text: string): string[] {
   return text
-    .split(/\r?\n|,/)
+    .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -101,12 +105,16 @@ watch(
               policy: s.policy,
               includeText: (s.include ?? []).join("\n"),
               excludeText: (s.exclude ?? []).join("\n"),
+              maxFileBytes: s.max_file_bytes,
+              maxFileCount: s.max_file_count,
             }
           : {
               kind: "registry",
               id: s.id,
               root: s.root,
+              includeValues: s.include_values ? [...s.include_values] : undefined,
               excludeValuesText: (s.exclude_values ?? []).join("\n"),
+              excludeSubkeys: s.exclude_subkeys ? [...s.exclude_subkeys] : undefined,
             },
       );
     } else {
@@ -171,6 +179,7 @@ async function handleSave() {
     return;
   }
 
+  const gameId = vault.game.game_id;
   const scopes: ScopeRule[] = drafts.value.map((d) =>
     d.kind === "file"
       ? {
@@ -180,20 +189,22 @@ async function handleSave() {
           policy: d.policy,
           include: parseLines(d.includeText),
           exclude: parseLines(d.excludeText),
+          ...(d.maxFileBytes !== undefined ? { max_file_bytes: d.maxFileBytes } : {}),
+          ...(d.maxFileCount !== undefined ? { max_file_count: d.maxFileCount } : {}),
         }
       : {
           kind: "registry",
           id: d.id,
           root: d.root.trim(),
-          include_values: [],
+          include_values: d.includeValues ?? [],
           exclude_values: parseLines(d.excludeValuesText),
-          exclude_subkeys: [],
+          exclude_subkeys: d.excludeSubkeys ?? [],
         },
   );
 
   saving.value = true;
   try {
-    const saved = await vault.saveManualRule(vault.game.game_id, scopes);
+    const saved = await vault.saveManualRule(gameId, scopes);
     await library.loadGames();
     toast.push(`已启用手动存档规则（共 ${saved.scopes.length} 条作用域，路径已自动标准化）`, "success", 4500);
   } catch (err) {

@@ -125,4 +125,40 @@ describe("Settings: Optional Extensions & System Policies", () => {
     );
     wrapper.unmount();
   });
+
+  it("keeps numeric drafts isolated from store so clearing an input does not corrupt switch updates, and clamps out-of-range values on save", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).setView("settings");
+    await flushPromises();
+
+    // 1. 清空冷却时间输入框后切换无关开关，绝不可把空字符串/NaN 传给后端
+    const cooldownInput = wrapper.find('[data-testid="input-cooldown-sec"]');
+    await cooldownInput.setValue("");
+    await wrapper.find('[data-testid="switch-auto-sync-on-exit"]').trigger("click");
+    await flushPromises();
+
+    const afterSwitch = mockCtrl.invocations
+      .filter((i) => i.cmd === "settings_update")
+      .pop()?.args?.settings as { hotSnapshotCooldownSec?: unknown; autoSyncOnExit?: boolean };
+    expect(typeof afterSwitch?.hotSnapshotCooldownSec).toBe("number");
+    expect(afterSwitch?.hotSnapshotCooldownSec).toBe(60);
+    expect(afterSwitch?.autoSyncOnExit).toBe(false);
+
+    // 2. 输入越界值 3 后点击保存策略，应安全钳位至下限 15
+    await cooldownInput.setValue("3");
+    await wrapper.find('[data-testid="save-numeric-policy-btn"]').trigger("click");
+    await flushPromises();
+
+    const afterSave = mockCtrl.invocations
+      .filter((i) => i.cmd === "settings_update")
+      .pop()?.args?.settings as { hotSnapshotCooldownSec?: number };
+    expect(afterSave?.hotSnapshotCooldownSec).toBe(15);
+    wrapper.unmount();
+  });
 });

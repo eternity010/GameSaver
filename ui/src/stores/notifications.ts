@@ -58,6 +58,25 @@ function isRecoverableStatus(status: TaskStatus): boolean {
   return status === "error" || status === "cancelled" || status === "interrupted";
 }
 
+function isResumableBodyTask(task: Pick<TaskProgressItem, "kind">): boolean {
+  return task.kind === "body_upload" || task.kind === "body_install";
+}
+
+function isRecoverableTask(
+  task: Pick<TaskProgressItem, "kind" | "status" | "stagingBytes">,
+): boolean {
+  return task.stagingBytes > 0 || (isResumableBodyTask(task) && isRecoverableStatus(task.status));
+}
+
+function sortAndCapTasks(list: TaskProgressItem[]): TaskProgressItem[] {
+  const sorted = [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+  if (sorted.length <= MAX_TASKS) return sorted;
+  const pinned = sorted.filter((t) => t.status === "running" || isRecoverableTask(t));
+  const rest = sorted.filter((t) => !(t.status === "running" || isRecoverableTask(t)));
+  const keepRest = Math.max(0, MAX_TASKS - pinned.length);
+  return [...pinned, ...rest.slice(0, keepRest)].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
 function viewToTaskItem(v: BodyTransferRecordView): TaskProgressItem {
   return {
     transferId: v.transferId,
@@ -98,9 +117,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
 
   const runningTasks = computed(() => tasks.value.filter((t) => t.status === "running"));
   const primaryRunningTask = computed(() => runningTasks.value[0] ?? null);
-  const recoverableTasks = computed(() =>
-    tasks.value.filter((t) => isRecoverableStatus(t.status) || t.stagingBytes > 0),
-  );
+  const recoverableTasks = computed(() => tasks.value.filter((t) => isRecoverableTask(t)));
   const unreadCount = computed(() => history.value.filter((n) => !n.read).length);
 
   function activeTaskForGame(gameId: string, kind?: TaskKind): TaskProgressItem | null {
@@ -116,10 +133,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
     if (running) return running;
     return (
       tasks.value.find(
-        (t) =>
-          t.gameId === gameId &&
-          (!kind || t.kind === kind) &&
-          (isRecoverableStatus(t.status) || t.stagingBytes > 0),
+        (t) => t.gameId === gameId && (!kind || t.kind === kind) && isRecoverableTask(t),
       ) ?? null
     );
   }
@@ -131,11 +145,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
   function latestVisibleTaskByKind(kind: TaskKind): TaskProgressItem | null {
     const running = activeTaskByKind(kind);
     if (running) return running;
-    return (
-      tasks.value.find(
-        (t) => t.kind === kind && (isRecoverableStatus(t.status) || t.stagingBytes > 0),
-      ) ?? null
-    );
+    return tasks.value.find((t) => t.kind === kind && isRecoverableTask(t)) ?? null;
   }
 
   function upsertTask(next: TaskProgressItem) {
@@ -143,9 +153,9 @@ export const useNotificationsStore = defineStore("notifications", () => {
     if (idx >= 0) {
       const updated = [...tasks.value];
       updated[idx] = next;
-      tasks.value = updated;
+      tasks.value = sortAndCapTasks(updated);
     } else {
-      tasks.value = [next, ...tasks.value].slice(0, MAX_TASKS);
+      tasks.value = sortAndCapTasks([next, ...tasks.value]);
     }
   }
 
@@ -198,9 +208,14 @@ export const useNotificationsStore = defineStore("notifications", () => {
 
   async function hydrateBodyTransfers() {
     const records = await bodyExtListTransfers();
-    for (const rec of records) {
-      upsertTask(viewToTaskItem(rec));
+    const merged = new Map<string, TaskProgressItem>();
+    for (const existing of tasks.value) {
+      merged.set(existing.transferId, existing);
     }
+    for (const rec of records) {
+      merged.set(rec.transferId, viewToTaskItem(rec));
+    }
+    tasks.value = sortAndCapTasks(Array.from(merged.values()));
   }
 
   async function cancelTransfer(transferId: string): Promise<BodyTransferRecordView> {
@@ -298,7 +313,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
   }
 
   function clearFinishedTasks() {
-    tasks.value = tasks.value.filter((t) => t.status === "running" || t.stagingBytes > 0);
+    tasks.value = tasks.value.filter((t) => t.status === "running" || isRecoverableTask(t));
   }
 
   return {

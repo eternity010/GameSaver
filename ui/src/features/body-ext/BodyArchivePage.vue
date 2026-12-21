@@ -35,6 +35,7 @@ const searchQuery = ref("");
 const uploadGameId = ref("");
 const activeCardId = ref<string | null>(null);
 const detailOpen = ref(false);
+let storeLoadGen = 0;
 
 const activeCard = computed(
   () => cards.value.find((c) => c.gameId === activeCardId.value) ?? null,
@@ -63,22 +64,31 @@ const uploadableGames = computed(() => {
 });
 
 async function refreshStore() {
+  const gen = ++storeLoadGen;
   const remote = sync.primaryRemote;
   if (!remote) {
     cards.value = [];
+    loading.value = false;
     return;
   }
+  const remoteId = remote.remoteId;
   loading.value = true;
   try {
-    cards.value = await bodyExtListStore(remote.remoteId);
+    const nextCards = await bodyExtListStore(remoteId);
+    if (gen !== storeLoadGen) return;
+    cards.value = nextCards;
     if (activeCardId.value && !cards.value.some((c) => c.gameId === activeCardId.value)) {
       detailOpen.value = false;
       activeCardId.value = null;
     }
   } catch (err) {
-    toast.push(`加载云端本体商店失败：${extractErrorMessage(err)}`, "error");
+    if (gen === storeLoadGen) {
+      toast.push(`加载云端本体商店失败：${extractErrorMessage(err)}`, "error");
+    }
   } finally {
-    loading.value = false;
+    if (gen === storeLoadGen) {
+      loading.value = false;
+    }
   }
 }
 

@@ -9,16 +9,7 @@ import {
   DialogRoot,
   DialogTitle,
 } from "reka-ui";
-import {
-  CheckCircle2,
-  Download,
-  FolderOpen,
-  HardDrive,
-  Loader2,
-  Package,
-  Trash2,
-  X,
-} from "lucide-vue-next";
+import { CheckCircle2, Download, FolderOpen, HardDrive, Loader2, Package, Trash2, X } from "lucide-vue-next";
 import { computed, ref, watch } from "vue";
 import { bodyExtDeleteVersion, bodyExtInstall } from "../../api/commands";
 import type { StoreBodyCardView } from "../../api/types";
@@ -61,15 +52,24 @@ const isInstalling = computed(
 );
 
 watch(
-  () => [props.card, props.open] as const,
-  ([card, isOpen]) => {
-    if (isOpen && card) {
-      selectedVersionId.value = card.latestVersionId || card.versions[0]?.version_id || "";
+  [() => props.card?.gameId ?? null, () => props.open] as const,
+  ([gameId, isOpen]) => {
+    if (isOpen && gameId && props.card) {
+      selectedVersionId.value = props.card.latestVersionId || props.card.versions[0]?.version_id || "";
       customTargetDir.value = "";
       confirmDeleteVersionId.value = null;
     }
   },
   { immediate: true },
+);
+watch(
+  () => props.card?.versions,
+  (versions) => {
+    if (!versions?.length) { selectedVersionId.value = ""; return; }
+    if (!versions.some((v) => v.version_id === selectedVersionId.value)) {
+      selectedVersionId.value = props.card?.latestVersionId || versions[0].version_id;
+    }
+  },
 );
 
 const selectedVersion = computed(
@@ -92,14 +92,8 @@ const defaultTargetPreview = computed(() => {
 
 async function pickCustomTarget() {
   try {
-    const picked = await openDialog({
-      directory: true,
-      multiple: false,
-      title: "选择自定义安装目标目录",
-    });
-    if (typeof picked === "string" && picked) {
-      customTargetDir.value = picked;
-    }
+    const picked = await openDialog({ directory: true, multiple: false, title: "选择自定义安装目标目录" });
+    if (typeof picked === "string" && picked) customTargetDir.value = picked;
   } catch (err) {
     toast.push(`打开目录选择器失败：${extractErrorMessage(err)}`, "error");
   }
@@ -107,6 +101,9 @@ async function pickCustomTarget() {
 
 async function handleInstall() {
   if (!props.card || !selectedVersionId.value) return;
+  const gameId = props.card.gameId;
+  const remoteId = props.remoteId;
+  const versionId = selectedVersionId.value;
   const override = customTargetDir.value.trim() || null;
   if (!override && !settings.settings.managedLibraryRoot?.trim() && !props.card.localInstallRoot) {
     toast.push("请先在「设置」中配置统一单机游戏库根目录，或在此指定安装目标目录", "warn");
@@ -114,23 +111,15 @@ async function handleInstall() {
   }
   installing.value = true;
   try {
-    const res = await bodyExtInstall(
-      props.remoteId,
-      props.card.gameId,
-      selectedVersionId.value,
-      override,
-    );
+    const res = await bodyExtInstall(remoteId, gameId, versionId, override);
     await library.loadGames();
-    void library.loadCover(props.card.gameId, true);
+    void library.loadCover(gameId, true);
     const extras: string[] = [];
     if (res.ruleImported) extras.push("已自动同步存档规则");
     if (res.savesRestored) extras.push("已恢复云端最新存档");
     if (res.safetySnapshotId) extras.push("已先留存替换前安全快照");
     const suffix = extras.length ? `（${extras.join("、")}）` : "";
-    toast.push(
-      `已校验并安装 ${res.install.extracted_files} 个本体文件至 ${res.install.install_dir}${suffix}`,
-      "success",
-    );
+    toast.push(`已校验并安装 ${res.install.extracted_files} 个本体文件至 ${res.install.install_dir}${suffix}`, "success");
     emit("installed");
     emit("update:open", false);
   } catch (err) {
@@ -150,10 +139,11 @@ async function handleCancelInstall(transferId: string) {
 }
 
 async function handleRetryInstall(transferId: string) {
+  const gameId = props.card?.gameId ?? null;
   try {
     const res = await notifications.retryTransfer(transferId);
     await library.loadGames();
-    if (props.card) void library.loadCover(props.card.gameId, true);
+    if (gameId) void library.loadCover(gameId, true);
     toast.push(`${res.gameName}：${res.stage}`, "success");
     emit("installed");
     emit("update:open", false);
@@ -177,9 +167,11 @@ async function handleDeleteVersion(versionId: string) {
     confirmDeleteVersionId.value = versionId;
     return;
   }
+  const gameId = props.card.gameId;
+  const remoteId = props.remoteId;
   deletingVersionId.value = versionId;
   try {
-    await bodyExtDeleteVersion(props.remoteId, props.card.gameId, versionId);
+    await bodyExtDeleteVersion(remoteId, gameId, versionId);
     toast.push(`已删除云端本体版本 ${versionId}`, "info");
     confirmDeleteVersionId.value = null;
     emit("deleted");
@@ -192,7 +184,7 @@ async function handleDeleteVersion(versionId: string) {
 </script>
 
 <template>
-  <DialogRoot :open="open" @update:open="emit('update:open', $event)">
+  <DialogRoot :open="open && Boolean(card)" @update:open="emit('update:open', $event)">
     <DialogPortal>
       <DialogOverlay class="fixed inset-0 z-40 bg-black/75 backdrop-blur-xs" />
       <DialogContent

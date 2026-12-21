@@ -95,7 +95,12 @@ async function probeDroppedPaths(paths: string[]) {
 watch(
   () => [library.scanDialogOpen, library.pendingDroppedPaths.length] as const,
   ([isOpen, count]) => {
-    if (isOpen && count > 0) {
+    if (!isOpen) {
+      items.value = [];
+      selectedKeys.value = new Set();
+      return;
+    }
+    if (count > 0) {
       const paths = library.consumeDroppedPaths();
       void probeDroppedPaths(paths);
     }
@@ -206,6 +211,7 @@ async function submitRegister() {
     );
     library.scanDialogOpen = false;
     items.value = [];
+    selectedKeys.value = new Set();
   } catch (err) {
     toast.push(`注册失败：${extractErrorMessage(err)}`, "error");
   } finally {
