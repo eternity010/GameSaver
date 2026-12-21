@@ -3,6 +3,7 @@ import type {
   ActiveSessionView,
   AppSettings,
   BaiduOAuthToken,
+  CapturedScreenFrame,
   ConflictComparisonView,
   ConflictResolutionChoice,
   ConflictResolutionResult,
@@ -63,8 +64,12 @@ export const librarySetCoverUrl = (gameId: string, imageUrl: string) =>
   invoke<CoverAssetView>("library_set_cover_url", { gameId, imageUrl });
 export const librarySetCoverClipboard = (gameId: string) =>
   invoke<CoverAssetView>("library_set_cover_clipboard", { gameId });
-export const libraryCaptureCoverSnip = (gameId: string) =>
-  invoke<CoverAssetView>("library_capture_cover_snip", { gameId });
+export const librarySetCoverDataUrl = (gameId: string, dataUrl: string) =>
+  invoke<CoverAssetView>("library_set_cover_data_url", { gameId, dataUrl });
+export const libraryCaptureScreenFrame = (delayMs?: number) =>
+  invoke<CapturedScreenFrame>("library_capture_screen_frame", {
+    delayMs: delayMs ?? null,
+  });
 export const libraryClearCover = (gameId: string) =>
   invoke<CoverAssetView | null>("library_clear_cover", { gameId });
 

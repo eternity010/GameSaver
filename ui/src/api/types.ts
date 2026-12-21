@@ -78,6 +78,12 @@ export interface CoverAssetView {
   source: "custom" | "steam_cache" | "game_dir";
 }
 
+export interface CapturedScreenFrame {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
 export interface GameRecord {
   game_id: string;
   display_name: string;

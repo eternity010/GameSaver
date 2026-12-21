@@ -1,12 +1,22 @@
-use crate::commands::covers::{save_cover_bytes_inner, CoverAssetView};
+use crate::commands::covers::{encode_base64, save_cover_bytes_inner, CoverAssetView};
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
-const MAX_SNIP_WAIT_SECS: u64 = 45;
 const MAX_COVER_WIDTH: u32 = 1600;
+const MAX_CAPTURE_PREVIEW_WIDTH: u32 = 1920;
 const MAX_DIB_DIMENSION: u32 = 8192;
+const MAX_DELAY_MS: u64 = 10_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedScreenFrame {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// 将 Windows 剪贴板 `CF_DIB` / `CF_DIBV5` 原始位图数据转换为标准 PNG 字节流：
 /// - 完整支持 24bpp (`BI_RGB`) 与 32bpp (`BI_RGB` / `BI_BITFIELDS`)，兼容自底向上与自顶向下扫描行；
@@ -37,17 +47,15 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, AppErrorPayload> {
     }
     if !matches!(bit_count, 24 | 32) {
         return Err(AppErrorPayload::validation(format!(
-            "暂不支持 {bit_count} 位剪贴板位图，请改用 PNG/JPG 或系统截屏"
+            "暂不支持 {bit_count} 位剪贴板位图，请改用 PNG/JPG 或内置截屏"
         )));
     }
-    // 0 = BI_RGB, 3 = BI_BITFIELDS
     if compression != 0 && !(compression == 3 && bit_count == 32) {
         return Err(AppErrorPayload::validation(
-            "不支持的剪贴板位图压缩格式，请使用系统截屏工具重试",
+            "不支持的剪贴板位图压缩格式，请使用内置截屏重试",
         ));
     }
 
-    // BI_BITFIELDS 在 40 字节 BITMAPINFOHEADER 后额外紧跟 12 字节 RGB 掩码；V4/V5 头已内置掩码
     let extra_masks = if compression == 3 && header_size == 40 {
         12usize
     } else {
@@ -65,7 +73,6 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, AppErrorPayload> {
         return Err(AppErrorPayload::validation("剪贴板位图像素数据截断"));
     }
 
-    // 提取通道位移（处理 32bpp BI_BITFIELDS 非标准通道顺序）
     let (r_mask, g_mask, b_mask) = if compression == 3 && dib.len() >= 52 {
         let m_off = 40;
         let rm = u32::from_le_bytes(dib[m_off..m_off + 4].try_into().unwrap());
@@ -176,14 +183,192 @@ fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, AppErr
     Ok(out)
 }
 
+pub fn decode_data_url_image(data_url: &str) -> Result<Vec<u8>, AppErrorPayload> {
+    let trimmed = data_url.trim();
+    let Some((header, b64)) = trimmed.split_once(',') else {
+        return Err(AppErrorPayload::validation("无效的图片 Data URL"));
+    };
+    if !header.starts_with("data:image/") || !header.ends_with(";base64") {
+        return Err(AppErrorPayload::validation("仅支持 Base64 编码的图片数据"));
+    }
+    decode_base64(b64)
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, AppErrorPayload> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return Err(AppErrorPayload::validation("图片 Base64 数据长度无效"));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else if let Some(v) = decode_b64_char(b) {
+                vals[i] = v;
+            } else {
+                return Err(AppErrorPayload::validation("图片 Base64 包含非法字符"));
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_b64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// 纯 Win32 GDI 屏幕捕获（不调用外部截屏程序，不依赖剪贴板），捕获主窗口所在显示器的完整物理画面。
 #[cfg(windows)]
-fn clipboard_sequence_number() -> u32 {
-    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+fn capture_monitor_screen_png(anchor_hwnd: Option<isize>) -> Result<CapturedScreenFrame, AppErrorPayload> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+    };
+
+    unsafe {
+        let (left, top, width, height) = if let Some(raw_hwnd) = anchor_hwnd {
+            let hmon = MonitorFromWindow(raw_hwnd as HWND, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..std::mem::zeroed()
+            };
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut info) != 0 {
+                let r = info.rcMonitor;
+                (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            } else {
+                (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+            }
+        } else {
+            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        };
+
+        if width <= 0 || height <= 0 || width as u32 > MAX_DIB_DIMENSION || height as u32 > MAX_DIB_DIMENSION {
+            return Err(AppErrorPayload::internal("读取屏幕分辨率异常，无法截屏"));
+        }
+
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err(AppErrorPayload::internal("获取桌面绘图上下文失败"));
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err(AppErrorPayload::internal("创建内存绘图上下文失败"));
+        }
+        let hbitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        if hbitmap.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err(AppErrorPayload::internal("创建屏幕位图缓冲区失败"));
+        }
+
+        let old_obj = SelectObject(mem_dc, hbitmap);
+        let blt_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            screen_dc,
+            left,
+            top,
+            SRCCOPY | CAPTUREBLT,
+        ) != 0;
+
+        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut dib_ok = false;
+        if blt_ok {
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // 负高度：自顶向下扫描行
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+            let lines = GetDIBits(
+                mem_dc,
+                hbitmap,
+                0,
+                height as u32,
+                bgra.as_mut_ptr().cast(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            dib_ok = lines > 0;
+        }
+
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(hbitmap);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+        if !blt_ok || !dib_ok {
+            return Err(AppErrorPayload::internal("截取当前屏幕画面失败"));
+        }
+
+        let w = width as u32;
+        let h = height as u32;
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        for (px, dst) in bgra.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
+        }
+
+        let (out_w, out_h, out_rgb) = if w > MAX_CAPTURE_PREVIEW_WIDTH {
+            downscale_rgb(&rgb, w, h, MAX_CAPTURE_PREVIEW_WIDTH)
+        } else {
+            (w, h, rgb)
+        };
+        let png_bytes = encode_rgb_png(out_w, out_h, &out_rgb)?;
+        Ok(CapturedScreenFrame {
+            data_url: format!("data:image/png;base64,{}", encode_base64(&png_bytes)),
+            width: out_w,
+            height: out_h,
+        })
+    }
 }
 
 #[cfg(not(windows))]
-fn clipboard_sequence_number() -> u32 {
-    0
+fn capture_monitor_screen_png(_anchor_hwnd: Option<isize>) -> Result<CapturedScreenFrame, AppErrorPayload> {
+    Err(AppErrorPayload::validation("当前平台暂不支持内置截屏"))
 }
 
 #[cfg(windows)]
@@ -226,7 +411,6 @@ fn read_clipboard_image_bytes() -> Result<Vec<u8>, AppErrorPayload> {
     let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
     let cf_png = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
 
-    // 剪贴板可能短暂被截屏工具持有，重试最多 8 次
     let mut opened = false;
     for _ in 0..8 {
         if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
@@ -240,7 +424,6 @@ fn read_clipboard_image_bytes() -> Result<Vec<u8>, AppErrorPayload> {
     }
 
     let extracted: Result<Vec<u8>, AppErrorPayload> = (|| {
-        // 1. 优先读取原生 PNG 格式（Windows 截屏与浏览器复制常直接提供无损 PNG；若超大则走 DIB 路径自动等比缩放）
         if cf_png != 0 {
             if let Some(png_bytes) = read_clipboard_format_bytes(cf_png) {
                 if png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -250,7 +433,6 @@ fn read_clipboard_image_bytes() -> Result<Vec<u8>, AppErrorPayload> {
                 }
             }
         }
-        // 2. 读取 CF_DIBV5 / CF_DIB 位图并转为标准 PNG
         if let Some(dib5) = read_clipboard_format_bytes(CF_DIBV5) {
             if let Ok(png) = dib_to_png_bytes(&dib5) {
                 return Ok(png);
@@ -259,7 +441,6 @@ fn read_clipboard_image_bytes() -> Result<Vec<u8>, AppErrorPayload> {
         if let Some(dib) = read_clipboard_format_bytes(CF_DIB) {
             return dib_to_png_bytes(&dib);
         }
-        // 3. 兼容用户在资源管理器中直接 Ctrl+C 复制的图片文件 (CF_HDROP)
         unsafe {
             let hdrop = windows_sys::Win32::System::DataExchange::GetClipboardData(CF_HDROP);
             if !hdrop.is_null() {
@@ -283,9 +464,8 @@ fn read_clipboard_image_bytes() -> Result<Vec<u8>, AppErrorPayload> {
                 }
             }
         }
-
         Err(AppErrorPayload::validation(
-            "剪贴板中未找到图片（请先使用 Win+Shift+S 截屏或复制图片）",
+            "剪贴板中未找到图片，请先复制图片或使用内置截屏",
         ))
     })();
 
@@ -300,34 +480,46 @@ fn read_clipboard_image_bytes() -> Result<Vec<u8>, AppErrorPayload> {
     Err(AppErrorPayload::validation("当前平台暂不支持系统剪贴板截图读取"))
 }
 
-#[cfg(windows)]
-fn launch_windows_screenclip() -> Result<(), AppErrorPayload> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+/// 隐藏主窗口片刻 -> 原生 GDI 瞬间抓取桌面画面 -> 立刻恢复主窗口，由应用内交互式裁剪器自由框选封面
+#[tauri::command]
+pub async fn library_capture_screen_frame(
+    app: AppHandle,
+    delay_ms: Option<u64>,
+) -> Result<CapturedScreenFrame, AppErrorPayload> {
+    let main_win = app.get_webview_window("main");
+    let anchor_hwnd = main_win
+        .as_ref()
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize);
 
-    let op: Vec<u16> = "open\0".encode_utf16().collect();
-    let uri: Vec<u16> = "ms-screenclip:\0".encode_utf16().collect();
-    let ret = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            op.as_ptr(),
-            uri.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (ret as isize) <= 32 {
-        return Err(AppErrorPayload::internal(
-            "无法调起 Windows 系统截屏工具（ms-screenclip:），请手动按 Win+Shift+S 截屏后点击粘贴",
-        ));
+    let wait_ms = delay_ms.unwrap_or(240).clamp(200, MAX_DELAY_MS);
+    if let Some(win) = &main_win {
+        let _ = win.hide();
     }
-    Ok(())
+
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    let captured = tokio::task::spawn_blocking(move || capture_monitor_screen_png(anchor_hwnd))
+        .await
+        .map_err(|e| AppErrorPayload::internal(e.to_string()))?;
+
+    // 无论截屏成功与否，均无条件立即恢复并置前主窗口，绝不滞留后台
+    if let Some(win) = &main_win {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+
+    captured
 }
 
-#[cfg(not(windows))]
-fn launch_windows_screenclip() -> Result<(), AppErrorPayload> {
-    Err(AppErrorPayload::validation("当前平台暂不支持框选截屏"))
+#[tauri::command]
+pub fn library_set_cover_data_url(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    data_url: String,
+) -> Result<CoverAssetView, AppErrorPayload> {
+    let bytes = decode_data_url_image(&data_url)?;
+    save_cover_bytes_inner(&state, &game_id, &bytes)
 }
 
 #[tauri::command]
@@ -337,86 +529,6 @@ pub fn library_set_cover_clipboard(
 ) -> Result<CoverAssetView, AppErrorPayload> {
     let _ = state.vault.get_game(&game_id)?;
     let bytes = read_clipboard_image_bytes()?;
-    save_cover_bytes_inner(&state, &game_id, &bytes)
-}
-
-#[tauri::command]
-pub async fn library_capture_cover_snip(
-    app: AppHandle,
-    state: State<'_, DesktopAppState>,
-    game_id: String,
-) -> Result<CoverAssetView, AppErrorPayload> {
-    let _ = state.vault.get_game(&game_id)?;
-    let main_win = app.get_webview_window("main");
-
-    let initial_seq = clipboard_sequence_number();
-    let mut was_minimized = false;
-    if let Some(win) = &main_win {
-        if win.minimize().is_ok() {
-            was_minimized = true;
-        }
-    }
-
-    tokio::time::sleep(Duration::from_millis(240)).await;
-    if let Err(e) = launch_windows_screenclip() {
-        if was_minimized {
-            if let Some(win) = &main_win {
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
-        }
-        return Err(e);
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_SNIP_WAIT_SECS);
-    let started_at = tokio::time::Instant::now();
-    let mut captured_bytes: Option<Vec<u8>> = None;
-
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(160)).await;
-        let cur_seq = clipboard_sequence_number();
-        if cur_seq != initial_seq {
-            // 留一点时间让截图工具把所有格式刷新完
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            if let Ok(bytes) = tokio::task::spawn_blocking(read_clipboard_image_bytes)
-                .await
-                .map_err(|e| AppErrorPayload::internal(e.to_string()))?
-            {
-                captured_bytes = Some(bytes);
-                break;
-            }
-        }
-
-        // 若用户按 Esc 取消截屏并手动切回 GameSaver 主窗口，提前优雅收口不再干等超时
-        if was_minimized && started_at.elapsed() >= Duration::from_millis(1500) {
-            if let Some(win) = &main_win {
-                let restored = win.is_minimized().map(|m| !m).unwrap_or(false);
-                let focused = win.is_focused().unwrap_or(false);
-                if restored && focused {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    if clipboard_sequence_number() != initial_seq {
-                        if let Ok(Ok(bytes)) =
-                            tokio::task::spawn_blocking(read_clipboard_image_bytes).await
-                        {
-                            captured_bytes = Some(bytes);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    if was_minimized {
-        if let Some(win) = &main_win {
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-        }
-    }
-
-    let bytes = captured_bytes.ok_or_else(|| {
-        AppErrorPayload::validation("未捕获到新截图（如已按 Esc 取消，可重新点击框选截屏或直接粘贴）")
-    })?;
     save_cover_bytes_inner(&state, &game_id, &bytes)
 }
 
@@ -436,9 +548,9 @@ mod tests {
         for y in 0..height as usize {
             for x in 0..width as usize {
                 let off = 40 + y * row_stride + x * 3;
-                dib[off] = 0x10; // B
-                dib[off + 1] = 0x80; // G
-                dib[off + 2] = 0xEE; // R
+                dib[off] = 0x10;
+                dib[off + 1] = 0x80;
+                dib[off + 2] = 0xEE;
             }
         }
         dib
@@ -451,10 +563,10 @@ mod tests {
         dib[8..12].copy_from_slice(&(-(height as i32)).to_le_bytes());
         dib[12..14].copy_from_slice(&1u16.to_le_bytes());
         dib[14..16].copy_from_slice(&32u16.to_le_bytes());
-        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
-        dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
-        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
-        dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes());
+        dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
         for i in 0..(width as usize * height as usize) {
             let off = 52 + i * 4;
             dib[off..off + 4].copy_from_slice(&0x0033_66CCu32.to_le_bytes());
@@ -463,21 +575,39 @@ mod tests {
     }
 
     #[test]
-    fn converts_24bit_and_32bit_bitfields_dibs_to_valid_png_and_downscales_oversized() {
+    fn converts_dibs_and_decodes_base64_data_urls_reliably() {
         let png24 = dib_to_png_bytes(&make_24bit_dib(16, 9, false)).unwrap();
         assert!(png24.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         let png32 = dib_to_png_bytes(&make_32bit_bitfields_dib(20, 12)).unwrap();
         assert!(png32.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // 超过 1600px 宽的截图应自动等比缩放到 1600px 宽
+        let data_url = format!("data:image/png;base64,{}", encode_base64(&png24));
+        let decoded = decode_data_url_image(&data_url).unwrap();
+        assert_eq!(decoded, png24);
+
         let big = dib_to_png_bytes(&make_24bit_dib(2000, 1000, true)).unwrap();
         let decoder = png::Decoder::new(std::io::Cursor::new(&big));
         let reader = decoder.read_info().unwrap();
         assert_eq!(reader.info().width, 1600);
         assert_eq!(reader.info().height, 800);
 
-        // 非法截断头返回校验错误而非 panic
-        assert_eq!(dib_to_png_bytes(&[0u8; 12]).unwrap_err().code, "VALIDATION_ERROR");
+        assert_eq!(
+            dib_to_png_bytes(&[0u8; 12]).unwrap_err().code,
+            "VALIDATION_ERROR"
+        );
+        assert_eq!(
+            decode_data_url_image("not-a-data-url").unwrap_err().code,
+            "VALIDATION_ERROR"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_gdi_capture_produces_valid_png_frame() {
+        let frame = capture_monitor_screen_png(None).expect("GDI capture should succeed");
+        assert!(frame.width >= 320 && frame.height >= 240);
+        let decoded = decode_data_url_image(&frame.data_url).unwrap();
+        assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

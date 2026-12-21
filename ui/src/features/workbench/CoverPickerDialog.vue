@@ -10,35 +10,41 @@ import {
   DialogTitle,
 } from "reka-ui";
 import {
+  Camera,
   ClipboardPaste,
   Globe,
   ImagePlus,
   Link2,
   Loader2,
   RotateCcw,
-  Scissors,
   Sparkles,
+  Timer,
   X,
 } from "lucide-vue-next";
 import { computed, onUnmounted, ref, watch } from "vue";
+import type { CapturedScreenFrame } from "../../api/types";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useLibraryStore } from "../../stores/library";
 import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage } from "../../utils/format";
+import CoverCropModal from "./CoverCropModal.vue";
 
 const library = useLibraryStore();
 const toast = useToastStore();
 
 const imageUrl = ref("");
 const busy = ref(false);
-const snipping = ref(false);
+const capturing = ref(false);
+const capturedFrame = ref<CapturedScreenFrame | null>(null);
+const lastCaptureDelayMs = ref(240);
 
-const isOpen = computed({
-  get: () => Boolean(library.coverPickerGameId),
-  set: (v: boolean) => {
-    if (!v) library.closeCoverPicker();
-  },
-});
+function handleDialogOpenChange(v: boolean) {
+  if (!v && !capturedFrame.value) {
+    library.closeCoverPicker();
+  }
+}
+
+const isOpen = computed(() => Boolean(library.coverPickerGameId));
 
 const targetGame = computed(() =>
   library.coverPickerGameId
@@ -59,13 +65,12 @@ const sourceLabel = computed(() => {
 });
 
 function onWindowPaste(ev: ClipboardEvent) {
-  if (!isOpen.value || !targetGame.value || busy.value) return;
+  if (!isOpen.value || !targetGame.value || busy.value || capturedFrame.value) return;
   const active = document.activeElement;
   const isTypingUrl =
     active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
   const items = Array.from(ev.clipboardData?.items ?? []);
   const hasImageItem = items.some((it) => it.type.startsWith("image/"));
-  // 若焦点在链接输入框且剪贴板里是文字链接，保留原生文本粘贴；否则直接读取系统剪贴板截图
   if (isTypingUrl && !hasImageItem) return;
   ev.preventDefault();
   void handlePasteClipboard();
@@ -75,6 +80,7 @@ watch(
   () => library.coverPickerGameId,
   (gid) => {
     imageUrl.value = "";
+    capturedFrame.value = null;
     if (gid) {
       void library.loadCover(gid);
       window.addEventListener("paste", onWindowPaste);
@@ -89,17 +95,32 @@ onUnmounted(() => {
   window.removeEventListener("paste", onWindowPaste);
 });
 
-async function handleSnipScreenshot() {
+async function handleCaptureScreen(delayMs: number) {
+  if (!targetGame.value) return;
+  lastCaptureDelayMs.value = delayMs;
+  busy.value = true;
+  capturing.value = true;
+  capturedFrame.value = null;
+  try {
+    capturedFrame.value = await library.captureScreenFrame(delayMs);
+  } catch (err) {
+    toast.push(`内置截屏失败：${extractErrorMessage(err)}`, "error", 5000);
+  } finally {
+    capturing.value = false;
+    busy.value = false;
+  }
+}
+
+async function handleConfirmCrop(dataUrl: string) {
   if (!targetGame.value) return;
   busy.value = true;
-  snipping.value = true;
   try {
-    await library.captureCoverSnip(targetGame.value.gameId);
-    toast.push("已截取并保存游戏封面（支持随云目录同步）", "success");
+    await library.setCoverDataUrl(targetGame.value.gameId, dataUrl);
+    capturedFrame.value = null;
+    toast.push("已裁剪并保存游戏封面（支持随云目录同步）", "success");
   } catch (err) {
-    toast.push(extractErrorMessage(err), "warn", 5000);
+    toast.push(`保存裁剪封面失败：${extractErrorMessage(err)}`, "error", 5000);
   } finally {
-    snipping.value = false;
     busy.value = false;
   }
 }
@@ -177,7 +198,7 @@ async function handleClearCustom() {
 </script>
 
 <template>
-  <DialogRoot v-model:open="isOpen">
+  <DialogRoot :open="isOpen && !capturedFrame" @update:open="handleDialogOpenChange">
     <DialogPortal>
       <DialogOverlay class="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs" />
       <DialogContent
@@ -191,7 +212,7 @@ async function handleClearCustom() {
               设置游戏封面 · {{ targetGame.displayName }}
             </DialogTitle>
             <DialogDescription class="mt-0.5 text-xs text-slate-400">
-              支持直接框选截屏、按 Ctrl+V 粘贴截图、选择本地图或在线链接；封面会安全持久化并随云端目录同步。
+              内置截屏裁剪（支持立即/3 秒延时截游戏画面）、Ctrl+V 粘贴图片、选本地图或在线链接。
             </DialogDescription>
           </div>
           <DialogClose
@@ -231,50 +252,54 @@ async function handleClearCustom() {
             </div>
           </div>
 
-          <div
-            v-if="snipping"
-            class="rounded-lg border border-brand/40 bg-brand/10 px-3 py-2 text-[11px] text-blue-200"
-          >
-            已调起 Windows 框选截屏，请在游戏或网页画面上拖选封面区域（松手即自动设为封面，按 Esc 取消）...
-          </div>
-
-          <!-- 截屏与剪贴板主操作（单机封面最常用） -->
+          <!-- 内置截屏（无需调用系统截屏工具，截完直接应用内 16:9 框选裁剪） -->
           <div class="grid grid-cols-2 gap-2">
             <button
               type="button"
               :disabled="busy"
-              data-testid="snip-cover-btn"
+              data-testid="capture-screen-now-btn"
               class="inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 font-semibold text-white hover:bg-blue-500 disabled:opacity-45 cursor-pointer"
-              @click="handleSnipScreenshot"
+              @click="handleCaptureScreen(240)"
             >
-              <Loader2 v-if="snipping" :size="14" class="animate-spin" />
-              <Scissors v-else :size="14" />
-              {{ snipping ? "等待框选截屏..." : "框选截屏设为封面" }}
+              <Loader2 v-if="capturing" :size="14" class="animate-spin" />
+              <Camera v-else :size="14" />
+              {{ capturing ? "正在抓取屏幕..." : "内置截屏裁剪" }}
             </button>
 
             <button
               type="button"
               :disabled="busy"
-              data-testid="paste-cover-btn"
-              class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-guard/15 px-3.5 py-2 font-semibold text-emerald-200 hover:bg-guard/25 disabled:opacity-45 cursor-pointer"
-              @click="handlePasteClipboard"
+              data-testid="capture-screen-delay-btn"
+              class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-brand/45 bg-brand/15 px-3.5 py-2 font-semibold text-blue-200 hover:bg-brand/25 disabled:opacity-45 cursor-pointer"
+              @click="handleCaptureScreen(3000)"
             >
-              <ClipboardPaste :size="14" />
-              粘贴剪贴板截图 (Ctrl+V)
+              <Timer :size="14" />
+              3 秒延时截游戏画面
             </button>
           </div>
 
-          <!-- 本地图片 / Steam 官图辅助入口 -->
+          <!-- 剪贴板粘贴 / 本地图片 / Steam 官图 -->
           <div class="flex flex-wrap gap-2">
             <button
               type="button"
               :disabled="busy"
+              data-testid="paste-cover-btn"
+              class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-guard/15 px-3 py-2 font-medium text-emerald-200 hover:bg-guard/25 disabled:opacity-45 cursor-pointer"
+              @click="handlePasteClipboard"
+            >
+              <ClipboardPaste :size="14" />
+              粘贴图片 (Ctrl+V)
+            </button>
+
+            <button
+              type="button"
+              :disabled="busy"
               data-testid="pick-cover-file-btn"
-              class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45 cursor-pointer"
+              class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3 py-2 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45 cursor-pointer"
               @click="handlePickLocalFile"
             >
               <ImagePlus :size="14" />
-              选择本地图片 (PNG/JPG/WebP)
+              选择本地图片
             </button>
 
             <button
@@ -286,7 +311,7 @@ async function handleClearCustom() {
               @click="handleFetchSteamOfficial"
             >
               <Globe :size="14" class="text-live" />
-              拉取 Steam 官图
+              Steam 官图
             </button>
           </div>
 
@@ -320,4 +345,13 @@ async function handleClearCustom() {
       </DialogContent>
     </DialogPortal>
   </DialogRoot>
+
+  <CoverCropModal
+    v-if="capturedFrame"
+    :frame="capturedFrame"
+    :saving="busy"
+    @confirm="handleConfirmCrop"
+    @recapture="handleCaptureScreen(lastCaptureDelayMs)"
+    @cancel="capturedFrame = null"
+  />
 </template>

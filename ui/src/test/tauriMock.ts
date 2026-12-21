@@ -531,9 +531,15 @@ function createDefaultHandlers(): Record<
       dataUrl: "data:image/png;base64,iVBORw0KGgoClipboard==",
       source: "custom",
     }),
-    library_capture_cover_snip: () => ({
-      dataUrl: "data:image/png;base64,iVBORw0KGgoSnip==",
+    library_set_cover_data_url: (args) => ({
+      dataUrl: String(args?.dataUrl ?? "data:image/png;base64,iVBORw0KGgoCropped=="),
       source: "custom",
+    }),
+    library_capture_screen_frame: () => ({
+      dataUrl:
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8l8AAAAASUVORK5CYII=",
+      width: 1920,
+      height: 1080,
     }),
     library_clear_cover: () => null,
     vault_get_workbench: (args) => makeSampleWorkbench(String(args?.gameId ?? "hollow_knight")),
