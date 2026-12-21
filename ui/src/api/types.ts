@@ -157,6 +157,15 @@ export interface WorkspaceDiff {
   diff: SnapshotDiff;
 }
 
+export interface BranchSyncSummary {
+  remoteId: string;
+  remoteName: string;
+  remoteDriver: string;
+  remoteTipId: string | null;
+  lastSyncedAt: number;
+  inSyncWithHead: boolean;
+}
+
 export interface GameWorkbenchBundle {
   game: GameRecord;
   activeRule: SaveRuleDocument | null;
@@ -164,6 +173,7 @@ export interface GameWorkbenchBundle {
   branches: BranchInfo[];
   snapshots: SnapshotSummary[];
   workspaceDiff: WorkspaceDiff | null;
+  syncRefs: BranchSyncSummary[];
 }
 
 export interface RestoreReport {
@@ -261,17 +271,53 @@ export interface RemoteHealthView {
   message: string;
 }
 
+export type DagRelation =
+  | "UpToDate"
+  | { Ahead: { missing_remote_snapshots: string[] } }
+  | { Behind: { target_tip: string; from_device: string } }
+  | {
+      Diverged: {
+        local_tip: string;
+        remote_tips: Array<{ device_name: string; tip_snapshot_id: string }>;
+        common_ancestor: string | null;
+      };
+    };
+
+export type SyncExecutionOutcome =
+  | "UpToDate"
+  | {
+      Pushed: {
+        tip_snapshot_id: string;
+        uploaded_packs: number;
+        uploaded_objects: number;
+        uploaded_manifests: number;
+      };
+    }
+  | {
+      PulledFastForward: {
+        tip_snapshot_id: string;
+        downloaded_objects: number;
+        workspace_updated: boolean;
+      };
+    }
+  | {
+      ConflictPreserved: {
+        local_tip: string;
+        conflict_branches: string[];
+      };
+    };
+
 export interface SyncStatusReport {
   game_id: string;
   branch_name: string;
   local_tip: string | null;
-  relation: unknown;
+  relation: DagRelation;
 }
 
 export interface SyncExecutionReport {
   game_id: string;
   branch_name: string;
-  outcome: unknown;
+  outcome: SyncExecutionOutcome;
 }
 
 export interface ConflictComparisonView {

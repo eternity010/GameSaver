@@ -155,6 +155,7 @@ export function makeSampleWorkbench(gameId: string): GameWorkbenchBundle {
         },
       ],
       workspaceDiff: null,
+      syncRefs: [],
     };
   }
 
@@ -203,6 +204,7 @@ export function makeSampleWorkbench(gameId: string): GameWorkbenchBundle {
       branches: [],
       snapshots: [],
       workspaceDiff: null,
+      syncRefs: [],
     };
   }
 
@@ -321,6 +323,16 @@ export function makeSampleWorkbench(gameId: string): GameWorkbenchBundle {
       },
     ],
     workspaceDiff: null,
+    syncRefs: [
+      {
+        remoteId: "remote-1",
+        remoteName: "NAS WebDAV",
+        remoteDriver: "webdav",
+        remoteTipId: "snap-hk-002",
+        lastSyncedAt: 1735000550,
+        inSyncWithHead: true,
+      },
+    ],
   };
 }
 
@@ -474,6 +486,24 @@ function createDefaultHandlers(): Record<
     session_list_active: () => [],
     daemon_get_status: () => daemon,
     sync_list_remotes: () => remotes,
+    sync_inspect_game: (args) => ({
+      game_id: String(args?.gameId ?? ""),
+      branch_name: String(args?.branch ?? "main"),
+      local_tip: "snap-hk-002",
+      relation: "UpToDate",
+    }),
+    sync_run_game: (args) => ({
+      game_id: String(args?.gameId ?? ""),
+      branch_name: String(args?.branch ?? "main"),
+      outcome: {
+        Pushed: {
+          tip_snapshot_id: "snap-hk-002",
+          uploaded_packs: 1,
+          uploaded_objects: 29,
+          uploaded_manifests: 1,
+        },
+      },
+    }),
     sync_save_remote: (args) => {
       const input = args?.input as { name: string; driver: string; e2eEnabled: boolean; enabled: boolean };
       return {

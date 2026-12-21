@@ -16,6 +16,7 @@ import {
 } from "../api/commands";
 import type {
   BranchInfo,
+  BranchSyncSummary,
   GameRecord,
   RuleSuggestionRecord,
   SaveRuleDocument,
@@ -35,6 +36,7 @@ export const useVaultStore = defineStore("vault", () => {
   const branches = ref<BranchInfo[]>([]);
   const snapshots = ref<SnapshotSummary[]>([]);
   const workspaceDiff = ref<WorkspaceDiff | null>(null);
+  const syncRefs = ref<BranchSyncSummary[]>([]);
   const busyGameIds = ref<Set<string>>(new Set());
 
   const diffDrawerOpen = ref(false);
@@ -57,6 +59,7 @@ export const useVaultStore = defineStore("vault", () => {
       branches.value = bundle.branches;
       snapshots.value = bundle.snapshots;
       workspaceDiff.value = bundle.workspaceDiff;
+      syncRefs.value = bundle.syncRefs ?? [];
     } finally {
       if (gen === loadGeneration.value) {
         loading.value = false;
@@ -173,6 +176,7 @@ export const useVaultStore = defineStore("vault", () => {
     branches,
     snapshots,
     workspaceDiff,
+    syncRefs,
     busyGameIds,
     diffDrawerOpen,
     diffResult,

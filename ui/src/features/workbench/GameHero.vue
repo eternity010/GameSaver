@@ -9,9 +9,11 @@ import {
 } from "reka-ui";
 import {
   Camera,
+  CheckCircle2,
   CloudUpload,
   FileCode2,
   GitBranch,
+  Loader2,
   Play,
   Radio,
   Settings2,
@@ -22,7 +24,7 @@ import {
 import { computed, ref } from "vue";
 import { useLibraryStore } from "../../stores/library";
 import { useSessionStore } from "../../stores/session";
-import { useSyncStore } from "../../stores/sync";
+import { formatSyncOutcome, useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage } from "../../utils/format";
@@ -48,6 +50,19 @@ const activeSession = computed(() =>
 const isBusy = computed(() =>
   game.value ? vault.busyGameIds.has(game.value.game_id) : false,
 );
+const isSyncing = computed(() =>
+  game.value ? sync.syncingGameIds.has(game.value.game_id) : false,
+);
+const primarySyncRef = computed(() => {
+  if (!vault.syncRefs.length) return null;
+  if (sync.primaryRemote) {
+    return (
+      vault.syncRefs.find((r) => r.remoteId === sync.primaryRemote?.remoteId) ??
+      vault.syncRefs[0]
+    );
+  }
+  return vault.syncRefs[0];
+});
 
 async function handleLaunch() {
   if (!game.value) return;
@@ -109,11 +124,12 @@ async function handleQuickSync() {
     return;
   }
   try {
-    await sync.runSync(remote.remoteId, game.value.game_id, game.value.active_branch);
-    toast.push("云端同步已完成", "success");
+    const rep = await sync.runSync(remote.remoteId, game.value.game_id, game.value.active_branch);
+    const info = formatSyncOutcome(rep.outcome, remote.name);
+    toast.push(info.text, info.tone, 5000);
     await Promise.all([vault.loadWorkbench(game.value.game_id), library.loadGames()]);
   } catch (err) {
-    toast.push(`云同步失败：${extractErrorMessage(err)}`, "error");
+    toast.push(`云同步失败：${extractErrorMessage(err)}`, "error", 5000);
   }
 }
 </script>
@@ -158,6 +174,20 @@ async function handleQuickSync() {
         >
           <Sparkles :size="12" />
           待首玩自动学习
+        </span>
+        <span
+          v-if="isSyncing"
+          class="inline-flex items-center gap-1 rounded-full bg-live/15 px-2.5 py-0.5 text-[11px] font-medium text-live"
+        >
+          <Loader2 :size="11" class="animate-spin" />
+          云端同步中...
+        </span>
+        <span
+          v-else-if="primarySyncRef?.inSyncWithHead"
+          class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2.5 py-0.5 text-[11px] font-medium text-guard"
+        >
+          <CheckCircle2 :size="12" />
+          云端已同步 ({{ primarySyncRef.remoteName }})
         </span>
       </div>
 

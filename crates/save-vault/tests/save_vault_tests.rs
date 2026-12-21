@@ -692,7 +692,13 @@ fn delete_sync_remote_cascades_sync_refs_cleanly() {
         .upsert_sync_ref("r1", "baidu", false, "demo-game", "main", Some("snap-1"))
         .unwrap();
     assert_eq!(vault.list_sync_remotes().unwrap().len(), 1);
+    let refs = vault.list_sync_refs_for_game("demo-game", "main").unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].remote_name, "Baidu");
+    assert_eq!(refs[0].remote_driver, "baidu");
+    assert_eq!(refs[0].remote_tip_id.as_deref(), Some("snap-1"));
 
     vault.delete_sync_remote("r1").unwrap();
     assert!(vault.list_sync_remotes().unwrap().is_empty());
+    assert!(vault.list_sync_refs_for_game("demo-game", "main").unwrap().is_empty());
 }

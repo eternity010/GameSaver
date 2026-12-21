@@ -23,5 +23,5 @@ pub use registry::WindowsRegistryBackend;
 pub use vault::{
     BranchInfo, CommitSnapshotRequest, ConflictMergeRequest, GameRecord, GcReport,
     RegisterGameRequest, RestoreReport, RetentionPolicy, RuleSuggestionRecord, ScrubReport,
-    SnapshotSummary, SyncRemoteRecord, Vault, WorkspaceDiff,
+    SnapshotSummary, SyncRefRecord, SyncRemoteRecord, Vault, WorkspaceDiff,
 };

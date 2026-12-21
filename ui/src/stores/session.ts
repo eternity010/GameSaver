@@ -127,6 +127,7 @@ export const useSessionStore = defineStore("session", () => {
     applySessionStarted,
     applyHotSnapshot,
     applySessionExited,
+    pushFeed,
     isGameRunning,
   };
 });

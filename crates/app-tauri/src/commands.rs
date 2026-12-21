@@ -2,7 +2,7 @@ use crate::daemon_bridge::DaemonBridgeCommand;
 use crate::error::AppErrorPayload;
 use crate::events::{
     emit_event, EVENT_DAEMON_STATUS_CHANGED, EVENT_SYNC_COMPLETED, EVENT_SYNC_CONFLICT_DETECTED,
-    EVENT_VAULT_WORKSPACE_CHANGED,
+    EVENT_SYNC_TRANSFER_PROGRESS, EVENT_VAULT_WORKSPACE_CHANGED,
 };
 use crate::state::{ActiveRemoteClient, AppSettings, DaemonStatusView, DesktopAppState, StoredRemoteConfig};
 use gamesaver_body_archive_ext::{BodyArchiveService, BodyInstallReport, RemoteBodyManifest};
@@ -71,6 +71,17 @@ pub struct RegisterGameInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BranchSyncSummary {
+    pub remote_id: String,
+    pub remote_name: String,
+    pub remote_driver: String,
+    pub remote_tip_id: Option<String>,
+    pub last_synced_at: i64,
+    pub in_sync_with_head: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GameWorkbenchBundle {
     pub game: GameRecord,
     pub active_rule: Option<SaveRuleDocument>,
@@ -78,6 +89,7 @@ pub struct GameWorkbenchBundle {
     pub branches: Vec<BranchInfo>,
     pub snapshots: Vec<SnapshotSummary>,
     pub workspace_diff: Option<WorkspaceDiff>,
+    pub sync_refs: Vec<BranchSyncSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,6 +540,23 @@ pub fn vault_get_workbench(
     } else {
         None
     };
+    let sync_refs = state
+        .vault
+        .list_sync_refs_for_game(&game_id, &game.active_branch)?
+        .into_iter()
+        .map(|sr| {
+            let in_sync_with_head = game.head_snapshot_id.is_some()
+                && sr.remote_tip_id.as_deref() == game.head_snapshot_id.as_deref();
+            BranchSyncSummary {
+                remote_id: sr.remote_id,
+                remote_name: sr.remote_name,
+                remote_driver: sr.remote_driver,
+                remote_tip_id: sr.remote_tip_id,
+                last_synced_at: sr.last_synced_at,
+                in_sync_with_head,
+            }
+        })
+        .collect();
 
     Ok(GameWorkbenchBundle {
         game,
@@ -536,6 +565,7 @@ pub fn vault_get_workbench(
         branches,
         snapshots,
         workspace_diff,
+        sync_refs,
     })
 }
 
@@ -1164,7 +1194,29 @@ pub async fn sync_run_game(
     game_id: String,
     branch: String,
 ) -> Result<SyncExecutionReport, AppErrorPayload> {
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    emit_event(
+        &app,
+        EVENT_SYNC_TRANSFER_PROGRESS,
+        serde_json::json!({
+            "transferId": transfer_id,
+            "gameId": game_id,
+            "direction": "push",
+            "stage": "正在连接云端并比对分支快照...",
+            "doneBytes": 0,
+            "totalBytes": 0,
+        }),
+    );
+
     let (storage, codec) = state.get_or_open_plain_remote(&remote_id)?;
+    let driver_name = storage.driver_name().to_string();
+    let e2e_enabled = state
+        .vault
+        .list_sync_remotes()?
+        .into_iter()
+        .find(|r| r.remote_id == remote_id)
+        .map(|r| r.e2e_enabled)
+        .unwrap_or(false);
     let coord = SyncCoordinator::new(
         remote_id.clone(),
         state.vault.clone(),
@@ -1201,7 +1253,27 @@ pub async fn sync_run_game(
                 }),
             );
         }
-        SyncExecutionOutcome::UpToDate => {}
+        SyncExecutionOutcome::UpToDate => {
+            if let Ok(game) = state.vault.get_game(&game_id) {
+                let _ = state.vault.upsert_sync_ref(
+                    &remote_id,
+                    &driver_name,
+                    e2e_enabled,
+                    &game_id,
+                    &branch,
+                    game.head_snapshot_id.as_deref(),
+                );
+                emit_event(
+                    &app,
+                    EVENT_SYNC_COMPLETED,
+                    serde_json::json!({
+                        "gameId": game_id,
+                        "remoteId": remote_id,
+                        "tipSnapshotId": game.head_snapshot_id,
+                    }),
+                );
+            }
+        }
     }
     Ok(report)
 }

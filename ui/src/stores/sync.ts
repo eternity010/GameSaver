@@ -15,11 +15,81 @@ import {
 import type {
   ConflictComparisonView,
   ConflictResolutionChoice,
+  DagRelation,
   RemoteConfigInput,
   RemoteHealthView,
+  SyncExecutionOutcome,
   SyncRemoteSummary,
   SyncStatusReport,
 } from "../api/types";
+
+export interface SyncFeedbackRecord {
+  text: string;
+  tone: "success" | "info" | "warn";
+  ts: number;
+}
+
+export function formatSyncOutcome(
+  outcome: SyncExecutionOutcome,
+  remoteName: string,
+): { text: string; tone: "success" | "info" | "warn" } {
+  if (outcome === "UpToDate") {
+    return { text: `云端「${remoteName}」与本地完全一致，已是最新`, tone: "info" };
+  }
+  if (typeof outcome === "object" && outcome !== null) {
+    if ("Pushed" in outcome) {
+      const p = outcome.Pushed;
+      return {
+        text: `已推送至「${remoteName}」：上传 ${p.uploaded_packs} 个打包分片、${p.uploaded_objects} 个对象、${p.uploaded_manifests} 份清单`,
+        tone: "success",
+      };
+    }
+    if ("PulledFastForward" in outcome) {
+      const p = outcome.PulledFastForward;
+      return {
+        text: `已从「${remoteName}」拉取最新进度（下载 ${p.downloaded_objects} 个对象${p.workspace_updated ? "，已恢复到工作区" : ""}）`,
+        tone: "success",
+      };
+    }
+    if ("ConflictPreserved" in outcome) {
+      return {
+        text: `检测到多机分叉冲突，已保留远端分支：${outcome.ConflictPreserved.conflict_branches.join(", ")}`,
+        tone: "warn",
+      };
+    }
+  }
+  return { text: `已完成与「${remoteName}」同步`, tone: "success" };
+}
+
+export function formatDagRelation(
+  relation: DagRelation,
+  remoteName: string,
+): { text: string; tone: "success" | "info" | "warn" } {
+  if (relation === "UpToDate") {
+    return { text: `检查完成：云端「${remoteName}」已是最新`, tone: "success" };
+  }
+  if (typeof relation === "object" && relation !== null) {
+    if ("Ahead" in relation) {
+      return {
+        text: `本地领先云端「${remoteName}」${relation.Ahead.missing_remote_snapshots.length} 个快照，可点击同步上传`,
+        tone: "info",
+      };
+    }
+    if ("Behind" in relation) {
+      return {
+        text: `云端「${remoteName}」有来自 ${relation.Behind.from_device} 的新进度，可点击同步拉取`,
+        tone: "warn",
+      };
+    }
+    if ("Diverged" in relation) {
+      return {
+        text: `本机与云端「${remoteName}」存在分叉修改，请同步后进入双边冲突裁决`,
+        tone: "warn",
+      };
+    }
+  }
+  return { text: `已完成云端状态检查`, tone: "info" };
+}
 
 export interface ConflictModalTarget {
   remoteId: string;
@@ -33,6 +103,9 @@ export const useSyncStore = defineStore("sync", () => {
   const selectedRemoteId = ref<string | null>(null);
   const statusByGame = ref<Record<string, SyncStatusReport>>({});
   const syncingGameIds = ref<Set<string>>(new Set());
+  const inspectingGameIds = ref<Set<string>>(new Set());
+  const activeStageByGame = ref<Record<string, string>>({});
+  const lastFeedbackByGame = ref<Record<string, SyncFeedbackRecord>>({});
 
   const conflictTarget = ref<ConflictModalTarget | null>(null);
   const conflictComparison = ref<ConflictComparisonView | null>(null);
@@ -95,23 +168,58 @@ export const useSyncStore = defineStore("sync", () => {
     return res;
   }
 
+  function setTransferStage(gameId: string, stage: string) {
+    activeStageByGame.value = { ...activeStageByGame.value, [gameId]: stage };
+  }
+
+  function clearTransferStage(gameId: string) {
+    if (!(gameId in activeStageByGame.value)) return;
+    const next = { ...activeStageByGame.value };
+    delete next[gameId];
+    activeStageByGame.value = next;
+  }
+
+  function setLastFeedback(gameId: string, text: string, tone: SyncFeedbackRecord["tone"]) {
+    lastFeedbackByGame.value = {
+      ...lastFeedbackByGame.value,
+      [gameId]: { text, tone, ts: Date.now() },
+    };
+  }
+
   async function inspectGame(remoteId: string, gameId: string, branch: string) {
-    const rep = await syncInspectGame(remoteId, gameId, branch);
-    statusByGame.value = { ...statusByGame.value, [gameId]: rep };
-    return rep;
+    const s = new Set(inspectingGameIds.value);
+    s.add(gameId);
+    inspectingGameIds.value = s;
+    try {
+      const rep = await syncInspectGame(remoteId, gameId, branch);
+      statusByGame.value = { ...statusByGame.value, [gameId]: rep };
+      const remoteName = remotes.value.find((r) => r.remoteId === remoteId)?.name ?? remoteId;
+      const summary = formatDagRelation(rep.relation, remoteName);
+      setLastFeedback(gameId, summary.text, summary.tone);
+      return rep;
+    } finally {
+      const done = new Set(inspectingGameIds.value);
+      done.delete(gameId);
+      inspectingGameIds.value = done;
+    }
   }
 
   async function runSync(remoteId: string, gameId: string, branch: string) {
     const s = new Set(syncingGameIds.value);
     s.add(gameId);
     syncingGameIds.value = s;
+    setTransferStage(gameId, "正在连接云端并同步...");
     try {
       const report = await syncRunGame(remoteId, gameId, branch);
+      const remoteName = remotes.value.find((r) => r.remoteId === remoteId)?.name ?? remoteId;
+      const summary = formatSyncOutcome(report.outcome, remoteName);
+      setLastFeedback(gameId, summary.text, summary.tone);
       return report;
     } finally {
       const done = new Set(syncingGameIds.value);
       done.delete(gameId);
       syncingGameIds.value = done;
+      clearTransferStage(gameId);
     }
   }
 
@@ -151,10 +259,16 @@ export const useSyncStore = defineStore("sync", () => {
     primaryRemote,
     statusByGame,
     syncingGameIds,
+    inspectingGameIds,
+    activeStageByGame,
+    lastFeedbackByGame,
     conflictTarget,
     conflictComparison,
     lastRecoveryKey,
     healthByRemote,
+    setTransferStage,
+    clearTransferStage,
+    setLastFeedback,
     loadRemotes,
     saveRemote,
     deleteRemote,

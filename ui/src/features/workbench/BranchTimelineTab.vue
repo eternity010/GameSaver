@@ -10,9 +10,9 @@ import {
   AlertDialogTitle,
 } from "reka-ui";
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
-  CloudUpload,
   FileDiff,
   GitBranch,
   History,
@@ -23,14 +23,13 @@ import {
 import { computed, ref } from "vue";
 import type { SnapshotSummary } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
-import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes, formatUnixTime } from "../../utils/format";
+import BranchSyncBar from "./BranchSyncBar.vue";
 
 const library = useLibraryStore();
 const vault = useVaultStore();
-const sync = useSyncStore();
 const toast = useToastStore();
 
 const creatingBranch = ref(false);
@@ -136,6 +135,16 @@ async function executeConfirmedAction() {
   }
 }
 
+const syncedRemoteTips = computed(() => {
+  const map = new Map<string, string>();
+  for (const r of vault.syncRefs) {
+    if (r.remoteTipId) {
+      map.set(r.remoteTipId, r.remoteName);
+    }
+  }
+  return map;
+});
+
 async function handleDiff(snap: SnapshotSummary) {
   if (!snap.parent_id) {
     toast.push("该快照为首个基线版本，无父节点可对比", "info");
@@ -151,26 +160,13 @@ async function handleDiff(snap: SnapshotSummary) {
     toast.push(`获取差异失败：${extractErrorMessage(err)}`, "error");
   }
 }
-
-async function handleSyncBranch() {
-  if (!vault.game) return;
-  if (!sync.primaryRemote) {
-    toast.push("请先在「云同步」配置远端存储", "warn");
-    library.setView("sync");
-    return;
-  }
-  try {
-    await sync.runSync(sync.primaryRemote.remoteId, vault.game.game_id, vault.game.active_branch);
-    toast.push("分支云同步完成", "success");
-    await Promise.all([vault.loadWorkbench(vault.game.game_id), library.loadGames()]);
-  } catch (err) {
-    toast.push(`云同步失败：${extractErrorMessage(err)}`, "error");
-  }
-}
 </script>
 
 <template>
   <div v-if="vault.game" class="space-y-4">
+    <!-- 持久化云端同步状态与操作条 -->
+    <BranchSyncBar />
+
     <!-- 分支管理条 -->
     <div
       class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-surface p-4"
@@ -233,15 +229,6 @@ async function handleSyncBranch() {
           </button>
         </div>
       </div>
-
-      <button
-        type="button"
-        class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
-        @click="handleSyncBranch"
-      >
-        <CloudUpload :size="13" class="text-live" />
-        同步当前分支
-      </button>
     </div>
 
     <!-- 时间线列表 -->
@@ -275,6 +262,14 @@ async function handleSyncBranch() {
                 <span v-if="row.snapshot.pinned" class="inline-flex items-center gap-0.5 text-warn">
                   <Pin :size="11" />
                   已固定
+                </span>
+                <span
+                  v-if="syncedRemoteTips.has(row.snapshot.snapshot_id)"
+                  :data-testid="`cloud-synced-pill-${row.snapshot.snapshot_id}`"
+                  class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2 py-0.5 text-[10px] font-medium text-guard"
+                >
+                  <CheckCircle2 :size="11" />
+                  云端最新 ({{ syncedRemoteTips.get(row.snapshot.snapshot_id) }})
                 </span>
                 <span class="font-medium text-white">
                   {{ row.snapshot.note || formatUnixTime(row.snapshot.created_at) }}

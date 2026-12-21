@@ -147,6 +147,17 @@ pub struct SyncRemoteRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRefRecord {
+    pub remote_id: String,
+    pub remote_name: String,
+    pub remote_driver: String,
+    pub game_id: String,
+    pub branch_name: String,
+    pub remote_tip_id: Option<String>,
+    pub last_synced_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSuggestionRecord {
     pub suggestion_id: String,
     pub game_id: String,
@@ -936,6 +947,36 @@ impl Vault {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn list_sync_refs_for_game(
+        &self,
+        game_id: &str,
+        branch_name: &str,
+    ) -> Result<Vec<SyncRefRecord>, VaultError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sr.remote_id, COALESCE(r.name, sr.remote_id), COALESCE(r.driver, 'unknown'),
+                    sr.game_id, sr.branch_name, sr.remote_tip_id, sr.last_synced_at
+             FROM sync_refs sr
+             LEFT JOIN sync_remotes r ON r.remote_id = sr.remote_id
+             WHERE sr.game_id = ?1 AND sr.branch_name = ?2
+             ORDER BY sr.last_synced_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![game_id, branch_name], |row| {
+                Ok(SyncRefRecord {
+                    remote_id: row.get(0)?,
+                    remote_name: row.get(1)?,
+                    remote_driver: row.get(2)?,
+                    game_id: row.get(3)?,
+                    branch_name: row.get(4)?,
+                    remote_tip_id: row.get(5)?,
+                    last_synced_at: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn commit_snapshot(

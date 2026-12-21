@@ -384,4 +384,74 @@ describe("GameSaver v2 Frontend Real-DOM Integration", () => {
     expect(document.body.textContent).toContain("L1 引擎直通");
     wrapper.unmount();
   });
+
+  it("displays persistent cloud sync status, in-flight loading state, snapshot cloud badge, and detailed outcome", async () => {
+    let finishSync!: (val: unknown) => void;
+    mockCtrl.handlers.sync_run_game = () =>
+      new Promise((resolve) => {
+        finishSync = resolve;
+      });
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    // 1. 持久化状态条与快照行上的「云端最新」徽章均可见
+    expect(wrapper.find('[data-testid="sync-status-badge"]').text()).toContain("已与云端同步");
+    expect(wrapper.find('[data-testid="cloud-synced-pill-snap-hk-002"]').text()).toContain(
+      "云端最新 (NAS WebDAV)",
+    );
+
+    // 2. 点击「同步当前分支」：按钮进入禁用与「正在同步...」状态，并响应实时进度事件
+    const syncBtn = wrapper.find('[data-testid="sync-branch-btn"]');
+    await syncBtn.trigger("click");
+    await flushPromises();
+    expect(syncBtn.text()).toContain("正在同步...");
+    expect((syncBtn.element as HTMLButtonElement).disabled).toBe(true);
+
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "t-1",
+      gameId: "hollow_knight",
+      direction: "push",
+      stage: "正在连接云端并比对分支快照...",
+      doneBytes: 0,
+      totalBytes: 0,
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="sync-status-badge"]').text()).toContain(
+      "正在连接云端并比对分支快照...",
+    );
+
+    // 3. 同步完成后展示精确结果（分片/对象/清单数量）
+    finishSync({
+      game_id: "hollow_knight",
+      branch_name: "main",
+      outcome: {
+        Pushed: {
+          tip_snapshot_id: "snap-hk-002",
+          uploaded_packs: 1,
+          uploaded_objects: 29,
+          uploaded_manifests: 1,
+        },
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="sync-last-feedback"]').text()).toContain(
+      "上传 1 个打包分片、29 个对象、1 份清单",
+    );
+
+    // 4. 点击「检查云端」调用 sync_inspect_game 并反馈检查结果
+    await wrapper.find('[data-testid="inspect-cloud-btn"]').trigger("click");
+    await flushPromises();
+    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_inspect_game")).toBe(true);
+    expect(wrapper.find('[data-testid="sync-last-feedback"]').text()).toContain("已是最新");
+    wrapper.unmount();
+  });
 });

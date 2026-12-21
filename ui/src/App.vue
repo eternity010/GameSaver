@@ -58,13 +58,19 @@ onMounted(async () => {
       void library.loadGames();
       if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
     }),
-    await onAppEvent(APP_EVENTS.SYNC_TRANSFER_PROGRESS, () => {}),
+    await onAppEvent(APP_EVENTS.SYNC_TRANSFER_PROGRESS, (p) => {
+      sync.setTransferStage(p.gameId, p.stage);
+      session.pushFeed(p.gameId, p.stage, "live");
+    }),
     await onAppEvent(APP_EVENTS.SYNC_CONFLICT_DETECTED, (p) => {
       library.markConflict(p.gameId, true);
       toast.push(`检测到云端存档冲突分支：${p.conflictBranch}`, "warn");
+      session.pushFeed(p.gameId, `检测到云端冲突分支 ${p.conflictBranch}`, "warn");
       if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
     }),
     await onAppEvent(APP_EVENTS.SYNC_COMPLETED, (p) => {
+      sync.clearTransferStage(p.gameId);
+      session.pushFeed(p.gameId, "云端同步已完成", "guard");
       void library.loadGames();
       if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
     }),
