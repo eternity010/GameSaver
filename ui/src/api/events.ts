@@ -11,6 +11,8 @@ export const APP_EVENTS = {
   SYNC_TRANSFER_PROGRESS: "sync://transfer-progress",
   SYNC_CONFLICT_DETECTED: "sync://conflict-detected",
   SYNC_COMPLETED: "sync://completed",
+  COVER_CAPTURE_READY: "cover://capture-ready",
+  COVER_CAPTURE_FAILED: "cover://capture-failed",
 } as const;
 
 export interface AppEventPayloads {
@@ -64,6 +66,18 @@ export interface AppEventPayloads {
     gameId: string;
     remoteId: string;
     tipSnapshotId?: string | null;
+  };
+  "cover://capture-ready": {
+    captureId: string;
+    gameId: string;
+    dataUrl: string;
+    width: number;
+    height: number;
+  };
+  "cover://capture-failed": {
+    captureId: string;
+    gameId: string;
+    message: string;
   };
 }
 

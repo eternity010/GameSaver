@@ -29,6 +29,7 @@ pub fn run() {
             app_state.set_daemon_sender(tx);
             app.manage(app_state);
             daemon_bridge::spawn_daemon_bridge(app.handle().clone(), rx);
+            let _ = commands::start_global_cover_hotkey_listener(app.handle().clone());
             window_state::show_main_window(app.handle(), &root);
             Ok(())
         })
@@ -54,6 +55,8 @@ pub fn run() {
             commands::library_set_cover_clipboard,
             commands::library_set_cover_data_url,
             commands::library_capture_screen_frame,
+            commands::library_arm_cover_capture,
+            commands::library_discard_cover_capture,
             commands::library_clear_cover,
             commands::vault_get_workbench,
             commands::vault_commit_snapshot,

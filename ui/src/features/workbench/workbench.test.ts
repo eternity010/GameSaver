@@ -420,10 +420,21 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
       imageUrl: "https://example.com/hk-cover.jpg",
     });
 
-    // 3. 测试内置 GDI 截屏 -> 应用内 16:9 裁剪器确认保存，以及剪贴板粘贴按钮
-    dialog!.querySelector<HTMLButtonElement>('[data-testid="capture-screen-now-btn"]')!.click();
+    // 3. 测试前代同款 Ctrl+Alt+S 快捷键预约截屏 + 收到 cover://capture-ready 事件后自动弹出裁剪器
+    dialog!.querySelector<HTMLButtonElement>('[data-testid="arm-hotkey-capture-btn"]')!.click();
     await flushPromises();
-    expect(mockCtrl.invocations.some((i) => i.cmd === "library_capture_screen_frame")).toBe(true);
+    expect(mockCtrl.invocations.some((i) => i.cmd === "library_arm_cover_capture")).toBe(true);
+    expect(document.body.querySelector('[data-testid="armed-capture-banner"]')).toBeTruthy();
+
+    mockCtrl.emit(APP_EVENTS.COVER_CAPTURE_READY, {
+      captureId: "cap-hotkey-1",
+      gameId: "hollow_knight",
+      dataUrl:
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8l8AAAAASUVORK5CYII=",
+      width: 1920,
+      height: 1080,
+    });
+    await flushPromises();
     const cropModal = document.body.querySelector('[data-testid="cover-crop-modal"]');
     expect(cropModal).toBeTruthy();
     cropModal!.querySelector<HTMLButtonElement>('[data-testid="confirm-crop-btn"]')!.click();

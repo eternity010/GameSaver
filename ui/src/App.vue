@@ -78,6 +78,14 @@ onMounted(async () => {
       void library.loadGames();
       if (vault.loadedGameId === p.gameId) void vault.loadWorkbench(p.gameId);
     }),
+    await onAppEvent(APP_EVENTS.COVER_CAPTURE_READY, (p) => {
+      library.handleCoverCaptureReady(p);
+      toast.push("已截取游戏窗口画面，请在裁剪器中框选封面后确认保存", "info");
+    }),
+    await onAppEvent(APP_EVENTS.COVER_CAPTURE_FAILED, (p) => {
+      library.handleCoverCaptureFailed(p);
+      toast.push(p.message, "warn", 5000);
+    }),
   );
 });
 

@@ -1,8 +1,10 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import {
+  libraryArmCoverCapture,
   libraryCaptureScreenFrame,
   libraryClearCover,
+  libraryDiscardCoverCapture,
   libraryGetCover,
   libraryListGames,
   libraryMigrateToManaged,
@@ -19,6 +21,7 @@ import {
   libraryUpdateInstallRoot,
 } from "../api/commands";
 import type {
+  CapturedScreenFrame,
   CoverAssetView,
   GameListItem,
   RegisterGameInput,
@@ -39,6 +42,12 @@ export const useLibraryStore = defineStore("library", () => {
   const pendingDroppedPaths = ref<string[]>([]);
   const coversByGameId = ref<Record<string, CoverAssetView | null>>({});
   const coverPickerGameId = ref<string | null>(null);
+  const armedCapture = ref<{ captureId: string; gameId: string; shortcut: string } | null>(null);
+  const pendingCapturedCover = ref<{
+    captureId: string;
+    gameId: string;
+    frame: CapturedScreenFrame;
+  } | null>(null);
 
   const attentionCount = computed(
     () =>
@@ -113,6 +122,58 @@ export const useLibraryStore = defineStore("library", () => {
 
   async function captureScreenFrame(delayMs?: number) {
     return libraryCaptureScreenFrame(delayMs);
+  }
+
+  async function armCoverCapture(gameId: string) {
+    const view = await libraryArmCoverCapture(gameId);
+    armedCapture.value = {
+      captureId: view.captureId,
+      gameId,
+      shortcut: view.shortcut,
+    };
+    return view;
+  }
+
+  async function discardCoverCapture() {
+    const current = armedCapture.value;
+    armedCapture.value = null;
+    if (current) {
+      await libraryDiscardCoverCapture(current.captureId).catch(() => {});
+    }
+  }
+
+  function openCropperWithFrame(gameId: string, frame: CapturedScreenFrame, captureId = "manual") {
+    pendingCapturedCover.value = { captureId, gameId, frame };
+  }
+
+  function clearPendingCapturedCover() {
+    pendingCapturedCover.value = null;
+  }
+
+  function handleCoverCaptureReady(payload: {
+    captureId: string;
+    gameId: string;
+    dataUrl: string;
+    width: number;
+    height: number;
+  }) {
+    armedCapture.value = null;
+    selectGame(payload.gameId);
+    pendingCapturedCover.value = {
+      captureId: payload.captureId,
+      gameId: payload.gameId,
+      frame: {
+        dataUrl: payload.dataUrl,
+        width: payload.width,
+        height: payload.height,
+      },
+    };
+  }
+
+  function handleCoverCaptureFailed(payload: { captureId: string }) {
+    if (armedCapture.value?.captureId === payload.captureId) {
+      armedCapture.value = null;
+    }
   }
 
   async function clearCover(gameId: string) {
@@ -225,6 +286,8 @@ export const useLibraryStore = defineStore("library", () => {
     pendingDroppedPaths,
     coversByGameId,
     coverPickerGameId,
+    armedCapture,
+    pendingCapturedCover,
     attentionCount,
     guardedCount,
     filteredGames,
@@ -238,6 +301,12 @@ export const useLibraryStore = defineStore("library", () => {
     setCoverClipboard,
     setCoverDataUrl,
     captureScreenFrame,
+    armCoverCapture,
+    discardCoverCapture,
+    openCropperWithFrame,
+    clearPendingCapturedCover,
+    handleCoverCaptureReady,
+    handleCoverCaptureFailed,
     clearCover,
     selectGame,
     setView,

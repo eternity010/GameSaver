@@ -541,6 +541,11 @@ function createDefaultHandlers(): Record<
       width: 1920,
       height: 1080,
     }),
+    library_arm_cover_capture: () => ({
+      captureId: "cap-hotkey-1",
+      shortcut: "Ctrl + Alt + S",
+    }),
+    library_discard_cover_capture: () => undefined,
     library_clear_cover: () => null,
     vault_get_workbench: (args) => makeSampleWorkbench(String(args?.gameId ?? "hollow_knight")),
     vault_diff_snapshots: () => diff,

@@ -3,6 +3,7 @@ import type {
   ActiveSessionView,
   AppSettings,
   BaiduOAuthToken,
+  CaptureArmView,
   CapturedScreenFrame,
   ConflictComparisonView,
   ConflictResolutionChoice,
@@ -70,6 +71,10 @@ export const libraryCaptureScreenFrame = (delayMs?: number) =>
   invoke<CapturedScreenFrame>("library_capture_screen_frame", {
     delayMs: delayMs ?? null,
   });
+export const libraryArmCoverCapture = (gameId: string) =>
+  invoke<CaptureArmView>("library_arm_cover_capture", { gameId });
+export const libraryDiscardCoverCapture = (captureId: string) =>
+  invoke<void>("library_discard_cover_capture", { captureId });
 export const libraryClearCover = (gameId: string) =>
   invoke<CoverAssetView | null>("library_clear_cover", { gameId });
 

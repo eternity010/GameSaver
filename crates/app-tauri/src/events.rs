@@ -10,6 +10,8 @@ pub const EVENT_VAULT_WORKSPACE_CHANGED: &str = "vault://workspace-changed";
 pub const EVENT_SYNC_TRANSFER_PROGRESS: &str = "sync://transfer-progress";
 pub const EVENT_SYNC_CONFLICT_DETECTED: &str = "sync://conflict-detected";
 pub const EVENT_SYNC_COMPLETED: &str = "sync://completed";
+pub const EVENT_COVER_CAPTURE_READY: &str = "cover://capture-ready";
+pub const EVENT_COVER_CAPTURE_FAILED: &str = "cover://capture-failed";
 
 pub const ALL_EVENTS: &[&str] = &[
     EVENT_DAEMON_STATUS_CHANGED,
@@ -21,6 +23,8 @@ pub const ALL_EVENTS: &[&str] = &[
     EVENT_SYNC_TRANSFER_PROGRESS,
     EVENT_SYNC_CONFLICT_DETECTED,
     EVENT_SYNC_COMPLETED,
+    EVENT_COVER_CAPTURE_READY,
+    EVENT_COVER_CAPTURE_FAILED,
 ];
 
 pub fn emit_event<T: Serialize + Clone>(app: &AppHandle, event_name: &str, payload: T) {

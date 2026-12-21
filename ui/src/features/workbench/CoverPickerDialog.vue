@@ -14,15 +14,14 @@ import {
   ClipboardPaste,
   Globe,
   ImagePlus,
+  Keyboard,
   Link2,
   Loader2,
   RotateCcw,
   Sparkles,
-  Timer,
   X,
 } from "lucide-vue-next";
 import { computed, onUnmounted, ref, watch } from "vue";
-import type { CapturedScreenFrame } from "../../api/types";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useLibraryStore } from "../../stores/library";
 import { useToastStore } from "../../stores/toast";
@@ -35,14 +34,6 @@ const toast = useToastStore();
 const imageUrl = ref("");
 const busy = ref(false);
 const capturing = ref(false);
-const capturedFrame = ref<CapturedScreenFrame | null>(null);
-const lastCaptureDelayMs = ref(240);
-
-function handleDialogOpenChange(v: boolean) {
-  if (!v && !capturedFrame.value) {
-    library.closeCoverPicker();
-  }
-}
 
 const isOpen = computed(() => Boolean(library.coverPickerGameId));
 
@@ -56,6 +47,12 @@ const currentCover = computed(() =>
   targetGame.value ? library.coversByGameId[targetGame.value.gameId] ?? null : null,
 );
 
+const isArmedForThisGame = computed(
+  () =>
+    Boolean(targetGame.value) &&
+    library.armedCapture?.gameId === targetGame.value?.gameId,
+);
+
 const sourceLabel = computed(() => {
   const src = currentCover.value?.source;
   if (src === "custom") return "自定义封面（支持随跨机目录同步）";
@@ -64,8 +61,14 @@ const sourceLabel = computed(() => {
   return "默认渐变占位封面";
 });
 
+function handleDialogOpenChange(v: boolean) {
+  if (!v && !library.pendingCapturedCover) {
+    library.closeCoverPicker();
+  }
+}
+
 function onWindowPaste(ev: ClipboardEvent) {
-  if (!isOpen.value || !targetGame.value || busy.value || capturedFrame.value) return;
+  if (!isOpen.value || !targetGame.value || busy.value || library.pendingCapturedCover) return;
   const active = document.activeElement;
   const isTypingUrl =
     active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
@@ -80,7 +83,6 @@ watch(
   () => library.coverPickerGameId,
   (gid) => {
     imageUrl.value = "";
-    capturedFrame.value = null;
     if (gid) {
       void library.loadCover(gid);
       window.addEventListener("paste", onWindowPaste);
@@ -95,67 +97,88 @@ onUnmounted(() => {
   window.removeEventListener("paste", onWindowPaste);
 });
 
-async function handleCaptureScreen(delayMs: number) {
-  if (!targetGame.value) return;
-  lastCaptureDelayMs.value = delayMs;
+async function runBusy(action: () => Promise<void>, errPrefix: string, errLevel: "error" | "warn" = "error") {
   busy.value = true;
-  capturing.value = true;
-  capturedFrame.value = null;
   try {
-    capturedFrame.value = await library.captureScreenFrame(delayMs);
+    await action();
   } catch (err) {
-    toast.push(`内置截屏失败：${extractErrorMessage(err)}`, "error", 5000);
+    toast.push(`${errPrefix}：${extractErrorMessage(err)}`, errLevel, 5000);
   } finally {
-    capturing.value = false;
     busy.value = false;
   }
 }
 
-async function handleConfirmCrop(dataUrl: string) {
+async function handleArmHotkeyCapture() {
   if (!targetGame.value) return;
-  busy.value = true;
+  const gameId = targetGame.value.gameId;
+  await runBusy(async () => {
+    const view = await library.armCoverCapture(gameId);
+    toast.push(`已就绪：切到游戏或目标窗口后按 ${view.shortcut} 即可自动截屏裁剪`, "info", 6000);
+  }, "启动快捷键截屏失败");
+}
+
+async function handleCancelArmedCapture() {
+  await library.discardCoverCapture();
+  toast.push("已取消快捷键截屏等待", "info");
+}
+
+async function captureAndOpenCropper(gameId: string, errPrefix: string) {
+  capturing.value = true;
   try {
-    await library.setCoverDataUrl(targetGame.value.gameId, dataUrl);
-    capturedFrame.value = null;
-    toast.push("已裁剪并保存游戏封面（支持随云目录同步）", "success");
-  } catch (err) {
-    toast.push(`保存裁剪封面失败：${extractErrorMessage(err)}`, "error", 5000);
+    await runBusy(async () => {
+      const frame = await library.captureScreenFrame(240);
+      library.openCropperWithFrame(gameId, frame);
+    }, errPrefix);
   } finally {
-    busy.value = false;
+    capturing.value = false;
   }
+}
+
+async function handleCaptureScreenNow() {
+  if (!targetGame.value) return;
+  await captureAndOpenCropper(targetGame.value.gameId, "截取当前屏幕失败");
+}
+
+async function handleConfirmCrop(dataUrl: string) {
+  const pending = library.pendingCapturedCover;
+  if (!pending) return;
+  await runBusy(async () => {
+    await library.setCoverDataUrl(pending.gameId, dataUrl);
+    library.clearPendingCapturedCover();
+    toast.push("已裁剪并保存游戏封面（支持随云目录同步）", "success");
+  }, "保存裁剪封面失败");
+}
+
+async function handleRecaptureFromCropper() {
+  const pending = library.pendingCapturedCover;
+  if (!pending) return;
+  library.clearPendingCapturedCover();
+  await captureAndOpenCropper(pending.gameId, "重新截屏失败");
 }
 
 async function handlePasteClipboard() {
   if (!targetGame.value) return;
-  busy.value = true;
-  try {
-    await library.setCoverClipboard(targetGame.value.gameId);
+  const gameId = targetGame.value.gameId;
+  await runBusy(async () => {
+    await library.setCoverClipboard(gameId);
     toast.push("已从剪贴板应用游戏封面", "success");
-  } catch (err) {
-    toast.push(`剪贴板读取失败：${extractErrorMessage(err)}`, "warn", 5000);
-  } finally {
-    busy.value = false;
-  }
+  }, "剪贴板读取失败", "warn");
 }
 
 async function handlePickLocalFile() {
   if (!targetGame.value) return;
-  try {
+  const game = targetGame.value;
+  await runBusy(async () => {
     const picked = await open({
       directory: false,
       multiple: false,
-      title: `为「${targetGame.value.displayName}」选择封面图片`,
+      title: `为「${game.displayName}」选择封面图片`,
       filters: [{ name: "图片文件", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }],
     });
     if (typeof picked !== "string" || !picked) return;
-    busy.value = true;
-    await library.setCoverFile(targetGame.value.gameId, picked);
+    await library.setCoverFile(game.gameId, picked);
     toast.push("游戏封面已更新并持久化保存", "success");
-  } catch (err) {
-    toast.push(`设置封面失败：${extractErrorMessage(err)}`, "error", 5000);
-  } finally {
-    busy.value = false;
-  }
+  }, "设置封面失败");
 }
 
 async function handleFetchUrl(customUrl?: string) {
@@ -165,40 +188,33 @@ async function handleFetchUrl(customUrl?: string) {
     toast.push("请先输入图片链接", "warn");
     return;
   }
-  busy.value = true;
-  try {
-    await library.setCoverUrl(targetGame.value.gameId, target);
+  const gameId = targetGame.value.gameId;
+  await runBusy(async () => {
+    await library.setCoverUrl(gameId, target);
     imageUrl.value = "";
     toast.push("已下载并保存游戏封面", "success");
-  } catch (err) {
-    toast.push(`拉取网络封面失败：${extractErrorMessage(err)}`, "error", 5000);
-  } finally {
-    busy.value = false;
-  }
+  }, "拉取网络封面失败");
 }
 
 async function handleFetchSteamOfficial() {
   if (!targetGame.value?.platformAppId) return;
-  const url = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${targetGame.value.platformAppId}/header.jpg`;
-  await handleFetchUrl(url);
+  await handleFetchUrl(
+    `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${targetGame.value.platformAppId}/header.jpg`,
+  );
 }
 
 async function handleClearCustom() {
   if (!targetGame.value) return;
-  busy.value = true;
-  try {
-    await library.clearCover(targetGame.value.gameId);
+  const gameId = targetGame.value.gameId;
+  await runBusy(async () => {
+    await library.clearCover(gameId);
     toast.push("已清除自定义封面，恢复自动识别", "info");
-  } catch (err) {
-    toast.push(`恢复封面失败：${extractErrorMessage(err)}`, "error");
-  } finally {
-    busy.value = false;
-  }
+  }, "恢复封面失败");
 }
 </script>
 
 <template>
-  <DialogRoot :open="isOpen && !capturedFrame" @update:open="handleDialogOpenChange">
+  <DialogRoot :open="isOpen && !library.pendingCapturedCover" @update:open="handleDialogOpenChange">
     <DialogPortal>
       <DialogOverlay class="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs" />
       <DialogContent
@@ -212,7 +228,7 @@ async function handleClearCustom() {
               设置游戏封面 · {{ targetGame.displayName }}
             </DialogTitle>
             <DialogDescription class="mt-0.5 text-xs text-slate-400">
-              内置截屏裁剪（支持立即/3 秒延时截游戏画面）、Ctrl+V 粘贴图片、选本地图或在线链接。
+              游玩任意在库游戏时直接按 <code class="text-blue-300">Ctrl + Alt + S</code> 即可截取游戏窗口并弹出 16:9 裁剪。
             </DialogDescription>
           </div>
           <DialogClose
@@ -252,29 +268,50 @@ async function handleClearCustom() {
             </div>
           </div>
 
-          <!-- 内置截屏（无需调用系统截屏工具，截完直接应用内 16:9 框选裁剪） -->
+          <!-- 快捷键截屏就绪提示条 -->
+          <div
+            v-if="isArmedForThisGame"
+            data-testid="armed-capture-banner"
+            class="flex items-center justify-between gap-3 rounded-lg border border-brand/50 bg-brand/15 px-3 py-2.5 text-[11px] text-blue-100"
+          >
+            <span>
+              已就绪：切到游戏（或网页）窗口后按
+              <strong class="font-mono text-white">{{ library.armedCapture?.shortcut }}</strong>
+              即可自动抓取窗口并弹回裁剪
+            </span>
+            <button
+              type="button"
+              data-testid="cancel-hotkey-capture-btn"
+              class="shrink-0 rounded border border-blue-400/40 px-2 py-1 text-[11px] text-blue-200 hover:bg-blue-500/20 cursor-pointer"
+              @click="handleCancelArmedCapture"
+            >
+              取消等待
+            </button>
+          </div>
+
+          <!-- 前代同款：Ctrl+Alt+S 快捷键截前景窗口 + 立即抓桌面画面 -->
           <div class="grid grid-cols-2 gap-2">
             <button
               type="button"
               :disabled="busy"
-              data-testid="capture-screen-now-btn"
-              class="inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 font-semibold text-white hover:bg-blue-500 disabled:opacity-45 cursor-pointer"
-              @click="handleCaptureScreen(240)"
+              data-testid="arm-hotkey-capture-btn"
+              class="inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand px-3 py-2 font-semibold text-white hover:bg-blue-500 disabled:opacity-45 cursor-pointer"
+              @click="handleArmHotkeyCapture"
             >
-              <Loader2 v-if="capturing" :size="14" class="animate-spin" />
-              <Camera v-else :size="14" />
-              {{ capturing ? "正在抓取屏幕..." : "内置截屏裁剪" }}
+              <Keyboard :size="14" />
+              {{ isArmedForThisGame ? "等待按 Ctrl+Alt+S..." : "快捷键截屏 (Ctrl+Alt+S)" }}
             </button>
 
             <button
               type="button"
               :disabled="busy"
-              data-testid="capture-screen-delay-btn"
-              class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-brand/45 bg-brand/15 px-3.5 py-2 font-semibold text-blue-200 hover:bg-brand/25 disabled:opacity-45 cursor-pointer"
-              @click="handleCaptureScreen(3000)"
+              data-testid="capture-screen-now-btn"
+              class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-brand/45 bg-brand/15 px-3 py-2 font-semibold text-blue-200 hover:bg-brand/25 disabled:opacity-45 cursor-pointer"
+              @click="handleCaptureScreenNow"
             >
-              <Timer :size="14" />
-              3 秒延时截游戏画面
+              <Loader2 v-if="capturing" :size="14" class="animate-spin" />
+              <Camera v-else :size="14" />
+              {{ capturing ? "正在抓屏..." : "直接截取当前屏幕" }}
             </button>
           </div>
 
@@ -347,11 +384,11 @@ async function handleClearCustom() {
   </DialogRoot>
 
   <CoverCropModal
-    v-if="capturedFrame"
-    :frame="capturedFrame"
+    v-if="library.pendingCapturedCover"
+    :frame="library.pendingCapturedCover.frame"
     :saving="busy"
     @confirm="handleConfirmCrop"
-    @recapture="handleCaptureScreen(lastCaptureDelayMs)"
-    @cancel="capturedFrame = null"
+    @recapture="handleRecaptureFromCropper"
+    @cancel="library.clearPendingCapturedCover()"
   />
 </template>

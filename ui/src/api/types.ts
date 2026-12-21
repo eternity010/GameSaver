@@ -84,6 +84,11 @@ export interface CapturedScreenFrame {
   height: number;
 }
 
+export interface CaptureArmView {
+  captureId: string;
+  shortcut: string;
+}
+
 export interface GameRecord {
   game_id: string;
   display_name: string;
