@@ -73,6 +73,7 @@ features = [
     "Win32_System_RestartManager",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
 # 显著缩减 Windows MSVC Debug/测试产物磁盘占用（避免三方依赖生成数 GB PDB）并大幅加快链接速度

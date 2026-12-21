@@ -3,6 +3,7 @@ pub mod daemon_bridge;
 pub mod error;
 pub mod events;
 pub mod state;
+pub mod window_state;
 
 use state::DesktopAppState;
 use std::path::PathBuf;
@@ -22,13 +23,20 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let root = default_data_root(app);
-            let app_state = DesktopAppState::initialize(root)
+            let app_state = DesktopAppState::initialize(root.clone())
                 .map_err(|e| std::io::Error::other(e.message))?;
             let (tx, rx) = mpsc::channel();
             app_state.set_daemon_sender(tx);
             app.manage(app_state);
             daemon_bridge::spawn_daemon_bridge(app.handle().clone(), rx);
+            window_state::show_main_window(app.handle(), &root);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                let data_root = window.state::<DesktopAppState>().data_root.clone();
+                window_state::save_main_window(window.app_handle(), &data_root);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::library_list_games,

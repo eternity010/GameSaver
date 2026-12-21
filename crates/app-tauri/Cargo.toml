@@ -27,6 +27,9 @@ tauri-plugin-opener.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 gamesaver-sync-engine = { path = "../sync-engine" }
 regex.workspace = true
