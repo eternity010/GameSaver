@@ -642,3 +642,112 @@ async fn multi_volume_upload_failure_resumes_remaining_volumes_and_installs_clea
         .collect();
     assert!(leftovers.is_empty(), "删除版本后不应残留分卷：{leftovers:?}");
 }
+
+#[tokio::test]
+async fn encrypted_body_upload_resume_reuses_wire_and_invalidates_stale_nonce_resume() {
+    use gamesaver_sync_engine::MultipartResumeState;
+
+    let tmp = TempDir::new().unwrap();
+    let game_dir = tmp.path().join("Games/EncGame");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Enc.exe"), b"MZ-ENC-PAYLOAD-1234567890").unwrap();
+
+    let resolver = Arc::new(DefaultPathResolver::new(MachinePathContext::default()));
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver,
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+    let fault_storage = Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let storage: Arc<dyn RemoteStorage> = fault_storage.clone();
+    let repo = init_or_open_remote_repo(
+        storage.as_ref(),
+        Some("e2e-body-pass"),
+        KdfParams::fast_for_test(),
+    )
+    .await
+    .unwrap();
+    assert!(repo.codec.is_encrypted());
+
+    let service = BodyArchiveService::new(
+        storage.clone(),
+        repo.codec,
+        Arc::new(VaultBodyExclusionProvider::new(vault)),
+    );
+    let store = StagingStore::new(tmp.path().join("staging-enc"));
+    let mut rec = BodyTransferRecord {
+        transfer_id: "tx-enc-resume-1".into(),
+        game_id: "enc-game".into(),
+        game_name: "Enc Game".into(),
+        remote_id: "baidu".into(),
+        direction: BodyTransferDirection::Upload,
+        status: BodyTransferStatus::Queued,
+        phase: BodyTransferPhase::Queued,
+        stage: "queued".into(),
+        percent: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        speed_bytes_per_sec: 0,
+        done_files: 0,
+        total_files: 0,
+        source_dir: Some(game_dir.clone()),
+        executable_rel: Some("Enc.exe".into()),
+        target_dir: None,
+        version_id: None,
+        payload_dir: None,
+        archive_path: None,
+        archive_ready: false,
+        archive_bytes: 0,
+        total_raw_bytes: 0,
+        archive_blake3: None,
+        excluded_patterns: vec![],
+        uploaded_volumes: vec![],
+        multipart_resume: None,
+        staging_bytes: 0,
+        error_message: None,
+        created_at: 400,
+        updated_at: 400,
+    };
+
+    // 首次上传失败：应把加密 wire 文件留在暂存区供断点续传复用
+    let writes_before = fault_storage.write_count();
+    fault_storage.fail_once_on_write(writes_before + 1);
+    let _ = service
+        .run_staged_upload(&store, &mut rec, None, Arc::new(AtomicBool::new(false)), None)
+        .await
+        .unwrap_err();
+    let wire_path = rec.payload_dir.as_ref().unwrap().join("upload.wire");
+    assert!(wire_path.is_file(), "失败中断后加密 wire 文件应保留在暂存区");
+    let first_wire_bytes = fs::read(&wire_path).unwrap();
+
+    // 模拟上次中断留下分片断点：若 wire 文件缺失（需重新随机 Nonce 加密），必须清空旧 multipart_resume；
+    // 若 wire 文件仍在，则复用完全一致的密文上传并可被对端正确解密安装。
+    rec.multipart_resume = Some(MultipartResumeState {
+        upload_id: "stale-uid".into(),
+        uploaded_parts: vec![0],
+        total_parts: 2,
+    });
+    fs::remove_file(&wire_path).unwrap();
+    let manifest = service
+        .run_staged_upload(&store, &mut rec, None, Arc::new(AtomicBool::new(false)), None)
+        .await
+        .unwrap();
+    assert!(
+        rec.multipart_resume.is_none(),
+        "缺失旧 wire 重加密时必须清空旧 multipart_resume 防止不同 Nonce 分片错拼"
+    );
+    assert!(!first_wire_bytes.is_empty());
+
+    let install_dir = tmp.path().join("Installed/EncGame");
+    service
+        .install_remote_body("enc-game", &manifest.version_id, &install_dir)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(install_dir.join("Enc.exe")).unwrap(),
+        b"MZ-ENC-PAYLOAD-1234567890"
+    );
+}

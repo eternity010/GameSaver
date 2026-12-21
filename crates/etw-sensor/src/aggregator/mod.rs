@@ -243,12 +243,12 @@ impl TelemetryAggregator {
 
     /// 定期对照操作系统进程存活态对账：若 ETW `ProcessStop` 偶发丢失或短命进程在 Attach 前已退出，
     /// 及时补发退出状态转换，确保会话绝不永久滞留在「守护运行中」。
-    pub fn reconcile_process_liveness<F>(&mut self, now_ms: i64, mut is_alive: F)
+    pub fn reconcile_process_liveness<F>(&mut self, now_ms: i64, mut is_alive: F) -> Vec<DaemonToAgent>
     where
         F: FnMut(u32) -> bool,
     {
         if self.sessions.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut dead_pids = Vec::new();
         for sess in self.sessions.values() {
@@ -258,10 +258,11 @@ impl TelemetryAggregator {
                 }
             }
         }
-        let mut dummy = Vec::new();
+        let mut out = Vec::new();
         for pid in dead_pids {
-            self.handle_process_stop(now_ms, pid, &mut dummy);
+            self.handle_process_stop(now_ms, pid, &mut out);
         }
+        out
     }
 
     /// 消费单条内核原始事件并产出需要推送给 Agent 的聚合消息

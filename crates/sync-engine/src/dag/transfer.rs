@@ -7,7 +7,7 @@ use crate::pack::{
     build_packs, decode_pack_index, encode_pack_index, verify_and_unpack_all, PackIndex,
     PackIndexEntry, PackInputEntry,
 };
-use gamesaver_save_vault::{CasObjectKind, SnapshotManifest};
+use gamesaver_save_vault::{CasImportPin, CasObjectKind, SnapshotManifest};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 impl SyncCoordinator {
@@ -56,14 +56,15 @@ impl SyncCoordinator {
                     .await?
             }
             DagRelation::Behind { target_tip, .. } => {
+                let mut cas_pin = self.vault.begin_cas_import_pin();
                 let downloaded_objects = self
-                    .ensure_snapshot_objects_local(game_id, &target_tip)
+                    .ensure_snapshot_objects_local(game_id, &target_tip, &mut cas_pin)
                     .await?;
                 let is_dirty = self
                     .vault
                     .inspect_workspace_diff(game_id)
                     .map(|d| d.has_changes)
-                    .unwrap_or(false);
+                    .unwrap_or(true);
                 let workspace_updated = if !is_dirty {
                     let game = self.vault.get_game(game_id)?;
                     self.vault
@@ -71,24 +72,24 @@ impl SyncCoordinator {
                     if game.active_branch == branch_name {
                         self.vault.restore_snapshot(game_id, &target_tip)?;
                     }
+                    // 仅在工作区干净且完成快进恢复后才更新本机远端 ref 与 sync_ref
+                    self.write_local_device_ref(game_id, branch_name, &target_tip)
+                        .await?;
+                    self.vault.upsert_sync_ref(
+                        &self.remote_id,
+                        self.storage.driver_name(),
+                        self.codec.is_encrypted(),
+                        game_id,
+                        branch_name,
+                        Some(&target_tip),
+                    )?;
                     true
                 } else {
-                    // 磁盘存在未提交脏档：拉入对象与元数据，但绝不静默覆盖用户磁盘
-                    self.vault
-                        .upsert_branch_tip(game_id, branch_name, &target_tip, false)?;
+                    // 磁盘存在未提交脏档：绝不推进 branch tip / 远端 ref / sync_ref，
+                    // 保持本地父链真实，待用户提交后正常进入分叉裁决或清理后再快进
                     false
                 };
-                // 同步更新本机远端 ref，宣告已追平
-                self.write_local_device_ref(game_id, branch_name, &target_tip)
-                    .await?;
-                self.vault.upsert_sync_ref(
-                    &self.remote_id,
-                    self.storage.driver_name(),
-                    self.codec.is_encrypted(),
-                    game_id,
-                    branch_name,
-                    Some(&target_tip),
-                )?;
+                drop(cas_pin);
                 SyncExecutionOutcome::PulledFastForward {
                     tip_snapshot_id: target_tip,
                     downloaded_objects,
@@ -110,13 +111,14 @@ impl SyncCoordinator {
                 }
 
                 // 拉取所有分叉远端分支的缺失对象并在本地保留独立冲突分支（绝不对本机自身旧 ref 建冲突分支）
+                let mut cas_pin = self.vault.begin_cas_import_pin();
                 let mut conflict_branches = Vec::new();
                 for r in remote_tips {
                     if r.tip_snapshot_id == local_tip || r.device_id == self.device.device_id {
                         continue;
                     }
                     let _ = self
-                        .ensure_snapshot_objects_local(game_id, &r.tip_snapshot_id)
+                        .ensure_snapshot_objects_local(game_id, &r.tip_snapshot_id, &mut cas_pin)
                         .await?;
                     let c_branch = format!(
                         "conflict/{}-{}",
@@ -127,6 +129,7 @@ impl SyncCoordinator {
                         .upsert_branch_tip(game_id, &c_branch, &r.tip_snapshot_id, true)?;
                     conflict_branches.push(c_branch);
                 }
+                drop(cas_pin);
 
                 SyncExecutionOutcome::ConflictPreserved {
                     local_tip,
@@ -349,6 +352,7 @@ impl SyncCoordinator {
         &self,
         game_id: &str,
         snapshot_id: &str,
+        cas_pin: &mut CasImportPin,
     ) -> Result<usize, SyncError> {
         let manifest = self.vault.get_snapshot_manifest(snapshot_id)?;
         let mut needed: Vec<(String, CasObjectKind)> = Vec::new();
@@ -385,7 +389,7 @@ impl SyncCoordinator {
 
         // 第一轮：先拉回 WholeFile / RegistryTree / ChunkList
         downloaded += self
-            .download_objects_from_packs(game_id, &needed, &idx_map, &mut pack_cache)
+            .download_objects_from_packs(game_id, &needed, &idx_map, &mut pack_cache, cas_pin)
             .await?;
 
         // 第二轮：展开所有 ChunkList 并拉取缺失的分块 Chunk（命中同一 Packfile 时直接走内存缓存）
@@ -402,7 +406,13 @@ impl SyncCoordinator {
             }
         }
         downloaded += self
-            .download_objects_from_packs(game_id, &missing_chunks, &idx_map, &mut pack_cache)
+            .download_objects_from_packs(
+                game_id,
+                &missing_chunks,
+                &idx_map,
+                &mut pack_cache,
+                cas_pin,
+            )
             .await?;
 
         Ok(downloaded)
@@ -414,6 +424,7 @@ impl SyncCoordinator {
         targets: &[(String, CasObjectKind)],
         idx_map: &HashMap<String, (String, PackIndexEntry)>,
         pack_cache: &mut HashMap<String, HashMap<String, Vec<u8>>>,
+        cas_pin: &mut CasImportPin,
     ) -> Result<usize, SyncError> {
         let can_range_direct =
             self.storage.capabilities().supports_range_read && !self.codec.is_encrypted();
@@ -453,8 +464,7 @@ impl SyncCoordinator {
             };
 
             self.vault
-                .cas()
-                .put_raw_compressed_verified(*kind, hash, &zstd_bytes)?;
+                .put_cas_object_pinned(cas_pin, *kind, hash, &zstd_bytes)?;
             downloaded += 1;
         }
         Ok(downloaded)

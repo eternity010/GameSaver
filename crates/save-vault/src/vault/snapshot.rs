@@ -30,6 +30,7 @@ impl Vault {
         req: CommitSnapshotRequest,
         advance_branch_tip: bool,
     ) -> Result<Option<SnapshotSummary>, VaultError> {
+        let _gc_guard = self.cas_gc_lock.read().unwrap();
         let game = self.get_game(&req.game_id)?;
         let rule = self.get_active_rule(&req.game_id)?;
 

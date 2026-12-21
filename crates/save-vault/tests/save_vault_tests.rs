@@ -702,3 +702,145 @@ fn delete_sync_remote_cascades_sync_refs_cleanly() {
     assert!(vault.list_sync_remotes().unwrap().is_empty());
     assert!(vault.list_sync_refs_for_game("demo-game", "main").unwrap().is_empty());
 }
+
+#[test]
+fn cas_import_pin_protects_inflight_objects_from_prune_and_gc() {
+    use gamesaver_save_vault::CasObjectKind;
+
+    let tmp = TempDir::new().unwrap();
+    let resolver = make_resolver(&tmp);
+    let vault = Vault::open_with_registry(
+        tmp.path().join("vault"),
+        resolver,
+        Box::new(InMemoryRegistryBackend::new()),
+    )
+    .unwrap();
+
+    let raw = b"inflight-cloud-object-payload";
+    let expected_hash = blake3::hash(raw).to_hex().to_string();
+    let zstd_payload = zstd::encode_all(&raw[..], 3).unwrap();
+
+    // 在途导入对象尚未被任何本地快照引用，但受 CasImportPin 保护，并发 GC 绝不可误删
+    let mut pin = vault.begin_cas_import_pin();
+    vault
+        .put_cas_object_pinned(&mut pin, CasObjectKind::WholeFile, &expected_hash, &zstd_payload)
+        .unwrap();
+    assert!(vault.cas().exists(&expected_hash));
+
+    let gc_while_pinned = vault.prune_and_gc(RetentionPolicy::default()).unwrap();
+    assert_eq!(gc_while_pinned.removed_cas_objects, 0);
+    assert!(
+        vault.cas().exists(&expected_hash),
+        "pinned inflight CAS object must survive concurrent prune_and_gc"
+    );
+
+    // 释放钉选句柄后，未被引用的孤儿对象应被下次 GC 正常回收
+    drop(pin);
+    let gc_after_drop = vault.prune_and_gc(RetentionPolicy::default()).unwrap();
+    assert_eq!(gc_after_drop.removed_cas_objects, 1);
+    assert!(!vault.cas().exists(&expected_hash));
+}
+
+#[test]
+fn restore_snapshot_rejects_path_traversal_and_untrusted_root_template() {
+    use gamesaver_save_vault::{
+        CasObjectKind, ManifestFileEntry, ObjectStorageRef, SnapshotManifest,
+        MANIFEST_FORMAT_VERSION,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let resolver = make_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/SafeGame");
+    fs::create_dir_all(game_dir.join("saves")).unwrap();
+    fs::write(game_dir.join("saves/legit.sav"), b"legit").unwrap();
+
+    let vault = Vault::open_with_registry(
+        tmp.path().join("vault"),
+        resolver,
+        Box::new(InMemoryRegistryBackend::new()),
+    )
+    .unwrap();
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "safe-game".into(),
+            display_name: "Safe Game".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule("safe-game", make_rule("safe-game", None))
+        .unwrap();
+
+    let payload = b"evil-payload";
+    let hash = blake3::hash(payload).to_hex().to_string();
+    let zstd = zstd::encode_all(&payload[..], 3).unwrap();
+    vault
+        .cas()
+        .put_raw_compressed_verified(CasObjectKind::WholeFile, &hash, &zstd)
+        .unwrap();
+
+    // 1. 构造含 `../` 路径穿越的恶意远程快照清单 -> restore 必须拦截且绝不写出目标外文件
+    let traversal_manifest = SnapshotManifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        game_id: "safe-game".into(),
+        parent_id: None,
+        second_parent_id: None,
+        branch_name: "main".into(),
+        kind: SnapshotKind::Manual,
+        device_id: "attacker".into(),
+        created_at: 1_700_000_001,
+        files: vec![ManifestFileEntry {
+            scope_id: "main".into(),
+            scope_root_template: "<gameRoot>/saves".into(),
+            rel_path: "../../escaped.txt".into(),
+            size: payload.len() as u64,
+            mtime_unix: 1_700_000_001,
+            content_hash: hash.clone(),
+            storage: ObjectStorageRef::WholeFile {
+                object_hash: hash.clone(),
+            },
+        }],
+        registries: vec![],
+    };
+    let bad_sid = vault
+        .import_remote_snapshot_manifest(traversal_manifest, None)
+        .unwrap();
+    let err = vault.restore_snapshot("safe-game", &bad_sid).unwrap_err();
+    assert!(matches!(err, VaultError::RuleEngine(_)));
+    assert!(!tmp.path().join("Games/escaped.txt").exists());
+
+    // 2. 构造不在当前规则内且使用原始绝对路径的恶意 scope_root_template -> 必须拦截
+    let escaped_dir = tmp.path().join("OutsideRoot");
+    fs::create_dir_all(&escaped_dir).unwrap();
+    let untrusted_root_manifest = SnapshotManifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        game_id: "safe-game".into(),
+        parent_id: None,
+        second_parent_id: None,
+        branch_name: "main".into(),
+        kind: SnapshotKind::Manual,
+        device_id: "attacker".into(),
+        created_at: 1_700_000_002,
+        files: vec![ManifestFileEntry {
+            scope_id: "rogue-scope".into(),
+            scope_root_template: escaped_dir.to_string_lossy().into_owned(),
+            rel_path: "pwned.sav".into(),
+            size: payload.len() as u64,
+            mtime_unix: 1_700_000_002,
+            content_hash: hash.clone(),
+            storage: ObjectStorageRef::WholeFile {
+                object_hash: hash,
+            },
+        }],
+        registries: vec![],
+    };
+    let bad_root_sid = vault
+        .import_remote_snapshot_manifest(untrusted_root_manifest, None)
+        .unwrap();
+    let root_err = vault.restore_snapshot("safe-game", &bad_root_sid).unwrap_err();
+    assert!(matches!(root_err, VaultError::RestoreFailed { .. }));
+    assert!(!escaped_dir.join("pwned.sav").exists());
+}

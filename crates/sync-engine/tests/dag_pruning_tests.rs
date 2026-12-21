@@ -232,3 +232,85 @@ fn repair_pruned_dag_and_self_conflicts_cleans_own_fake_conflict_but_keeps_other
         "其他设备的真实多机冲突分支必须完整保留"
     );
 }
+
+#[tokio::test]
+async fn behind_with_dirty_workspace_does_not_advance_branch_tip_or_remote_ref() {
+    let storage: Arc<dyn RemoteStorage> =
+        Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+    let game_id = "dirty-behind-game";
+    let pc_a = TestMachine::new(game_id);
+    let pc_b = TestMachine::new(game_id);
+
+    let sync_a = SyncCoordinator::new(
+        "remote-mem",
+        pc_a.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "pc-a".into(),
+            device_name: "PC A".into(),
+        },
+    );
+    let sync_b = SyncCoordinator::new(
+        "remote-mem",
+        pc_b.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "pc-b".into(),
+            device_name: "PC B".into(),
+        },
+    );
+
+    // 1. 双机共同同步到基线 S1
+    let s1 = pc_a.commit(game_id, b"base-v1", SnapshotKind::Manual, "pc-a");
+    sync_a.sync_game_auto(game_id, "main").await.unwrap();
+    sync_b.sync_game_auto(game_id, "main").await.unwrap();
+    assert_eq!(pc_b.vault.get_branch_tip(game_id, "main").unwrap().as_deref(), Some(s1.as_str()));
+
+    // 2. PC A 推送新进度 S2_remote；PC B 在磁盘写未提交脏档（不 commit）
+    let s2_remote = pc_a.commit(game_id, b"remote-v2", SnapshotKind::Exit, "pc-a");
+    sync_a.sync_game_auto(game_id, "main").await.unwrap();
+    fs::write(pc_b.game_root.join("saves/slot1.sav"), b"local-dirty-uncommitted").unwrap();
+
+    // 3. PC B 自动同步：检测到 Behind + 脏工作区 -> 绝不覆盖磁盘，也绝不提前推进本地 tip / 远端 ref！
+    let rep = sync_b.sync_game_auto(game_id, "main").await.unwrap();
+    assert!(matches!(
+        rep.outcome,
+        SyncExecutionOutcome::PulledFastForward {
+            ref tip_snapshot_id,
+            workspace_updated: false,
+            ..
+        } if tip_snapshot_id == &s2_remote
+    ));
+    assert_eq!(
+        fs::read(pc_b.game_root.join("saves/slot1.sav")).unwrap(),
+        b"local-dirty-uncommitted"
+    );
+    assert_eq!(
+        pc_b.vault.get_branch_tip(game_id, "main").unwrap().as_deref(),
+        Some(s1.as_str()),
+        "dirty Behind sync must NOT prematurely advance local branch tip to remote tip"
+    );
+
+    // 4. PC B 随后提交本地脏档 -> 父节点依然是 S1 -> 下次检查必须正确识别为真分叉 Diverged（LCA = S1）
+    let s2_local = pc_b.commit(game_id, b"local-dirty-uncommitted", SnapshotKind::Manual, "pc-b");
+    let manifest_b = pc_b.vault.get_snapshot_manifest(&s2_local).unwrap();
+    assert_eq!(manifest_b.parent_id.as_deref(), Some(s1.as_str()));
+
+    let status_b = sync_b.inspect_sync_status(game_id, "main").await.unwrap();
+    assert!(
+        matches!(
+            status_b.relation,
+            DagRelation::Diverged {
+                common_ancestor: Some(ref anc),
+                ..
+            } if anc == &s1
+        ),
+        "committing local dirty work after skipped Behind must yield true Diverged, got: {:?}",
+        status_b.relation
+    );
+}

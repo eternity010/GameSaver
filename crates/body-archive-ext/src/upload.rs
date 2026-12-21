@@ -303,19 +303,25 @@ impl BodyArchiveService {
         on_update: &Option<RecordUpdateFn>,
     ) -> Result<(), BodyArchiveError> {
         let zip_remote = format!("{BODIES_PREFIX}/{}/{version_id}.zip", rec.game_id);
-        let upload_file_path = self.prepare_wire_file(payload_dir, archive_path, &zip_remote)?;
-        self.stream_upload_part(
-            store,
-            rec,
-            &zip_remote,
-            &upload_file_path,
-            0,
-            rec.archive_bytes,
-            None,
-            cancel,
-            on_update,
-        )
-        .await
+        let upload_file_path =
+            self.prepare_wire_file(store, rec, payload_dir, archive_path, &zip_remote, "upload.wire")?;
+        let res = self
+            .stream_upload_part(
+                store,
+                rec,
+                &zip_remote,
+                &upload_file_path,
+                0,
+                rec.archive_bytes,
+                None,
+                cancel,
+                on_update,
+            )
+            .await;
+        if res.is_ok() && upload_file_path != archive_path {
+            let _ = fs::remove_file(&upload_file_path);
+        }
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -351,7 +357,15 @@ impl BodyArchiveService {
 
             let remote_name = format!("{version_id}.zip.part{idx:03}");
             let vol_remote = format!("{BODIES_PREFIX}/{}/{remote_name}", rec.game_id);
-            let upload_file = self.prepare_wire_file(payload_dir, &vol_local, &vol_remote)?;
+            let wire_name = format!("upload_vol_{idx:03}.wire");
+            let upload_file = self.prepare_wire_file(
+                store,
+                rec,
+                payload_dir,
+                &vol_local,
+                &vol_remote,
+                &wire_name,
+            )?;
 
             let completed_base: u64 = rec.uploaded_volumes.iter().map(|v| v.bytes).sum();
             let res = self
@@ -369,10 +383,11 @@ impl BodyArchiveService {
                 .await;
 
             let _ = fs::remove_file(&vol_local);
+            res?;
+            // 仅在当前分卷上传成功后才删除加密 wire 文件；若中断则保留同密文供下次安全续传
             if upload_file != vol_local {
                 let _ = fs::remove_file(&upload_file);
             }
-            res?;
 
             rec.multipart_resume = None;
             rec.uploaded_volumes.push(RemoteBodyVolume {
@@ -391,12 +406,24 @@ impl BodyArchiveService {
 
     fn prepare_wire_file(
         &self,
+        store: &StagingStore,
+        rec: &mut BodyTransferRecord,
         payload_dir: &Path,
         plain_path: &Path,
         remote_path: &str,
+        wire_filename: &str,
     ) -> Result<std::path::PathBuf, BodyArchiveError> {
         if self.codec.is_encrypted() {
-            let wire_path = payload_dir.join("upload.wire");
+            let wire_path = payload_dir.join(wire_filename);
+            // 仅当同一分卷的既有加密 wire 文件仍在暂存区且有断点时才复用，防止不同随机 Nonce 的分片拼接损坏密文
+            if rec.multipart_resume.is_some() && wire_path.is_file() {
+                return Ok(wire_path);
+            }
+            if rec.multipart_resume.is_some() {
+                rec.multipart_resume = None;
+                rec.updated_at = now_unix();
+                store.save_record(rec)?;
+            }
             let plain = fs::read(plain_path)?;
             let enc = self.codec.encode(remote_path, &plain)?;
             fs::write(&wire_path, &enc)?;

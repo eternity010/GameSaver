@@ -486,6 +486,7 @@ fn real_windows_named_pipe_sddl_sid_verification_and_etw_replay_loopback() {
                 ..AggregatorConfig::default()
             },
             tick_interval: Duration::from_millis(20),
+            ..DaemonServerConfig::default()
         };
         let mut source = ReplayEventSource::new(vec![RawKernelEvent::ProcessStart {
             ts_ms: 1_700_000_000_000,
@@ -934,5 +935,61 @@ fn excluded_logs_never_trigger_hot_snapshot_or_lock_false_positives() {
                 if snapshot.file_count == 1
         ),
         "real save write must commit hot snapshot cleanly even when excluded Player.log is locked, got: {notes:?}"
+    );
+}
+
+#[test]
+fn daemon_hello_timeout_and_canonical_sddl_deny_before_allow() {
+    use gamesaver_daemon::{run_client_session, DaemonError, DaemonServerConfig};
+
+    #[cfg(windows)]
+    {
+        let sddl = gamesaver_daemon::security::PIPE_DACL_SDDL;
+        let first_deny = sddl.find("(D;").expect("SDDL must have explicit Deny ACEs");
+        let first_allow = sddl.find("(A;").expect("SDDL must have Allow ACEs");
+        assert!(
+            first_deny < first_allow,
+            "Windows canonical DACL order requires Deny ACEs before Allow ACEs: {sddl}"
+        );
+    }
+
+    // 构造一个永远阻塞不发任何字节的僵尸客户端 Reader：服务端必须在 hello_timeout 内主动断开，绝不永久挂死
+    struct SilentBlockingReader(Arc<AtomicBool>);
+    impl std::io::Read for SilentBlockingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            while !self.0.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(0)
+        }
+    }
+
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader = SilentBlockingReader(stop_reader.clone());
+    let writer = Vec::<u8>::new();
+    let mut source = ReplayEventSource::new(vec![]);
+    let cfg = DaemonServerConfig {
+        hello_timeout: Duration::from_millis(180),
+        ..DaemonServerConfig::default()
+    };
+    let start = std::time::Instant::now();
+    let res = run_client_session(
+        reader,
+        writer,
+        "S-1-5-21-1001".into(),
+        NtPathMapper::from_pairs([(r"\Device\HarddiskVolume3", "C:")]),
+        &mut source,
+        &cfg,
+        Arc::new(AtomicBool::new(false)),
+    );
+    stop_reader.store(true, Ordering::Relaxed);
+    assert!(
+        matches!(res, Err(DaemonError::ClientAuth(ref msg)) if msg.contains("超时")),
+        "expected Hello timeout error, got {res:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "Hello timeout should return promptly, elapsed={:?}",
+        start.elapsed()
     );
 }

@@ -307,22 +307,28 @@ pub async fn execute_staged_install_record(
         rec.target_dir = Some(resolved);
     }
 
-    // 替换安装前自动保护已有工作区的未提交存档
+    // 替换安装前自动保护已有工作区的未提交存档（diff 失败必须阻断，严禁盲目覆盖目录）
     let mut safety_snapshot_id = None;
     if existing_game.is_some() && state.vault.get_active_rule(&rec.game_id).is_ok() {
-        if let Ok(diff) = state.vault.inspect_workspace_diff(&rec.game_id) {
-            if diff.has_changes {
-                let device_id = state.device_identity().device_id;
-                if let Some(snap) = state.vault.commit_snapshot(CommitSnapshotRequest {
-                    game_id: rec.game_id.clone(),
-                    kind: SnapshotKind::PreRestore,
-                    device_id,
-                    note: Some("云端本体替换安装前自动保护存档".to_string()),
-                    skip_if_unchanged: true,
-                    pinned: false,
-                })? {
-                    safety_snapshot_id = Some(snap.snapshot_id);
-                }
+        let diff = match state.vault.inspect_workspace_diff(&rec.game_id) {
+            Ok(d) => d,
+            Err(e) => {
+                let payload: AppErrorPayload = e.into();
+                mark_record_failed(app, state, rec, &payload.message);
+                return Err(payload);
+            }
+        };
+        if diff.has_changes {
+            let device_id = state.device_identity().device_id;
+            if let Some(snap) = state.vault.commit_snapshot(CommitSnapshotRequest {
+                game_id: rec.game_id.clone(),
+                kind: SnapshotKind::PreRestore,
+                device_id,
+                note: Some("云端本体替换安装前自动保护存档".to_string()),
+                skip_if_unchanged: true,
+                pinned: false,
+            })? {
+                safety_snapshot_id = Some(snap.snapshot_id);
             }
         }
     }
@@ -388,6 +394,21 @@ pub async fn execute_staged_install_record(
     );
     let mut rule_imported = false;
     let mut saves_restored = false;
+    // 纯净本体替换覆盖后先将本机最新快照（含替换前安全快照）还原回 <gameRoot>，
+    // 确保无论云端处于 UpToDate / Ahead / Behind 都不会丢失目录内存档且工作区保持干净
+    if existing_game.is_some() && state.vault.get_active_rule(&rec.game_id).is_ok() {
+        let local_restore_id = safety_snapshot_id.clone().or_else(|| {
+            state
+                .vault
+                .get_game(&rec.game_id)
+                .ok()
+                .and_then(|g| g.head_snapshot_id)
+        });
+        if let Some(snap_id) = local_restore_id {
+            state.vault.restore_snapshot(&rec.game_id, &snap_id)?;
+            saves_restored = true;
+        }
+    }
     if let Ok(catalog) = coord.list_remote_catalog().await {
         if let Some(rc) = catalog.into_iter().find(|c| c.game_id == rec.game_id) {
             if state.vault.get_active_rule(&rec.game_id).is_err() {

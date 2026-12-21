@@ -165,12 +165,24 @@ impl TelemetryAggregator {
         &mut self,
         ts_ms: i64,
         pid: u32,
-        _out: &mut Vec<DaemonToAgent>,
+        out: &mut Vec<DaemonToAgent>,
     ) {
-        self.open_files.retain(|(p, _), _| *p != pid);
+        // 进程退出前先冲刷该 PID 尚未收到 FileClose 的脏句柄，确保退出瞬间落盘的最后写入不丢失
+        let open_keys: Vec<(u32, u64)> = self
+            .open_files
+            .keys()
+            .filter(|(p, _)| *p == pid)
+            .copied()
+            .collect();
+        for key in open_keys {
+            if let Some(st) = self.open_files.remove(&key) {
+                self.finalize_closed_file(ts_ms, pid, st, out);
+            }
+        }
         self.recent_written_paths.retain(|(p, _), _| *p != pid);
 
-        let Some(sid) = self.pid_to_session.get(&pid).cloned() else {
+        // 立即摘除已退出 PID 的会话归属，彻底防止 Windows PID 复用劫持后续无关进程树
+        let Some(sid) = self.pid_to_session.remove(&pid) else {
             return;
         };
         if let Some(sess) = self.sessions.get_mut(&sid) {

@@ -9,7 +9,9 @@ pub const KERNEL_REGISTRY_PROVIDER_GUID: &str = "70EB4F03-C1DE-4F73-A051-33D13D5
 
 pub const KERNEL_PROCESS_KEYWORDS: u64 = 0x10;
 pub const KERNEL_FILE_KEYWORDS: u64 = 0x1EB0;
-pub const KERNEL_REGISTRY_KEYWORDS: u64 = 0x0F00;
+/// CloseKey (0x0001) | SetValueKey (0x0100) | DeleteValueKey (0x0200) | CreateKey (0x1000) | OpenKey (0x2000)
+/// 剔除高频只读噪音 QueryValueKey (0x0400) 与 EnumerateKey (0x0800)，保留句柄打开/关闭以解析空 KeyName
+pub const KERNEL_REGISTRY_KEYWORDS: u64 = 0x3301;
 
 #[derive(Debug, Error)]
 pub enum SensorError {

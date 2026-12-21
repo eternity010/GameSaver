@@ -16,7 +16,8 @@ const session = useSessionStore();
 </script>
 
 <template>
-  <section class="mx-auto max-w-6xl space-y-6 p-6">
+  <section class="flex-1 overflow-y-auto p-6">
+    <div class="mx-auto max-w-6xl space-y-6">
     <div
       class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-surface p-5"
     >
@@ -124,6 +125,7 @@ const session = useSessionStore();
           <span v-else class="text-slate-400">首玩自动学习</span>
         </div>
       </article>
+    </div>
     </div>
   </section>
 </template>

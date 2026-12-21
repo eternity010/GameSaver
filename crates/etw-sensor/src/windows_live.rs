@@ -17,13 +17,114 @@ use ferrisetw::trace::{TraceTrait, UserTrace};
 #[cfg(windows)]
 use ferrisetw::EventRecord;
 #[cfg(windows)]
+use std::collections::HashMap;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::thread::JoinHandle;
 #[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Windows `Kernel-File` Event 12 (`Create`) 的 `CreateOptions` 字段高 8 位存放 `CreateDisposition`
+/// (`FILE_SUPERSEDE=0`, `FILE_OPEN=1`, `FILE_CREATE=2`, `FILE_OPEN_IF=3`, `FILE_OVERWRITE=4`, `FILE_OVERWRITE_IF=5`)。
+#[cfg(windows)]
+pub fn extract_create_disposition(raw_create_options: u32) -> u32 {
+    (raw_create_options >> 24) & 0xFF
+}
+
+/// Windows `Kernel-File` 删除事件 ID 判定：`18` 为 `SetDelete`，`26` 为 `DeletePath`；`20` 为 `DirEnum` 绝非删除。
+#[cfg(windows)]
+pub fn is_file_delete_event_id(event_id: u16) -> bool {
+    matches!(event_id, 18 | 26)
+}
+
+#[cfg(windows)]
+const MAX_CACHED_REG_KEYS: usize = 16_384;
+
+/// 追踪 `Kernel-Registry` 的 `KeyObject -> NT Key Path` 映射，解决 Windows 10/11 上
+/// `SetValueKey(5)` / `DeleteValueKey(6)` 经常返回空 `KeyName` 的问题。
+#[cfg(windows)]
+#[derive(Default)]
+pub struct RegistryKeyHandleCache {
+    handles: HashMap<u64, String>,
+}
+
+#[cfg(windows)]
+impl RegistryKeyHandleCache {
+    pub fn on_open_or_create(
+        &mut self,
+        key_obj: u64,
+        base_obj: u64,
+        base_name: &str,
+        rel_name: &str,
+    ) {
+        if key_obj == 0 {
+            return;
+        }
+        let rel = rel_name.trim_matches('\0').trim();
+        let base = base_name.trim_matches('\0').trim();
+        let resolved = if rel.starts_with('\\') {
+            rel.to_string()
+        } else if !base.is_empty() {
+            if rel.is_empty() {
+                base.to_string()
+            } else {
+                format!("{}\\{}", base.trim_end_matches('\\'), rel.trim_start_matches('\\'))
+            }
+        } else if base_obj != 0 {
+            if let Some(parent) = self.handles.get(&base_obj) {
+                if rel.is_empty() {
+                    parent.clone()
+                } else {
+                    format!(
+                        "{}\\{}",
+                        parent.trim_end_matches('\\'),
+                        rel.trim_start_matches('\\')
+                    )
+                }
+            } else {
+                rel.to_string()
+            }
+        } else {
+            rel.to_string()
+        };
+
+        if !resolved.is_empty() {
+            if self.handles.len() >= MAX_CACHED_REG_KEYS && !self.handles.contains_key(&key_obj) {
+                self.handles.clear();
+            }
+            self.handles.insert(key_obj, resolved);
+        }
+    }
+
+    pub fn on_close(&mut self, key_obj: u64) {
+        if key_obj != 0 {
+            self.handles.remove(&key_obj);
+        }
+    }
+
+    pub fn resolve_for_value_op(&self, key_obj: u64, explicit_name: &str) -> String {
+        let trimmed = explicit_name.trim_matches('\0').trim();
+        if trimmed.starts_with('\\') {
+            return trimmed.to_string();
+        }
+        if key_obj != 0 {
+            if let Some(cached) = self.handles.get(&key_obj) {
+                if trimmed.is_empty() {
+                    return cached.clone();
+                }
+                return format!(
+                    "{}\\{}",
+                    cached.trim_end_matches('\\'),
+                    trimmed.trim_start_matches('\\')
+                );
+            }
+        }
+        trimmed.to_string()
+    }
+}
 
 /// 真实 Windows 纯内存三合一实时 ETW 传感器（零 `.etl` 落盘，零 `logman` 子进程）
 #[cfg(windows)]
@@ -85,13 +186,14 @@ impl EtwEventSource for WindowsLiveEtwSource {
 
         let reg_sink = sink;
         let reg_gate = self.io_enabled.clone();
+        let reg_cache = Arc::new(Mutex::new(RegistryKeyHandleCache::default()));
         let reg_provider = Provider::by_guid(KERNEL_REGISTRY_PROVIDER_GUID)
             .any(KERNEL_REGISTRY_KEYWORDS)
             .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
                 if !reg_gate.load(Ordering::Relaxed) {
                     return;
                 }
-                handle_registry_event(record, schema_locator, &reg_sink);
+                handle_registry_event(record, schema_locator, &reg_cache, &reg_sink);
             })
             .build();
 
@@ -212,16 +314,30 @@ fn handle_file_event(
     };
     let parser = Parser::create(record, &schema);
     let ts_ms = now_unix_ms();
-    let file_obj: u64 = parser.try_parse("FileObject").unwrap_or(0);
+    let event_id = record.event_id();
+    let file_obj: u64 = parser
+        .try_parse::<u64>("FileObject")
+        .ok()
+        .filter(|&v| v != 0)
+        .or_else(|| parser.try_parse::<u64>("FileKey").ok())
+        .unwrap_or(0);
 
-    match record.event_id() {
-        // Create (12) / NameCreate (10)
-        10 | 12 => {
+    match event_id {
+        // NameCreate (10) / Create (12) / CreateNewFile (30)
+        10 | 12 | 30 => {
             let nt_path: String = parser
                 .try_parse("FileName")
                 .or_else(|_| parser.try_parse("OpenPath"))
                 .unwrap_or_default();
-            let create_disposition: u32 = parser.try_parse("CreateOptions").unwrap_or(0);
+            let raw_opts: u32 = parser.try_parse("CreateOptions").unwrap_or(0);
+            let create_disposition = match event_id {
+                12 => extract_create_disposition(raw_opts),
+                30 => {
+                    let disp = extract_create_disposition(raw_opts);
+                    if disp == 0 { 2 } else { disp }
+                }
+                _ => 0,
+            };
             if !nt_path.is_empty() && file_obj != 0 {
                 let _ = sink.try_send(RawKernelEvent::FileCreate {
                     ts_ms,
@@ -271,8 +387,8 @@ fn handle_file_event(
                 });
             }
         }
-        // DeletePath (26) / SetDelete (20)
-        20 | 26 if file_obj != 0 => {
+        // SetDelete (18) / DeletePath (26) —— 注意 20 是 DirEnum，绝非删除
+        id if is_file_delete_event_id(id) && file_obj != 0 => {
             let _ = sink.try_send(RawKernelEvent::FileDelete {
                 ts_ms,
                 pid,
@@ -295,6 +411,7 @@ fn handle_file_event(
 fn handle_registry_event(
     record: &EventRecord,
     schema_locator: &SchemaLocator,
+    key_cache: &Mutex<RegistryKeyHandleCache>,
     sink: &Sender<RawKernelEvent>,
 ) {
     let pid = record.process_id();
@@ -307,13 +424,42 @@ fn handle_registry_event(
     let parser = Parser::create(record, &schema);
     let ts_ms = now_unix_ms();
 
-    // SetValueKey (5) / DeleteValueKey (6)
     match record.event_id() {
+        // CreateKey (1) / OpenKey (2)：登记 KeyObject -> 完整 NT 注册表路径
+        1 | 2 => {
+            let status: u32 = parser.try_parse("Status").unwrap_or(0);
+            if status != 0 {
+                return;
+            }
+            let key_obj: u64 = parser.try_parse("KeyObject").unwrap_or(0);
+            let base_obj: u64 = parser.try_parse("BaseObject").unwrap_or(0);
+            let base_name: String = parser.try_parse("BaseName").unwrap_or_default();
+            let rel_name: String = parser
+                .try_parse("RelativeName")
+                .or_else(|_| parser.try_parse("KeyName"))
+                .unwrap_or_default();
+            if let Ok(mut cache) = key_cache.lock() {
+                cache.on_open_or_create(key_obj, base_obj, &base_name, &rel_name);
+            }
+        }
+        // CloseKey (13)：释放已关闭句柄防止内存膨胀或指针复用误匹配
+        13 => {
+            let key_obj: u64 = parser.try_parse("KeyObject").unwrap_or(0);
+            if let Ok(mut cache) = key_cache.lock() {
+                cache.on_close(key_obj);
+            }
+        }
+        // SetValueKey (5)
         5 => {
-            let key_nt_path: String = parser
+            let key_obj: u64 = parser.try_parse("KeyObject").unwrap_or(0);
+            let explicit: String = parser
                 .try_parse("KeyName")
                 .or_else(|_| parser.try_parse("RelativeName"))
                 .unwrap_or_default();
+            let key_nt_path = key_cache
+                .lock()
+                .map(|c| c.resolve_for_value_op(key_obj, &explicit))
+                .unwrap_or(explicit);
             let value_name: String = parser.try_parse("ValueName").unwrap_or_default();
             let value_type: u32 = parser.try_parse("Type").unwrap_or(0);
             let data_len: u32 = parser.try_parse("DataSize").unwrap_or(0);
@@ -328,11 +474,17 @@ fn handle_registry_event(
                 });
             }
         }
+        // DeleteValueKey (6)
         6 => {
-            let key_nt_path: String = parser
+            let key_obj: u64 = parser.try_parse("KeyObject").unwrap_or(0);
+            let explicit: String = parser
                 .try_parse("KeyName")
                 .or_else(|_| parser.try_parse("RelativeName"))
                 .unwrap_or_default();
+            let key_nt_path = key_cache
+                .lock()
+                .map(|c| c.resolve_for_value_op(key_obj, &explicit))
+                .unwrap_or(explicit);
             let value_name: String = parser.try_parse("ValueName").unwrap_or_default();
             if !key_nt_path.is_empty() {
                 let _ = sink.try_send(RawKernelEvent::RegDeleteVal {

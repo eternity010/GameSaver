@@ -325,6 +325,7 @@ async function handleDiscardTransfer(transferId: string) {
         v-if="uploadTask"
         :task="uploadTask"
         :busy="Boolean(notifications.busyTransferIds[uploadTask.transferId])"
+        :cancelling="Boolean(notifications.cancellingTransferIds[uploadTask.transferId])"
         test-id="body-upload-progress"
         class="mt-3"
         @cancel="handleCancelTransfer"

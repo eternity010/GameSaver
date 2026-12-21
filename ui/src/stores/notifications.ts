@@ -94,6 +94,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
   const history = ref<NotificationEntry[]>([]);
   const panelOpen = ref(false);
   const busyTransferIds = ref<Record<string, boolean>>({});
+  const cancellingTransferIds = ref<Record<string, boolean>>({});
 
   const runningTasks = computed(() => tasks.value.filter((t) => t.status === "running"));
   const primaryRunningTask = computed(() => runningTasks.value[0] ?? null);
@@ -203,15 +204,15 @@ export const useNotificationsStore = defineStore("notifications", () => {
   }
 
   async function cancelTransfer(transferId: string): Promise<BodyTransferRecordView> {
-    busyTransferIds.value = { ...busyTransferIds.value, [transferId]: true };
+    cancellingTransferIds.value = { ...cancellingTransferIds.value, [transferId]: true };
     try {
       const updated = await bodyExtCancelTransfer(transferId);
       upsertTask(viewToTaskItem(updated));
       return updated;
     } finally {
-      const next = { ...busyTransferIds.value };
+      const next = { ...cancellingTransferIds.value };
       delete next[transferId];
-      busyTransferIds.value = next;
+      cancellingTransferIds.value = next;
     }
   }
 
@@ -305,6 +306,7 @@ export const useNotificationsStore = defineStore("notifications", () => {
     history,
     panelOpen,
     busyTransferIds,
+    cancellingTransferIds,
     runningTasks,
     primaryRunningTask,
     recoverableTasks,

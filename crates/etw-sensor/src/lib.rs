@@ -12,4 +12,7 @@ pub use events::{
 };
 pub use nt_paths::NtPathMapper;
 #[cfg(windows)]
-pub use windows_live::WindowsLiveEtwSource;
+pub use windows_live::{
+    extract_create_disposition, is_file_delete_event_id, RegistryKeyHandleCache,
+    WindowsLiveEtwSource,
+};

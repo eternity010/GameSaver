@@ -324,3 +324,62 @@ fn unity_player_settings_anchor_parses_real_2022_layout_skips_versions_and_avoid
     );
     assert!(fp.basis_detail.contains("HT3Studio/DreamOfLadyZombie"));
 }
+
+#[test]
+fn path_starts_with_ci_resolves_parent_traversal_and_unreal_engine_product_never_collides() {
+    use gamesaver_rule_engine::{
+        normalize_for_compare, path_starts_with_ci, strip_prefix_ci, PeMetadata,
+    };
+    use std::path::Path;
+
+    // 1. 词法归一化必须拦截 `..` 逃逸与 `.` 伪装
+    assert!(!path_starts_with_ci(
+        Path::new(r"E:\ManagedLib\..\VictimGame"),
+        Path::new(r"E:\ManagedLib"),
+    ));
+    assert_eq!(
+        normalize_for_compare(Path::new(r"E:\ManagedLib\.")),
+        normalize_for_compare(Path::new(r"E:\ManagedLib")),
+    );
+    assert!(strip_prefix_ci(
+        Path::new(r"E:\ManagedLib\..\VictimGame"),
+        Path::new(r"E:\ManagedLib"),
+    )
+    .is_none());
+
+    // 2. 两款不同 UE 游戏若 PE ProductName 同为 "Unreal Engine"，绝不可碰撞为同一个 game_id
+    let tmp = TempDir::new().unwrap();
+    let ue_a = tmp.path().join("AlphaQuest");
+    let ue_b = tmp.path().join("BetaOdyssey");
+    fs::create_dir_all(&ue_a).unwrap();
+    fs::create_dir_all(&ue_b).unwrap();
+    fs::write(ue_a.join("AlphaQuest.exe"), b"MZ-A").unwrap();
+    fs::write(ue_b.join("BetaOdyssey.exe"), b"MZ-B").unwrap();
+
+    let generic_ue_pe = PeMetadata {
+        company_name: Some("Epic Games, Inc.".into()),
+        product_name: Some("Unreal Engine".into()),
+        file_description: None,
+        original_filename: None,
+    };
+    let id_a = derive_game_identity(&IdentityProbeInput {
+        install_root: &ue_a,
+        executable_rel: Path::new("AlphaQuest.exe"),
+        display_name: "AlphaQuest",
+        platform_source: PlatformSource::Local,
+        platform_app_id: None,
+        pe_metadata: Some(&generic_ue_pe),
+    });
+    let id_b = derive_game_identity(&IdentityProbeInput {
+        install_root: &ue_b,
+        executable_rel: Path::new("BetaOdyssey.exe"),
+        display_name: "BetaOdyssey",
+        platform_source: PlatformSource::Local,
+        platform_app_id: None,
+        pe_metadata: Some(&generic_ue_pe),
+    });
+    assert_ne!(
+        id_a.game_id, id_b.game_id,
+        "distinct Unreal Engine games must never collide on generic PE ProductName"
+    );
+}

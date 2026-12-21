@@ -1,6 +1,6 @@
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
-use gamesaver_rule_engine::path_starts_with_ci;
+use gamesaver_rule_engine::{normalize_for_compare, path_starts_with_ci};
 use gamesaver_save_vault::{CommitSnapshotRequest, GameRecord, SnapshotKind};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -215,29 +215,28 @@ pub fn uninstall_managed_body_inner(
 
     // 绝对安全红线：仅允许删除严格位于统一托管库根目录内的子目录，绝不误删 Steam 或外部原始目录
     let strictly_inside = path_starts_with_ci(&game.install_root, &lib_root)
-        && !game.install_root.eq_ignore_ascii_case(&lib_root);
+        && normalize_for_compare(&game.install_root) != normalize_for_compare(&lib_root);
     if !strictly_inside {
         return Err(AppErrorPayload::validation(
             "安全拦截：该游戏不在统一单机托管库目录内，仅允许卸载统一托管库中的副本",
         ));
     }
 
-    // 卸载前若受保护存档有未提交变更，自动落一条安全快照以防 <gameRoot> 内存档丢失
+    // 卸载前若受保护存档有未提交变更，自动落一条安全快照以防 <gameRoot> 内存档丢失（diff 检查失败必须中断）
     let mut safety_snapshot_id = None;
     if state.vault.get_active_rule(game_id).is_ok() {
-        if let Ok(diff) = state.vault.inspect_workspace_diff(game_id) {
-            if diff.has_changes {
-                let device_id = state.device_identity().device_id;
-                if let Some(snap) = state.vault.commit_snapshot(CommitSnapshotRequest {
-                    game_id: game_id.to_string(),
-                    kind: SnapshotKind::PreRestore,
-                    device_id,
-                    note: Some("卸载本地托管本体前自动存档保护".to_string()),
-                    skip_if_unchanged: true,
-                    pinned: false,
-                })? {
-                    safety_snapshot_id = Some(snap.snapshot_id);
-                }
+        let diff = state.vault.inspect_workspace_diff(game_id)?;
+        if diff.has_changes {
+            let device_id = state.device_identity().device_id;
+            if let Some(snap) = state.vault.commit_snapshot(CommitSnapshotRequest {
+                game_id: game_id.to_string(),
+                kind: SnapshotKind::PreRestore,
+                device_id,
+                note: Some("卸载本地托管本体前自动存档保护".to_string()),
+                skip_if_unchanged: true,
+                pinned: false,
+            })? {
+                safety_snapshot_id = Some(snap.snapshot_id);
             }
         }
     }

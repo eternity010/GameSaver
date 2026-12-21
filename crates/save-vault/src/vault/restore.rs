@@ -5,12 +5,13 @@ use crate::error::VaultError;
 use crate::manifest::{ManifestFileEntry, SnapshotKind, SnapshotManifest};
 use crate::registry::RegistryTree;
 use gamesaver_rule_engine::{
-    compile_ci_globset, FileScopeRule, RegistryScopeRule, SaveRuleDocument, ScopeRule,
+    compile_ci_globset, FileScopeRule, RegistryScopeRule, RuleEngineError, SaveRuleDocument,
+    ScopeRule,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 impl Vault {
@@ -224,9 +225,8 @@ impl Vault {
     ) -> Result<Vec<(ManifestFileEntry, PathBuf)>, VaultError> {
         let mut staged = Vec::with_capacity(manifest.files.len());
         for entry in &manifest.files {
-            let stage_path = staging_dir
-                .join(&entry.scope_id)
-                .join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let safe_rel = validate_manifest_entry_paths(&entry.scope_id, &entry.rel_path)?;
+            let stage_path = staging_dir.join(&entry.scope_id).join(&safe_rel);
             self.cas
                 .extract_file_verified(&entry.storage, &entry.content_hash, &stage_path)?;
             staged.push((entry.clone(), stage_path));
@@ -283,18 +283,18 @@ impl Vault {
         let mut target_keys: HashSet<(String, String)> = HashSet::new();
 
         for (entry, staged_path) in staged_files {
-            let root_tpl = file_rules_by_id
-                .get(entry.scope_id.as_str())
-                .map(|r| r.root.as_str())
-                .unwrap_or(entry.scope_root_template.as_str());
+            let safe_rel = validate_manifest_entry_paths(&entry.scope_id, &entry.rel_path)?;
+            let root_tpl = resolve_entry_root_template(
+                &file_rules_by_id,
+                &entry.scope_id,
+                &entry.scope_root_template,
+            )?;
             let resolved = self.resolver.resolve_file_template(
                 root_tpl,
                 &game.install_root,
                 game.steam_id_override.as_deref(),
             )?;
-            let dest = resolved
-                .canonical_root
-                .join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dest = resolved.canonical_root.join(&safe_rel);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -322,18 +322,22 @@ impl Vault {
                     }
                 }
             }
-            let root_tpl = file_rules_by_id
-                .get(prev.scope_id.as_str())
-                .map(|r| r.root.as_str())
-                .unwrap_or(prev.scope_root_template.as_str());
+            let Ok(safe_rel) = validate_manifest_entry_paths(&prev.scope_id, &prev.rel_path) else {
+                continue;
+            };
+            let Ok(root_tpl) = resolve_entry_root_template(
+                &file_rules_by_id,
+                &prev.scope_id,
+                &prev.scope_root_template,
+            ) else {
+                continue;
+            };
             if let Ok(resolved) = self.resolver.resolve_file_template(
                 root_tpl,
                 &game.install_root,
                 game.steam_id_override.as_deref(),
             ) {
-                let stale = resolved
-                    .canonical_root
-                    .join(prev.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let stale = resolved.canonical_root.join(&safe_rel);
                 if stale.is_file() {
                     fs::remove_file(&stale)?;
                     files_removed += 1;
@@ -392,10 +396,16 @@ impl Vault {
         let mut pre_keys: HashSet<(String, String)> = HashSet::new();
         for (entry, staged_path) in pre_staged_files {
             pre_keys.insert((entry.scope_id.clone(), entry.rel_path.to_ascii_lowercase()));
-            let root_tpl = file_rules_by_id
-                .get(entry.scope_id.as_str())
-                .map(|r| r.root.as_str())
-                .unwrap_or(entry.scope_root_template.as_str());
+            let Ok(safe_rel) = validate_manifest_entry_paths(&entry.scope_id, &entry.rel_path) else {
+                continue;
+            };
+            let Ok(root_tpl) = resolve_entry_root_template(
+                &file_rules_by_id,
+                &entry.scope_id,
+                &entry.scope_root_template,
+            ) else {
+                continue;
+            };
             let Ok(resolved) = self.resolver.resolve_file_template(
                 root_tpl,
                 &game.install_root,
@@ -403,9 +413,7 @@ impl Vault {
             ) else {
                 continue;
             };
-            let dest = resolved
-                .canonical_root
-                .join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dest = resolved.canonical_root.join(&safe_rel);
             // 若当前磁盘内容已经等于 pre_restore，则跳过改写（避免碰仍被锁定的未改文件）
             if let Ok(existing) = fs::read(&dest) {
                 if blake3::hash(&existing).to_hex().as_str() == entry.content_hash.as_str() {
@@ -427,18 +435,22 @@ impl Vault {
             if pre_keys.contains(&key) {
                 continue;
             }
-            let root_tpl = file_rules_by_id
-                .get(target.scope_id.as_str())
-                .map(|r| r.root.as_str())
-                .unwrap_or(target.scope_root_template.as_str());
+            let Ok(safe_rel) = validate_manifest_entry_paths(&target.scope_id, &target.rel_path) else {
+                continue;
+            };
+            let Ok(root_tpl) = resolve_entry_root_template(
+                &file_rules_by_id,
+                &target.scope_id,
+                &target.scope_root_template,
+            ) else {
+                continue;
+            };
             if let Ok(resolved) = self.resolver.resolve_file_template(
                 root_tpl,
                 &game.install_root,
                 game.steam_id_override.as_deref(),
             ) {
-                let extra = resolved
-                    .canonical_root
-                    .join(target.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let extra = resolved.canonical_root.join(&safe_rel);
                 let _ = fs::remove_file(&extra);
             }
         }
@@ -451,6 +463,98 @@ impl Vault {
             }
         }
     }
+}
+
+fn validate_manifest_entry_paths(scope_id: &str, rel_path: &str) -> Result<PathBuf, VaultError> {
+    let sid = scope_id.trim();
+    if sid.is_empty()
+        || sid == "."
+        || sid == ".."
+        || sid.contains("..")
+        || sid
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control())
+    {
+        return Err(VaultError::RuleEngine(RuleEngineError::UnsafePath {
+            path: scope_id.to_string(),
+            reason: "快照清单包含非法 scope_id（存在路径穿越或控制字符）".to_string(),
+        }));
+    }
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+    {
+        return Err(VaultError::RuleEngine(RuleEngineError::UnsafePath {
+            path: rel_path.to_string(),
+            reason: "快照清单包含空路径或绝对路径".to_string(),
+        }));
+    }
+    let normalized = rel_path.replace('\\', "/");
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.contains(':') || s.chars().any(char::is_control) {
+                    return Err(VaultError::RuleEngine(RuleEngineError::UnsafePath {
+                        path: rel_path.to_string(),
+                        reason: "快照清单路径包含非法盘符或控制字符".to_string(),
+                    }));
+                }
+                clean.push(seg);
+            }
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_)
+            | Component::CurDir => {
+                return Err(VaultError::RuleEngine(RuleEngineError::UnsafePath {
+                    path: rel_path.to_string(),
+                    reason: "快照清单路径禁止包含 `..`、`.` 或绝对根目录".to_string(),
+                }));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(VaultError::RuleEngine(RuleEngineError::UnsafePath {
+            path: rel_path.to_string(),
+            reason: "快照清单相对路径不能为空".to_string(),
+        }));
+    }
+    Ok(clean)
+}
+
+fn resolve_entry_root_template<'a>(
+    file_rules_by_id: &HashMap<&str, &'a FileScopeRule>,
+    scope_id: &str,
+    entry_template: &'a str,
+) -> Result<&'a str, VaultError> {
+    if let Some(r) = file_rules_by_id.get(scope_id) {
+        return Ok(r.root.as_str());
+    }
+    let trimmed = entry_template.trim();
+    let allowed_placeholder = [
+        "<gameRoot>",
+        "<winAppData>",
+        "<winLocalAppData>",
+        "<winLocalLow>",
+        "<winDocuments>",
+        "<winSavedGames>",
+        "<winPublicDocuments>",
+        "<steamUserdata>",
+        "<steamInstall>",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p));
+    if !allowed_placeholder || trimmed.contains("..") {
+        return Err(VaultError::RuleEngine(RuleEngineError::UnsafePath {
+            path: entry_template.to_string(),
+            reason: format!(
+                "快照作用域 `{scope_id}` 不在当前生效规则中且模板未使用受信任路径变量"
+            ),
+        }));
+    }
+    Ok(trimmed)
 }
 
 fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {

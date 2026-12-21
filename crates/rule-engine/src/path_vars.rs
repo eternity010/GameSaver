@@ -581,11 +581,49 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 
 pub fn normalize_for_compare(path: &Path) -> String {
     let clean = strip_verbatim_prefix(path);
-    clean
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+    let raw = clean.to_string_lossy().replace('\\', "/");
+    let (prefix, rest) = if raw.len() >= 2 && raw.as_bytes()[1] == b':' {
+        (raw[..2].to_ascii_lowercase(), raw[2..].trim_start_matches('/'))
+    } else if let Some(unc) = raw.strip_prefix("//") {
+        ("//".to_string(), unc)
+    } else if let Some(rooted) = raw.strip_prefix('/') {
+        ("/".to_string(), rooted)
+    } else {
+        (String::new(), raw.as_str())
+    };
+
+    let mut stack: Vec<String> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = stack.last() {
+                    if last != ".." {
+                        stack.pop();
+                    } else {
+                        stack.push("..".to_string());
+                    }
+                } else if prefix.is_empty() {
+                    stack.push("..".to_string());
+                }
+            }
+            other => stack.push(other.to_ascii_lowercase()),
+        }
+    }
+
+    if prefix == "/" {
+        format!("/{}", stack.join("/"))
+    } else if prefix == "//" {
+        format!("//{}", stack.join("/"))
+    } else if !prefix.is_empty() {
+        if stack.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}/{}", stack.join("/"))
+        }
+    } else {
+        stack.join("/")
+    }
 }
 
 pub fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
@@ -598,17 +636,32 @@ pub fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
 }
 
 pub fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
+    if path.components().any(|c| matches!(c, Component::ParentDir))
+        || base.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
     if !path_starts_with_ci(path, base) {
         return None;
     }
     let clean_p = strip_verbatim_prefix(path);
     let clean_b = strip_verbatim_prefix(base);
-    let p_str = clean_p.to_string_lossy().replace('\\', "/");
+    let p_str = clean_p
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
     let b_str = clean_b
         .to_string_lossy()
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string();
+    if p_str.len() < b_str.len() || !p_str[..b_str.len()].eq_ignore_ascii_case(&b_str) {
+        let p_norm = normalize_for_compare(path);
+        let b_norm = normalize_for_compare(base);
+        let rest = p_norm.get(b_norm.len()..)?.trim_start_matches('/');
+        return Some(PathBuf::from(rest));
+    }
     let rest = p_str.get(b_str.len()..)?.trim_start_matches('/');
     Some(PathBuf::from(rest))
 }

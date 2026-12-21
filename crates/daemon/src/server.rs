@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -21,6 +21,7 @@ pub struct DaemonServerConfig {
     pub pipe_name: String,
     pub aggregator: AggregatorConfig,
     pub tick_interval: Duration,
+    pub hello_timeout: Duration,
 }
 
 impl Default for DaemonServerConfig {
@@ -29,14 +30,15 @@ impl Default for DaemonServerConfig {
             pipe_name: PIPE_NAME.to_string(),
             aggregator: AggregatorConfig::default(),
             tick_interval: Duration::from_millis(100),
+            hello_timeout: Duration::from_secs(5),
         }
     }
 }
 
 /// 协议会话主循环：可运行于真实 Windows Named Pipe，也可直接跑在内存双工流/测试管道上。
 pub fn run_client_session<R, W>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     verified_user_sid: String,
     mapper: NtPathMapper,
     etw_source: &mut dyn EtwEventSource,
@@ -47,13 +49,87 @@ where
     R: Read + Send + 'static,
     W: Write,
 {
-    // 1. 首帧握手（校验协议版本）
-    let hello: AgentToDaemon = read_frame(&mut reader)?;
+    run_client_session_internal(
+        reader,
+        writer,
+        verified_user_sid,
+        mapper,
+        etw_source,
+        config,
+        shutdown,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_client_session_internal<R, W>(
+    mut reader: R,
+    mut writer: W,
+    verified_user_sid: String,
+    mapper: NtPathMapper,
+    etw_source: &mut dyn EtwEventSource,
+    config: &DaemonServerConfig,
+    shutdown: Arc<AtomicBool>,
+    cancel_io: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), DaemonError>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
+    let (cmd_tx, cmd_rx) = bounded::<Result<AgentToDaemon, IpcError>>(256);
+    let reader_shutdown = shutdown.clone();
+    let reader_thread = thread::spawn(move || {
+        while !reader_shutdown.load(Ordering::Relaxed) {
+            let msg = read_frame::<_, AgentToDaemon>(&mut reader);
+            let is_err = msg.is_err();
+            if cmd_tx.send(msg).is_err() || is_err {
+                break;
+            }
+        }
+    });
+
+    let finish_reader = |cancel: &Option<Arc<dyn Fn() + Send + Sync>>,
+                         handle: thread::JoinHandle<()>| {
+        if let Some(c) = cancel {
+            c();
+            // 仅在存在真实取消通道（如 Windows Overlapped Pipe）时同步 join，确保句柄先关闭再重建管道
+            let _ = handle.join();
+        }
+    };
+
+    // 1. 首帧握手（有界超时 + 响应 shutdown，防止僵尸客户端永久挂死单实例服务端）
+    let hello_deadline = Instant::now() + config.hello_timeout;
+    let hello = loop {
+        if shutdown.load(Ordering::Relaxed) {
+            finish_reader(&cancel_io, reader_thread);
+            return Ok(());
+        }
+        let Some(remaining) = hello_deadline.checked_duration_since(Instant::now()) else {
+            finish_reader(&cancel_io, reader_thread);
+            return Err(DaemonError::ClientAuth(
+                "等待客户端 Hello 握手超时".to_string(),
+            ));
+        };
+        let poll = remaining.min(Duration::from_millis(100));
+        match cmd_rx.recv_timeout(poll) {
+            Ok(Ok(frame)) => break frame,
+            Ok(Err(e)) => {
+                finish_reader(&cancel_io, reader_thread);
+                return Err(DaemonError::Ipc(e));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                finish_reader(&cancel_io, reader_thread);
+                return Err(DaemonError::Ipc(IpcError::Disconnected));
+            }
+        }
+    };
     match hello {
         AgentToDaemon::Hello {
             protocol_version, ..
         } => {
             if protocol_version != IPC_PROTOCOL_VERSION {
+                finish_reader(&cancel_io, reader_thread);
                 return Err(DaemonError::Ipc(IpcError::UnsupportedProtocolVersion {
                     got: protocol_version,
                     expected: IPC_PROTOCOL_VERSION,
@@ -61,6 +137,7 @@ where
             }
         }
         _ => {
+            finish_reader(&cancel_io, reader_thread);
             return Err(DaemonError::ClientAuth(
                 "首帧必须为 AgentToDaemon::Hello".to_string(),
             ));
@@ -68,9 +145,12 @@ where
     }
 
     let (raw_tx, mut raw_rx) = bounded::<RawKernelEvent>(config.aggregator.max_buffered_events);
-    etw_source.start(raw_tx)?;
+    if let Err(e) = etw_source.start(raw_tx) {
+        finish_reader(&cancel_io, reader_thread);
+        return Err(e.into());
+    }
 
-    write_frame(
+    if let Err(e) = write_frame(
         &mut writer,
         &DaemonToAgent::Welcome {
             daemon_version: DAEMON_VERSION.to_string(),
@@ -81,19 +161,11 @@ where
             },
             verified_user_sid: verified_user_sid.clone(),
         },
-    )?;
-
-    let (cmd_tx, cmd_rx) = bounded::<Result<AgentToDaemon, IpcError>>(256);
-    let reader_shutdown = shutdown.clone();
-    let _reader_thread = thread::spawn(move || {
-        while !reader_shutdown.load(Ordering::Relaxed) {
-            let msg = read_frame::<_, AgentToDaemon>(&mut reader);
-            let is_err = msg.is_err();
-            if cmd_tx.send(msg).is_err() || is_err {
-                break;
-            }
-        }
-    });
+    ) {
+        let _ = etw_source.stop();
+        finish_reader(&cancel_io, reader_thread);
+        return Err(e.into());
+    }
 
     let mut aggregator = TelemetryAggregator::new(verified_user_sid, mapper, config.aggregator.clone());
     let mut io_providers_on = false;
@@ -137,7 +209,10 @@ where
                         && now_ms - last_liveness_probe_ms >= 2_000
                     {
                         last_liveness_probe_ms = now_ms;
-                        aggregator.reconcile_process_liveness(now_ms, is_os_pid_alive);
+                        let dead_out = aggregator.reconcile_process_liveness(now_ms, is_os_pid_alive);
+                        for m in dead_out {
+                            write_frame(&mut writer, &m)?;
+                        }
                     }
                     let outgoing = aggregator.tick(now_ms);
                     for m in outgoing {
@@ -156,6 +231,7 @@ where
     })();
 
     let _ = etw_source.stop();
+    finish_reader(&cancel_io, reader_thread);
     loop_result
 }
 
@@ -195,7 +271,7 @@ fn now_unix_ms() -> i64 {
 
 #[cfg(windows)]
 pub mod windows_pipe {
-    use super::{run_client_session, DaemonServerConfig};
+    use super::{run_client_session_internal, DaemonServerConfig};
     use crate::security::{
         verify_pipe_client_sid, DaemonError, OwnedSecurityDescriptor, PIPE_DACL_SDDL,
     };
@@ -204,20 +280,23 @@ pub mod windows_pipe {
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
         WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-    /// 创建单个受 SDDL 保护且开启 `FILE_FLAG_OVERLAPPED` 全双工异步 IO 的 Named Pipe 实例。
+    /// 创建单个受 SDDL 保护、防抢注 (`FILE_FLAG_FIRST_PIPE_INSTANCE`) 且开启 `FILE_FLAG_OVERLAPPED` 全双工异步 IO 的 Named Pipe 实例。
     pub fn serve_single_named_pipe(
         config: &DaemonServerConfig,
         etw_source: &mut dyn EtwEventSource,
@@ -239,9 +318,9 @@ pub mod windows_pipe {
         let handle = unsafe {
             CreateNamedPipeW(
                 wide_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
+                1,
                 64 * 1024,
                 64 * 1024,
                 0,
@@ -332,8 +411,11 @@ pub mod windows_pipe {
         let pipe = unsafe { OwnedOverlappedPipe::from_raw_handle(handle) };
         let (reader, writer) = pipe.split();
         let cancel_handle = writer.clone();
+        let cancel_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            cancel_handle.cancel_pending_io();
+        });
 
-        let res = run_client_session(
+        let res = run_client_session_internal(
             reader,
             writer,
             verified_sid.clone(),
@@ -341,8 +423,8 @@ pub mod windows_pipe {
             etw_source,
             config,
             shutdown,
+            Some(cancel_fn),
         );
-        cancel_handle.cancel_pending_io();
         res.map(|_| verified_sid)
     }
 
@@ -354,7 +436,11 @@ pub mod windows_pipe {
         while !shutdown.load(Ordering::Relaxed) {
             let mut source = make_source();
             let mapper = NtPathMapper::detect_host();
-            let _ = serve_single_named_pipe(&config, source.as_mut(), mapper, shutdown.clone());
+            if serve_single_named_pipe(&config, source.as_mut(), mapper, shutdown.clone()).is_err()
+                && !shutdown.load(Ordering::Relaxed)
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
         Ok(())
     }

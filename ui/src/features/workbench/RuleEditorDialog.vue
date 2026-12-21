@@ -50,10 +50,19 @@ const toast = useToastStore();
 const drafts = ref<ScopeDraft[]>([]);
 const saving = ref(false);
 
-function makeEmptyFileDraft(index: number): FileScopeDraft {
+function nextUniqueScopeId(prefix: string): string {
+  const used = new Set(drafts.value.map((d) => d.id.trim().toLowerCase()));
+  let idx = 1;
+  while (used.has(`${prefix}-${idx}`)) {
+    idx += 1;
+  }
+  return `${prefix}-${idx}`;
+}
+
+function makeEmptyFileDraft(id?: string): FileScopeDraft {
   return {
     kind: "file",
-    id: `manual-file-${index}`,
+    id: id ?? nextUniqueScopeId("manual-file"),
     root: "",
     policy: "whole_subtree",
     includeText: "",
@@ -61,10 +70,10 @@ function makeEmptyFileDraft(index: number): FileScopeDraft {
   };
 }
 
-function makeEmptyRegistryDraft(index: number): RegistryScopeDraft {
+function makeEmptyRegistryDraft(id?: string): RegistryScopeDraft {
   return {
     kind: "registry",
-    id: `manual-reg-${index}`,
+    id: id ?? nextUniqueScopeId("manual-reg"),
     root: "<hkcu>\\Software\\",
     excludeValuesText: "",
   };
@@ -101,17 +110,17 @@ watch(
             },
       );
     } else {
-      drafts.value = [makeEmptyFileDraft(1)];
+      drafts.value = [makeEmptyFileDraft("manual-file-1")];
     }
   },
 );
 
 function addFileScope() {
-  drafts.value.push(makeEmptyFileDraft(drafts.value.length + 1));
+  drafts.value.push(makeEmptyFileDraft());
 }
 
 function addRegistryScope() {
-  drafts.value.push(makeEmptyRegistryDraft(drafts.value.length + 1));
+  drafts.value.push(makeEmptyRegistryDraft());
 }
 
 function removeScope(idx: number) {

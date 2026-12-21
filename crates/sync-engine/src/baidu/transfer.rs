@@ -380,23 +380,34 @@ impl BaiduNetdiskStorage {
             self.cfg.pcs_api_base.trim_end_matches('/')
         );
         let seq_str = partseq.to_string();
-        self.send_json_with_retry(|token| {
-            let part = reqwest::multipart::Part::bytes(payload.clone()).file_name("chunk");
-            let form = reqwest::multipart::Form::new().part("file", part);
-            self.client
-                .post(&pcs_url)
-                .query(&[
-                    ("method", "upload"),
-                    ("access_token", token.as_str()),
-                    ("type", "tmpfile"),
-                    ("path", full),
-                    ("uploadid", upload_id),
-                    ("partseq", seq_str.as_str()),
-                ])
-                .multipart(form)
-                .send()
-        })
-        .await?;
+        let val = self
+            .send_json_with_retry(|token| {
+                let part = reqwest::multipart::Part::bytes(payload.clone()).file_name("chunk");
+                let form = reqwest::multipart::Form::new().part("file", part);
+                self.client
+                    .post(&pcs_url)
+                    .query(&[
+                        ("method", "upload"),
+                        ("access_token", token.as_str()),
+                        ("type", "tmpfile"),
+                        ("path", full),
+                        ("uploadid", upload_id),
+                        ("partseq", seq_str.as_str()),
+                    ])
+                    .multipart(form)
+                    .send()
+            })
+            .await?;
+        let md5_ok = val
+            .get("md5")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !md5_ok {
+            return Err(SyncError::Storage(format!(
+                "百度分片上传未返回有效 md5 校验字段 (partseq={partseq}): {val}"
+            )));
+        }
         Ok(())
     }
 

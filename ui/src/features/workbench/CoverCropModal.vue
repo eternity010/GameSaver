@@ -199,16 +199,19 @@ function handleConfirm() {
 function onKeyDown(ev: KeyboardEvent) {
   if (ev.key === "Escape") {
     ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
     emit("cancel");
   } else if (ev.key === "Enter") {
     ev.preventDefault();
+    ev.stopPropagation();
     handleConfirm();
   }
 }
 
-onMounted(() => window.addEventListener("keydown", onKeyDown));
+onMounted(() => window.addEventListener("keydown", onKeyDown, true));
 onUnmounted(() => {
-  window.removeEventListener("keydown", onKeyDown);
+  window.removeEventListener("keydown", onKeyDown, true);
   onPointerUp();
 });
 </script>
@@ -216,7 +219,7 @@ onUnmounted(() => {
 <template>
   <div
     data-testid="cover-crop-modal"
-    class="fixed inset-0 z-[70] flex flex-col bg-slate-950/95 backdrop-blur-xs select-none"
+    class="pointer-events-auto fixed inset-0 z-[70] flex flex-col bg-slate-950/95 backdrop-blur-xs select-none"
   >
     <!-- 顶部裁剪控制条 -->
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-surface px-5 py-3 text-xs">

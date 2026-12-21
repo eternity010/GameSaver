@@ -358,6 +358,7 @@ async function handleDeleteVersion(versionId: string) {
             v-if="installTask"
             :task="installTask"
             :busy="Boolean(notifications.busyTransferIds[installTask.transferId])"
+            :cancelling="Boolean(notifications.cancellingTransferIds[installTask.transferId])"
             test-id="body-install-progress"
             @cancel="handleCancelInstall"
             @retry="handleRetryInstall"

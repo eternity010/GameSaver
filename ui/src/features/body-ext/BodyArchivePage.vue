@@ -237,6 +237,7 @@ watch(
         v-if="activeUploadTask"
         :task="activeUploadTask"
         :busy="Boolean(notifications.busyTransferIds[activeUploadTask.transferId])"
+        :cancelling="Boolean(notifications.cancellingTransferIds[activeUploadTask.transferId])"
         test-id="store-upload-progress"
         @cancel="handleCancelTransfer"
         @retry="handleRetryTransfer"

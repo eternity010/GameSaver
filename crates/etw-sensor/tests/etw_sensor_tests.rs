@@ -481,3 +481,141 @@ fn external_browser_ignored_while_external_runtime_and_liveness_reconciliation_w
     )));
     assert_eq!(agg.active_session_count(), 0);
 }
+
+#[test]
+fn process_stop_flushes_dirty_open_handles_and_blocks_pid_reuse_hijack() {
+    let mut agg = TelemetryAggregator::new(
+        "S-1-5-21-1001",
+        test_mapper(),
+        AggregatorConfig {
+            short_session_threshold_ms: 5_000,
+            launcher_handoff_window_ms: 180_000,
+            normal_exit_flush_ms: 1_000,
+            batch_flush_interval_ms: 200,
+            max_buffered_events: 128,
+        },
+    );
+    agg.update_watchlist(vec![WatchlistEntry {
+        game_id: "pid-reuse-game".into(),
+        executable_paths: vec![r"D:\Games\Reuse\Game.exe".into()],
+        install_root: r"D:\Games\Reuse".into(),
+        default_mode: SessionCaptureMode::GuardAndAdapt,
+        protected_file_prefixes: vec![],
+        protected_registry_prefixes: vec![],
+    }]);
+
+    let t0 = 1_700_000_000_000i64;
+    let _ = agg.ingest(RawKernelEvent::ProcessStart {
+        ts_ms: t0,
+        pid: 7000,
+        ppid: 100,
+        session_id: 1,
+        image_nt_path: r"\Device\HarddiskVolume4\Games\Reuse\Game.exe".into(),
+    });
+    let _ = agg.ingest(RawKernelEvent::ProcessStart {
+        ts_ms: t0 + 100,
+        pid: 7001,
+        ppid: 7000,
+        session_id: 1,
+        image_nt_path: r"\Device\HarddiskVolume4\Games\Reuse\SubWorker.exe".into(),
+    });
+
+    // 子进程 7001 写入退出存档后未收到 FileClose 即触发 ProcessStop
+    let _ = agg.ingest(RawKernelEvent::FileCreate {
+        ts_ms: t0 + 6_000,
+        pid: 7001,
+        file_obj: 0xAA,
+        nt_path: r"\Device\HarddiskVolume4\Games\Reuse\saves\exit_auto.sav".into(),
+        create_disposition: 1, // FILE_OPEN -> ModifyInPlace
+    });
+    let _ = agg.ingest(RawKernelEvent::FileWrite {
+        ts_ms: t0 + 6_050,
+        pid: 7001,
+        file_obj: 0xAA,
+        bytes: 4096,
+    });
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t0 + 6_100,
+        pid: 7001,
+        exit_code: 0,
+    });
+
+    // 200ms 冲刷后必须收到刚才未显式 FileClose 的脏句柄事件（绝不可被静默丢弃）
+    let flushed = agg.tick(t0 + 6_400);
+    assert!(
+        flushed.iter().any(|m| matches!(
+            m,
+            DaemonToAgent::FileActivityBatch { events, .. }
+                if events.iter().any(|e| e.dos_path.ends_with("exit_auto.sav")
+                    && e.op == gamesaver_ipc_proto::FileSemanticOp::ModifyInPlace)
+        )),
+        "ProcessStop must finalize unclosed dirty handles instead of dropping them: {flushed:?}"
+    );
+
+    // Windows 复用已退出 PID 7001 给无关进程，其拉起子进程不得劫持游戏会话或阻塞退出
+    let reused_child = agg.ingest(RawKernelEvent::ProcessStart {
+        ts_ms: t0 + 7_000,
+        pid: 9999,
+        ppid: 7001,
+        session_id: 1,
+        image_nt_path: r"\Device\HarddiskVolume4\Games\Reuse\FakeReuse.exe".into(),
+    });
+    assert!(
+        reused_child.is_empty(),
+        "exited PID 7001 must be removed from pid_to_session immediately to stop PID reuse hijacking"
+    );
+
+    // 主进程 7000 退出后会话应干净结束
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t0 + 8_000,
+        pid: 7000,
+        exit_code: 0,
+    });
+    let exited = agg.tick(t0 + 9_100);
+    assert!(exited.iter().any(|m| matches!(
+        m,
+        DaemonToAgent::GameSessionExited { game_id, total_file_events: 1, .. }
+            if game_id == "pid-reuse-game"
+    )));
+    assert_eq!(agg.active_session_count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_etw_event_id_disposition_and_registry_handle_cache_regressions() {
+    use gamesaver_etw_sensor::{
+        extract_create_disposition, is_file_delete_event_id, RegistryKeyHandleCache,
+        KERNEL_REGISTRY_KEYWORDS,
+    };
+
+    // 1. CreateOptions 高 8 位提取 CreateDisposition：FILE_OPEN(1) 不得误判为 CreateNew
+    assert_eq!(extract_create_disposition(0x0100_0020), 1);
+    assert_eq!(extract_create_disposition(0x0200_0020), 2);
+    assert_eq!(extract_create_disposition(0x0500_0000), 5);
+
+    // 2. SetDelete(18) / DeletePath(26) 才是删除；DirEnum(20) 绝非删除
+    assert!(is_file_delete_event_id(18));
+    assert!(is_file_delete_event_id(26));
+    assert!(!is_file_delete_event_id(20));
+
+    // 3. Registry Keywords 启用 Close/Set/DeleteValue/Create/Open 且关闭高频 QueryValueKey/EnumerateKey
+    assert_eq!(KERNEL_REGISTRY_KEYWORDS, 0x3301);
+    assert_eq!(KERNEL_REGISTRY_KEYWORDS & 0x0400, 0);
+    assert_eq!(KERNEL_REGISTRY_KEYWORDS & 0x0800, 0);
+
+    // 4. KeyObject 句柄缓存正确解析 SetValueKey(5) 的空 KeyName 并在 CloseKey(13) 时清理
+    let mut cache = RegistryKeyHandleCache::default();
+    cache.on_open_or_create(
+        0x100,
+        0,
+        "",
+        r"\REGISTRY\USER\S-1-5-21-1001\Software\Studio",
+    );
+    cache.on_open_or_create(0x200, 0x100, "", "MyUnityGame");
+    assert_eq!(
+        cache.resolve_for_value_op(0x200, ""),
+        r"\REGISTRY\USER\S-1-5-21-1001\Software\Studio\MyUnityGame"
+    );
+    cache.on_close(0x200);
+    assert_eq!(cache.resolve_for_value_op(0x200, ""), "");
+}

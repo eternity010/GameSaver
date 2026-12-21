@@ -4,7 +4,7 @@ mod maintenance;
 mod restore;
 mod snapshot;
 
-use crate::cas::CasStore;
+use crate::cas::{CasObjectKind, CasStore, StoredObjectMeta};
 use crate::error::VaultError;
 use crate::manifest::{SnapshotDiff, SnapshotKind};
 use crate::registry::{default_registry_backend, RegistryBackend};
@@ -12,9 +12,10 @@ use crate::schema::configure_and_migrate;
 use gamesaver_rule_engine::{PathResolver, PlatformSource, RuleSource};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,10 +179,46 @@ impl ScrubReport {
     }
 }
 
+/// RAII 钉选句柄：在异步拉取/导入 CAS 对象期间钉住尚未被任何本地快照引用的对象哈希，
+/// 防止并发 `prune_and_gc` 误删在途对象（无需跨 `.await` 持有锁）。
+pub struct CasImportPin {
+    registry: Arc<Mutex<HashMap<String, usize>>>,
+    pinned: Vec<String>,
+}
+
+impl CasImportPin {
+    pub fn pin_hash(&mut self, hash: impl Into<String>) {
+        let h = hash.into();
+        let mut guard = self.registry.lock().unwrap();
+        *guard.entry(h.clone()).or_insert(0) += 1;
+        self.pinned.push(h);
+    }
+}
+
+impl Drop for CasImportPin {
+    fn drop(&mut self) {
+        if self.pinned.is_empty() {
+            return;
+        }
+        let mut guard = self.registry.lock().unwrap();
+        for h in self.pinned.drain(..) {
+            if let Some(cnt) = guard.get_mut(&h) {
+                if *cnt <= 1 {
+                    guard.remove(&h);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
 pub struct Vault {
     conn: Mutex<Connection>,
     vault_root: PathBuf,
     cas: CasStore,
+    cas_gc_lock: RwLock<()>,
+    inflight_cas_hashes: Arc<Mutex<HashMap<String, usize>>>,
     resolver: Arc<dyn PathResolver>,
     registry: Box<dyn RegistryBackend>,
 }
@@ -206,6 +243,8 @@ impl Vault {
             conn: Mutex::new(conn),
             vault_root,
             cas,
+            cas_gc_lock: RwLock::new(()),
+            inflight_cas_hashes: Arc::new(Mutex::new(HashMap::new())),
             resolver,
             registry,
         })
@@ -217,6 +256,27 @@ impl Vault {
 
     pub fn cas(&self) -> &CasStore {
         &self.cas
+    }
+
+    pub fn begin_cas_import_pin(&self) -> CasImportPin {
+        CasImportPin {
+            registry: self.inflight_cas_hashes.clone(),
+            pinned: Vec::new(),
+        }
+    }
+
+    /// 在 CAS GC 读锁保护下钉选并写入远端校验过的对象，确保写入与并发 GC Sweep 互斥。
+    pub fn put_cas_object_pinned(
+        &self,
+        pin: &mut CasImportPin,
+        kind: CasObjectKind,
+        expected_hash: &str,
+        zstd_payload: &[u8],
+    ) -> Result<StoredObjectMeta, VaultError> {
+        let _gc_read = self.cas_gc_lock.read().unwrap();
+        pin.pin_hash(expected_hash);
+        self.cas
+            .put_raw_compressed_verified(kind, expected_hash, zstd_payload)
     }
 }
 

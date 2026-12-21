@@ -339,4 +339,96 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     );
     wrapper.unmount();
   });
+
+  it("keeps task-cancel-btn clickable while body_ext_retry_transfer is still in flight", async () => {
+    let resolveRetry!: (val: unknown) => void;
+    const retryPromise = new Promise((res) => {
+      resolveRetry = res;
+    });
+
+    const baseTask = {
+      transferId: "tx-retry-cancel",
+      gameId: "hollow_knight",
+      gameName: "Hollow Knight",
+      remoteId: "remote-1",
+      kind: "body_upload",
+      direction: "push",
+      status: "interrupted",
+      phase: "uploading",
+      stage: "上次传输已中断",
+      percent: 40,
+      doneBytes: 16 * 1024 * 1024,
+      totalBytes: 40 * 1024 * 1024,
+      speedBytesPerSec: 0,
+      doneFiles: 50,
+      totalFiles: 50,
+      versionId: "v-1",
+      archiveReady: true,
+      stagingBytes: 40 * 1024 * 1024,
+      uploadedParts: 4,
+      totalParts: 10,
+      errorMessage: null,
+      canCancel: false,
+      canRetry: true,
+      canDiscard: true,
+      createdAt: 1735005000,
+      updatedAt: 1735005100,
+    };
+    mockCtrl.handlers.body_ext_list_transfers = () => [baseTask];
+    mockCtrl.handlers["body_ext_retry_transfer"] = () => retryPromise;
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    await wrapper.find('[data-testid="notification-center-btn"]').trigger("click");
+    await flushPromises();
+
+    const card = wrapper.find('[data-testid="notif-task-tx-retry-cancel"]');
+    // 点击重试（此时 retryPromise 尚未结束）
+    await card.find('[data-testid="task-retry-btn"]').trigger("click");
+    await flushPromises();
+
+    // 后端推送运行中进度事件：取消按钮必须可点击（绝不可被 retry 的 busy 状态锁死）
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "tx-retry-cancel",
+      gameId: "hollow_knight",
+      gameName: "Hollow Knight",
+      direction: "push",
+      kind: "body_upload",
+      phase: "uploading",
+      stage: "正在分卷上传纯净本体 (55%)",
+      doneBytes: 22 * 1024 * 1024,
+      totalBytes: 40 * 1024 * 1024,
+      doneFiles: 50,
+      totalFiles: 50,
+      percent: 55,
+      status: "running",
+      archiveReady: true,
+      stagingBytes: 40 * 1024 * 1024,
+      canCancel: true,
+      canRetry: false,
+      canDiscard: false,
+    });
+    await flushPromises();
+
+    const cancelBtn = card.find('[data-testid="task-cancel-btn"]');
+    expect(cancelBtn.exists()).toBe(true);
+    expect((cancelBtn.element as HTMLButtonElement).disabled).toBe(false);
+
+    await cancelBtn.trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_cancel_transfer" && i.args?.transferId === "tx-retry-cancel",
+      ),
+    ).toBe(true);
+
+    resolveRetry({ ...baseTask, status: "cancelled", canCancel: false, canRetry: true });
+    await flushPromises();
+    wrapper.unmount();
+  });
 });

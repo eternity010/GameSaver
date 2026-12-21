@@ -103,8 +103,12 @@ impl SyncCoordinator {
                 })
             }
             ConflictResolutionChoice::AdoptRemoteAndSupersede => {
-                let _ = self.ensure_snapshot_objects_local(game_id, &remote_tip).await?;
+                let mut cas_pin = self.vault.begin_cas_import_pin();
+                let _ = self
+                    .ensure_snapshot_objects_local(game_id, &remote_tip, &mut cas_pin)
+                    .await?;
                 let restore = self.vault.restore_snapshot(game_id, &remote_tip)?;
+                drop(cas_pin);
                 let merged = self
                     .vault
                     .commit_conflict_merge_snapshot(ConflictMergeRequest {

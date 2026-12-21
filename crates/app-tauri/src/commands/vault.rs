@@ -189,6 +189,40 @@ pub fn vault_apply_rule(
     Ok(rid)
 }
 
+fn deduplicate_scope_id(
+    raw: &str,
+    fallback: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ':' || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base = if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..") {
+        fallback.to_string()
+    } else {
+        cleaned
+    };
+    if seen.insert(base.to_ascii_lowercase()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let cand = format!("{base}-{suffix}");
+        if seen.insert(cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
 /// 校验并保存用户手动编辑的存档规则：自动将绝对路径抽象为可移植路径变量（`<gameRoot>` / `<winAppData>` 等）
 pub fn save_manual_rule_inner(
     state: &DesktopAppState,
@@ -204,6 +238,7 @@ pub fn save_manual_rule_inner(
     let game = state.vault.get_game(game_id)?;
     let prev_rule = state.vault.get_active_rule(game_id).ok();
     let mut normalized_scopes = Vec::with_capacity(raw_scopes.len());
+    let mut seen_scope_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut file_idx = 0usize;
     let mut reg_idx = 0usize;
 
@@ -240,9 +275,7 @@ pub fn save_manual_rule_inner(
                     )
                     .map_err(|e| AppErrorPayload::validation(format!("存档路径无效：{e}")))?;
 
-                if f.id.trim().is_empty() {
-                    f.id = format!("manual-file-{file_idx}");
-                }
+                f.id = deduplicate_scope_id(&f.id, &format!("manual-file-{file_idx}"), &mut seen_scope_ids);
                 f.include = f
                     .include
                     .into_iter()
@@ -287,9 +320,7 @@ pub fn save_manual_rule_inner(
                     .resolve_registry_template(&r.root)
                     .map_err(|e| AppErrorPayload::validation(format!("注册表路径无效：{e}")))?;
 
-                if r.id.trim().is_empty() {
-                    r.id = format!("manual-reg-{reg_idx}");
-                }
+                r.id = deduplicate_scope_id(&r.id, &format!("manual-reg-{reg_idx}"), &mut seen_scope_ids);
                 r.include_values = r
                     .include_values
                     .into_iter()

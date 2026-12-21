@@ -221,6 +221,7 @@ onUnmounted(() => {
             <TransferProgressCard
               :task="task"
               :busy="Boolean(notifications.busyTransferIds[task.transferId])"
+              :cancelling="Boolean(notifications.cancellingTransferIds[task.transferId])"
               :test-id="`notif-task-${task.transferId}`"
               @cancel="handleCancel"
               @retry="handleRetry"

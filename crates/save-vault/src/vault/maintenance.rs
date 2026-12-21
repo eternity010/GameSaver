@@ -8,6 +8,8 @@ use std::fs;
 
 impl Vault {
     pub fn prune_and_gc(&self, policy: RetentionPolicy) -> Result<GcReport, VaultError> {
+        // 排他持有 CAS GC 写锁跨越 Mark -> SQLite COMMIT -> Sweep，杜绝并发快照/导入对象被误删
+        let _gc_write = self.cas_gc_lock.write().unwrap();
         let (pruned_snapshots, live_hashes) = {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
@@ -110,6 +112,12 @@ impl Vault {
                     let manifest = SnapshotManifest::decode_compressed(&blob?)?;
                     self.collect_manifest_live_hashes(&manifest, &mut live_hashes)?;
                 }
+            }
+
+            // 合并仍在并发下载/导入中的在途 CAS 对象哈希，防止跨 await 导入对象在写入 manifest 前被清扫
+            {
+                let inflight = self.inflight_cas_hashes.lock().unwrap();
+                live_hashes.extend(inflight.keys().cloned());
             }
 
             // 从 cas_objects 表清理零引用元数据

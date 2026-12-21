@@ -32,9 +32,10 @@ pub struct VerifiedClientIdentity {
     pub user_sid: String,
 }
 
-/// 管道 DACL：仅允许 LocalSystem 完全控制与 Interactive Users 读写，显式拒绝 Anonymous 与 Network。
+/// 管道 DACL（严格遵守 Windows Canonical Order：显式 Deny ACE 在前、Allow ACE 在后）：
+/// 显式拒绝 Anonymous 与 Network，仅允许 LocalSystem 完全控制与 Interactive Users 读写。
 #[cfg(windows)]
-pub const PIPE_DACL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GRGW;;;IU)(D;;GA;;;AN)(D;;GA;;;NU)";
+pub const PIPE_DACL_SDDL: &str = "D:(D;;GA;;;AN)(D;;GA;;;NU)(A;;GA;;;SY)(A;;GRGW;;;IU)";
 
 #[cfg(windows)]
 pub struct OwnedSecurityDescriptor {

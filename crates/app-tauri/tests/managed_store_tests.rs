@@ -657,3 +657,169 @@ async fn auto_sync_on_exit_respects_toggle_pushes_unpushed_head_and_skips_when_a
     // 3. 同步完成且无新改动退出时，不再触发多余云端请求
     assert!(!game_needs_exit_cloud_sync(&state, "exit-sync-game", false));
 }
+
+#[tokio::test]
+async fn reinstalling_pure_body_preserves_gameroot_saves_and_blocks_traversal_and_dedups_scope_ids() {
+    let tmp = TempDir::new().unwrap();
+    let cloud_root = tmp.path().join("cloud-repo");
+    fs::create_dir_all(&cloud_root).unwrap();
+
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let managed_root = tmp.path().join("ManagedLib");
+    state.settings.lock().unwrap().managed_library_root =
+        Some(managed_root.to_string_lossy().into_owned());
+
+    let sealed = state
+        .seal_remote_config(&StoredRemoteConfig::OpenDal(OpenDalDriverConfig::Fs {
+            root: cloud_root.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+    state
+        .vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "cloud-reinstall".into(),
+            name: "Local Cloud".into(),
+            driver: "fs".into(),
+            config_encrypted: sealed,
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+
+    // 1. 注册游戏并验证重复 scope.id 在服务端被自动去重（P0-7）
+    let game_dir = managed_root.join("reinstall-rpg");
+    fs::create_dir_all(game_dir.join("GameSave")).unwrap();
+    fs::create_dir_all(game_dir.join("ExtraSave")).unwrap();
+    fs::write(game_dir.join("Hero.exe"), b"MZ-v1").unwrap();
+    fs::write(game_dir.join("GameSave/slot1.sav"), b"save-initial").unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "reinstall-rpg".into(),
+            display_name: "Reinstall RPG".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Hero.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    let saved_rule = save_manual_rule_inner(
+        &state,
+        "reinstall-rpg",
+        vec![
+            ScopeRule::File(FileScopeRule {
+                id: "manual-file-2".into(),
+                root: "<gameRoot>/GameSave".into(),
+                policy: FileScopePolicy::WholeSubtree,
+                include: vec![],
+                exclude: vec![],
+                max_file_bytes: 64 * 1024 * 1024,
+                max_file_count: 1000,
+            }),
+            ScopeRule::File(FileScopeRule {
+                id: "manual-file-2".into(),
+                root: "<gameRoot>/ExtraSave".into(),
+                policy: FileScopePolicy::WholeSubtree,
+                include: vec![],
+                exclude: vec![],
+                max_file_bytes: 64 * 1024 * 1024,
+                max_file_count: 1000,
+            }),
+        ],
+    )
+    .unwrap();
+    let ids: Vec<&str> = saved_rule
+        .scopes
+        .iter()
+        .map(|s| match s {
+            ScopeRule::File(f) => f.id.as_str(),
+            ScopeRule::Registry(r) => r.id.as_str(),
+        })
+        .collect();
+    assert_eq!(ids, vec!["manual-file-2", "manual-file-2-2"]);
+
+    // 2. 提交基线快照并上传纯净本体（不含 GameSave）
+    state
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "reinstall-rpg".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "dev-1".into(),
+            note: Some("baseline".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap();
+    let (storage, codec) = state.get_or_open_plain_remote("cloud-reinstall").unwrap();
+    let coord = SyncCoordinator::new(
+        "cloud-reinstall",
+        state.vault.clone(),
+        storage,
+        codec,
+        state.device_identity(),
+    );
+    coord.sync_game_auto("reinstall-rpg", "main").await.unwrap();
+    let manifest = package_game_inner(&state, "cloud-reinstall", "reinstall-rpg")
+        .await
+        .unwrap();
+
+    // 3. 本地产生未提交新存档（触发 safety_snapshot -> Ahead），再重装纯净本体：绝不可清空 <gameRoot>/GameSave！（P0-1）
+    fs::write(game_dir.join("GameSave/slot1.sav"), b"save-precious-local").unwrap();
+    let res_ahead = install_remote_body_inner(
+        &state,
+        "cloud-reinstall",
+        "reinstall-rpg",
+        &manifest.version_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(res_ahead.safety_snapshot_id.is_some());
+    assert!(res_ahead.saves_restored);
+    assert_eq!(
+        fs::read(game_dir.join("GameSave/slot1.sav")).unwrap(),
+        b"save-precious-local",
+        "reinstalling pure body when Ahead must restore <gameRoot> saves after directory swap"
+    );
+
+    // 4. 工作区干净且与云端完全一致（UpToDate）时再次重装纯净本体：同样必须保留 <gameRoot>/GameSave！
+    let res_uptodate = install_remote_body_inner(
+        &state,
+        "cloud-reinstall",
+        "reinstall-rpg",
+        &manifest.version_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(res_uptodate.saves_restored);
+    assert_eq!(
+        fs::read(game_dir.join("GameSave/slot1.sav")).unwrap(),
+        b"save-precious-local",
+        "reinstalling pure body when UpToDate must restore <gameRoot> saves after directory swap"
+    );
+
+    // 5. 卸载托管本体必须拦截含 `..` 路径穿越的 install_root（P0-8）
+    let victim_dir = tmp.path().join("VictimOutside");
+    fs::create_dir_all(&victim_dir).unwrap();
+    fs::write(victim_dir.join("important.txt"), b"DO-NOT-DELETE").unwrap();
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "evil-traversal".into(),
+            display_name: "Evil".into(),
+            install_root: managed_root.join("..").join("VictimOutside"),
+            executable_rel: "Evil.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+    let err = uninstall_managed_body_inner(&state, "evil-traversal").unwrap_err();
+    assert_eq!(err.code, "VALIDATION_ERROR");
+    assert_eq!(
+        fs::read(victim_dir.join("important.txt")).unwrap(),
+        b"DO-NOT-DELETE"
+    );
+}

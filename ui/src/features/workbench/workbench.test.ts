@@ -452,4 +452,95 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
     expect(mockCtrl.invocations.some((i) => i.cmd === "library_clear_cover")).toBe(true);
     wrapper.unmount();
   });
+
+  it("generates unique scope IDs after deletion, enables LibraryOverview scroll, and isolates CoverCropModal pointer/Escape", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    // 1. LibraryOverview 根容器必须具备 flex-1 overflow-y-auto，避免游戏增多时底部卡片截断不可滚动
+    const overviewSection = wrapper.find("section");
+    expect(overviewSection.exists()).toBe(true);
+    expect(overviewSection.classes()).toContain("overflow-y-auto");
+    expect(overviewSection.classes()).toContain("flex-1");
+
+    // 2. RuleEditorDialog：新建两条 -> 删除第一条 -> 再新增一条 -> 保存时两条 ID 绝不可冲突
+    const unruled = structuredClone(makeSampleWorkbench("indie_mystery"));
+    unruled.pendingSuggestions = [];
+    const defaultGetWb = mockCtrl.handlers.vault_get_workbench;
+    mockCtrl.handlers.vault_get_workbench = (args) =>
+      args?.gameId === "indie_mystery" ? structuredClone(unruled) : defaultGetWb(args);
+
+    useLibraryStore(pinia).selectGame("indie_mystery");
+    await flushPromises();
+    await wrapper.find('[data-testid="banner-open-rule-editor-btn"]').trigger("click");
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[data-testid="rule-editor-dialog"]')!;
+    dialog.querySelector<HTMLButtonElement>('[data-testid="add-file-scope-btn"]')!.click();
+    await flushPromises();
+
+    // 删除第 1 条（manual-file-1），保留第 2 条（manual-file-2），再新增一条
+    const deleteBtns = Array.from(dialog.querySelectorAll<HTMLButtonElement>("button")).filter((b) =>
+      b.textContent?.includes("删除"),
+    );
+    expect(deleteBtns.length).toBeGreaterThanOrEqual(2);
+    deleteBtns[0].click();
+    await flushPromises();
+
+    dialog.querySelector<HTMLButtonElement>('[data-testid="add-file-scope-btn"]')!.click();
+    await flushPromises();
+
+    const input0 = dialog.querySelector<HTMLInputElement>('[data-testid="rule-file-root-input-0"]')!;
+    const input1 = dialog.querySelector<HTMLInputElement>('[data-testid="rule-file-root-input-1"]')!;
+    input0.value = "GameSave";
+    input0.dispatchEvent(new Event("input"));
+    input1.value = "ExtraSave";
+    input1.dispatchEvent(new Event("input"));
+    await flushPromises();
+
+    dialog.querySelector<HTMLButtonElement>('[data-testid="save-manual-rule-btn"]')!.click();
+    await flushPromises();
+
+    const saveCall = mockCtrl.invocations.find((i) => i.cmd === "vault_save_manual_rule");
+    const savedScopes = (saveCall?.args?.scopes as Array<{ id: string }>) ?? [];
+    expect(savedScopes.length).toBe(2);
+    expect(new Set(savedScopes.map((s) => s.id)).size).toBe(2);
+
+    // 3. CoverCropModal 必须自带 pointer-events-auto，且按 Escape 仅取消裁剪器而不穿透外层监听
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+    await wrapper.find('[data-testid="hero-cover-edit-btn"]').trigger("click");
+    await flushPromises();
+
+    mockCtrl.emit(APP_EVENTS.COVER_CAPTURE_READY, {
+      captureId: "cap-escape-test",
+      gameId: "hollow_knight",
+      dataUrl:
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8l8AAAAASUVORK5CYII=",
+      width: 1280,
+      height: 720,
+    });
+    await flushPromises();
+
+    const cropModal = document.body.querySelector('[data-testid="cover-crop-modal"]')!;
+    expect(cropModal).toBeTruthy();
+    expect(cropModal.className).toContain("pointer-events-auto");
+
+    let outerEscSeen = false;
+    const outerListener = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") outerEscSeen = true;
+    };
+    window.addEventListener("keydown", outerListener);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    await flushPromises();
+    window.removeEventListener("keydown", outerListener);
+
+    expect(document.body.querySelector('[data-testid="cover-crop-modal"]')).toBeNull();
+    expect(outerEscSeen).toBe(false);
+    wrapper.unmount();
+  });
 });

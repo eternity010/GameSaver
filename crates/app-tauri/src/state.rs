@@ -289,15 +289,7 @@ impl DesktopAppState {
     }
 
     pub fn seal_remote_config(&self, cfg: &StoredRemoteConfig) -> Result<Vec<u8>, AppErrorPayload> {
-        let raw = serde_json::to_vec(cfg).map_err(|e| AppErrorPayload::internal(e.to_string()))?;
-        #[cfg(windows)]
-        {
-            Ok(gamesaver_sync_engine::dpapi_seal(&raw)?)
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(raw)
-        }
+        seal_remote_config_bytes(cfg)
     }
 
     pub fn unseal_remote_config(&self, bytes: &[u8]) -> Result<StoredRemoteConfig, AppErrorPayload> {
@@ -315,7 +307,37 @@ impl DesktopAppState {
         let cfg = self.unseal_remote_config(&rec.config_encrypted)?;
         match cfg {
             StoredRemoteConfig::OpenDal(od) => Ok(Arc::new(OpenDalStorage::from_config(&od)?)),
-            StoredRemoteConfig::Baidu(bd) => Ok(Arc::new(BaiduNetdiskStorage::new(bd)?)),
+            StoredRemoteConfig::Baidu(bd) => {
+                let vault = self.vault.clone();
+                let meta = rec.clone();
+                let base_bd = Mutex::new(bd.clone());
+                let storage = BaiduNetdiskStorage::new(bd)?.with_token_refresh_callback(Arc::new(
+                    move |tok| {
+                        let updated_cfg = {
+                            let mut guard = base_bd.lock().unwrap();
+                            guard.access_token = tok.access_token;
+                            if tok.refresh_token.is_some() {
+                                guard.refresh_token = tok.refresh_token;
+                            }
+                            guard.expires_at_unix = tok.expires_at_unix;
+                            guard.clone()
+                        };
+                        if let Ok(sealed) =
+                            seal_remote_config_bytes(&StoredRemoteConfig::Baidu(updated_cfg))
+                        {
+                            let _ = vault.upsert_sync_remote(&SyncRemoteRecord {
+                                remote_id: meta.remote_id.clone(),
+                                name: meta.name.clone(),
+                                driver: meta.driver.clone(),
+                                config_encrypted: sealed,
+                                e2e_enabled: meta.e2e_enabled,
+                                enabled: meta.enabled,
+                            });
+                        }
+                    },
+                ));
+                Ok(Arc::new(storage))
+            }
         }
     }
 
@@ -353,6 +375,18 @@ impl DesktopAppState {
             },
         );
         Ok((storage, codec))
+    }
+}
+
+fn seal_remote_config_bytes(cfg: &StoredRemoteConfig) -> Result<Vec<u8>, AppErrorPayload> {
+    let raw = serde_json::to_vec(cfg).map_err(|e| AppErrorPayload::internal(e.to_string()))?;
+    #[cfg(windows)]
+    {
+        Ok(gamesaver_sync_engine::dpapi_seal(&raw)?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(raw)
     }
 }
 

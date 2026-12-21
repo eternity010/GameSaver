@@ -8,8 +8,8 @@ pub mod storage;
 
 pub use baidu::{
     build_baidu_authorize_url, exchange_baidu_oauth_code, refresh_baidu_oauth_token,
-    BaiduAdapterConfig, BaiduNetdiskStorage, BaiduOAuthToken, DEFAULT_BAIDU_OAUTH_BASE,
-    DEFAULT_BAIDU_REDIRECT_URI,
+    BaiduAdapterConfig, BaiduNetdiskStorage, BaiduOAuthToken, BaiduTokenRefreshCallback,
+    DEFAULT_BAIDU_OAUTH_BASE, DEFAULT_BAIDU_REDIRECT_URI,
 };
 pub use body_ext::{BodyExclusionProvider, VaultBodyExclusionProvider};
 pub use crypto::{

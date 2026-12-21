@@ -17,6 +17,7 @@ const props = defineProps<{
   task: TaskProgressItem;
   testId?: string;
   busy?: boolean;
+  cancelling?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -203,7 +204,7 @@ const etaLabel = computed(() => {
         v-if="task.canCancel"
         type="button"
         data-testid="task-cancel-btn"
-        :disabled="busy"
+        :disabled="Boolean(cancelling)"
         class="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
         @click="emit('cancel', task.transferId)"
       >
