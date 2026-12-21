@@ -34,7 +34,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import App from "../../App.vue";
 import { useLibraryStore } from "../../stores/library";
-import { useSettingsStore } from "../../stores/settings";
 
 describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
   beforeEach(() => {
@@ -55,8 +54,7 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     });
     await flushPromises();
 
-    // 开启本体云库扩展并切换到商店视图
-    await useSettingsStore(pinia).update({ bodyArchiveExtensionEnabled: true });
+    // 本体云库默认开启，可直接切换到商店视图
     useLibraryStore(pinia).setView("body_ext");
     await flushPromises();
 

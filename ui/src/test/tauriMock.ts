@@ -347,7 +347,7 @@ function createDefaultHandlers(): Record<
       keep_versions_per_branch: 20,
       keep_autosaves_per_game: 2,
     },
-    bodyArchiveExtensionEnabled: false,
+    bodyArchiveExtensionEnabled: true,
     managedLibraryRoot: "D:\\GameSaverLibrary",
     customEnginePluginsDir: null,
     deviceId: "dev-desktop",

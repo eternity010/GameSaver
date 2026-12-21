@@ -275,3 +275,51 @@ async fn cloud_body_store_uploads_with_cover_lists_cards_installs_with_rule_and_
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn body_archive_store_defaults_enabled_for_fresh_and_legacy_settings_but_respects_explicit_off() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. 全新安装默认开启本体云库
+    let fresh = DesktopAppState::initialize(tmp.path().join("fresh")).unwrap();
+    assert!(fresh.settings.lock().unwrap().body_archive_extension_enabled);
+
+    // 2. 旧版 settings.json（无 managedLibraryRoot 字段且旧默认 false）升级时自动迁移为开启
+    let legacy_dir = tmp.path().join("legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("settings.json"),
+        r#"{
+  "hotSnapshotEnabled": true,
+  "hotSnapshotCooldownSec": 60,
+  "retentionPolicy": { "keep_versions_per_branch": 20, "keep_autosaves_per_game": 2 },
+  "bodyArchiveExtensionEnabled": false,
+  "customEnginePluginsDir": null,
+  "deviceId": "legacy-dev",
+  "deviceName": "Legacy-PC"
+}"#,
+    )
+    .unwrap();
+    let migrated = DesktopAppState::initialize(legacy_dir.clone()).unwrap();
+    assert!(migrated.settings.lock().unwrap().body_archive_extension_enabled);
+
+    // 3. 新版中用户明确关闭本体云库时，重启后尊重用户选择
+    let explicit_off_dir = tmp.path().join("explicit-off");
+    fs::create_dir_all(&explicit_off_dir).unwrap();
+    fs::write(
+        explicit_off_dir.join("settings.json"),
+        r#"{
+  "hotSnapshotEnabled": true,
+  "hotSnapshotCooldownSec": 60,
+  "retentionPolicy": { "keep_versions_per_branch": 20, "keep_autosaves_per_game": 2 },
+  "bodyArchiveExtensionEnabled": false,
+  "managedLibraryRoot": null,
+  "customEnginePluginsDir": null,
+  "deviceId": "modern-dev",
+  "deviceName": "Modern-PC"
+}"#,
+    )
+    .unwrap();
+    let respected = DesktopAppState::initialize(explicit_off_dir).unwrap();
+    assert!(!respected.settings.lock().unwrap().body_archive_extension_enabled);
+}

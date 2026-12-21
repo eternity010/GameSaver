@@ -46,7 +46,7 @@ describe("Settings: Optional Extensions & System Policies", () => {
     document.body.innerHTML = "";
   });
 
-  it("toggles optional Body Archive Extension visibility from SettingsPage", async () => {
+  it("enables Body Archive Store by default and allows toggling visibility from SettingsPage", async () => {
     const pinia = createPinia();
     const wrapper = mount(App, {
       attachTo: document.body,
@@ -54,17 +54,23 @@ describe("Settings: Optional Extensions & System Policies", () => {
     });
     await flushPromises();
 
-    expect(wrapper.text()).not.toContain("本体云库");
+    // 默认开启「本体云库」
+    expect(wrapper.text()).toContain("本体云库");
 
     useLibraryStore(pinia).setView("settings");
     await flushPromises();
 
     const bodySwitch = wrapper.find('[data-testid="switch-body-ext"]');
     expect(bodySwitch.exists()).toBe(true);
+    // 可手动关闭隐藏
     await bodySwitch.trigger("click");
     await flushPromises();
+    expect(wrapper.find("header").text()).not.toContain("本体云库");
 
-    expect(wrapper.text()).toContain("本体云库");
+    // 再次打开恢复显示
+    await bodySwitch.trigger("click");
+    await flushPromises();
+    expect(wrapper.find("header").text()).toContain("本体云库");
     wrapper.unmount();
   });
 

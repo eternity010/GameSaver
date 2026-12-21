@@ -15,12 +15,18 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default = "default_true")]
     pub hot_snapshot_enabled: bool,
     pub hot_snapshot_cooldown_sec: u64,
     pub retention_policy: RetentionPolicy,
+    #[serde(default = "default_true")]
     pub body_archive_extension_enabled: bool,
     #[serde(default)]
     pub managed_library_root: Option<String>,
@@ -102,10 +108,24 @@ impl DesktopAppState {
         fs::create_dir_all(&data_root).map_err(|e| AppErrorPayload::internal(e.to_string()))?;
         let settings_path = data_root.join("settings.json");
         let settings: AppSettings = if settings_path.is_file() {
-            fs::read_to_string(&settings_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
+            let raw = fs::read_to_string(&settings_path).ok();
+            let is_legacy_schema = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.as_object().map(|o| !o.contains_key("managedLibraryRoot")))
+                .unwrap_or(false);
+            let mut loaded: AppSettings = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            // 从旧版本升级时（尚未写入双轨托管库配置），自动默认开启「本体云库」
+            if is_legacy_schema && !loaded.body_archive_extension_enabled {
+                loaded.body_archive_extension_enabled = true;
+                if let Ok(json) = serde_json::to_string_pretty(&loaded) {
+                    let _ = fs::write(&settings_path, json);
+                }
+            }
+            loaded
         } else {
             let s = AppSettings::default();
             if let Ok(json) = serde_json::to_string_pretty(&s) {
