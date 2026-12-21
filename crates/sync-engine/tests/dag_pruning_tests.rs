@@ -1,0 +1,234 @@
+use gamesaver_rule_engine::{
+    DefaultPathResolver, FileScopePolicy, FileScopeRule, MachinePathContext, PlatformSource,
+    RuleSource, SaveRuleDocument, ScopeRule, RULE_SCHEMA_VERSION,
+};
+use gamesaver_save_vault::{
+    CommitSnapshotRequest, InMemoryRegistryBackend, RegisterGameRequest, RetentionPolicy,
+    SnapshotKind, Vault,
+};
+use gamesaver_sync_engine::{
+    init_or_open_remote_repo, DagRelation, DeviceIdentity, FaultInjectableMemoryStorage, KdfParams,
+    RemoteStorage, SyncCoordinator, SyncExecutionOutcome,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+struct TestMachine {
+    _tmp: TempDir,
+    game_root: PathBuf,
+    vault: Arc<Vault>,
+}
+
+impl TestMachine {
+    fn new(game_id: &str) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let game_root = tmp.path().join("Game");
+        fs::create_dir_all(game_root.join("saves")).unwrap();
+        fs::write(game_root.join("Game.exe"), b"MZ").unwrap();
+
+        let resolver = Arc::new(DefaultPathResolver::new(MachinePathContext::default()));
+        let vault = Arc::new(
+            Vault::open_with_registry(
+                tmp.path().join("vault"),
+                resolver,
+                Box::new(InMemoryRegistryBackend::new()),
+            )
+            .unwrap(),
+        );
+        vault
+            .register_game(RegisterGameRequest {
+                game_id: game_id.into(),
+                display_name: "Test Game".into(),
+                install_root: game_root.clone(),
+                executable_rel: "Game.exe".into(),
+                platform_source: PlatformSource::Steam,
+                platform_app_id: Some("1001".into()),
+            })
+            .unwrap();
+        vault
+            .set_active_rule(
+                game_id,
+                SaveRuleDocument {
+                    schema_version: RULE_SCHEMA_VERSION,
+                    game_id: game_id.into(),
+                    source: RuleSource::UserManual,
+                    confidence: 100,
+                    steam_id_format: None,
+                    scopes: vec![ScopeRule::File(FileScopeRule {
+                        id: "saves".into(),
+                        root: "<gameRoot>/saves".into(),
+                        policy: FileScopePolicy::WholeSubtree,
+                        include: vec![],
+                        exclude: vec![],
+                        max_file_bytes: 64 * 1024 * 1024,
+                        max_file_count: 1000,
+                    })],
+                    notes: vec![],
+                },
+            )
+            .unwrap();
+
+        Self {
+            _tmp: tmp,
+            game_root,
+            vault,
+        }
+    }
+
+    fn commit(&self, game_id: &str, payload: &[u8], kind: SnapshotKind, device_id: &str) -> String {
+        fs::write(self.game_root.join("saves/slot1.sav"), payload).unwrap();
+        self.vault
+            .commit_snapshot(CommitSnapshotRequest {
+                game_id: game_id.into(),
+                kind,
+                device_id: device_id.into(),
+                note: None,
+                skip_if_unchanged: false,
+                pinned: false,
+            })
+            .unwrap()
+            .unwrap()
+            .snapshot_id
+    }
+}
+
+#[tokio::test]
+async fn autosave_pruning_splices_dag_prevents_self_conflict_and_multi_machine_fast_forwards() {
+    let storage: Arc<dyn RemoteStorage> =
+        Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+
+    let game_id = "probably-stolen";
+    let pc_a = TestMachine::new(game_id);
+    let pc_b = TestMachine::new(game_id);
+
+    let sync_a = SyncCoordinator::new(
+        "baidu",
+        pc_a.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "laptop-a".into(),
+            device_name: "Laptop A".into(),
+        },
+    );
+    let sync_b = SyncCoordinator::new(
+        "baidu",
+        pc_b.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "desktop-b".into(),
+            device_name: "Desktop B".into(),
+        },
+    );
+
+    // 1. 机器 A 提交并推送基准快照 S1，机器 B 拉取同步到 S1
+    let s1 = pc_a.commit(game_id, b"v1-base", SnapshotKind::Manual, "laptop-a");
+    let p1 = sync_a.sync_game_auto(game_id, "main").await.unwrap();
+    assert!(matches!(p1.outcome, SyncExecutionOutcome::Pushed { .. }));
+    let b1 = sync_b.sync_game_auto(game_id, "main").await.unwrap();
+    assert!(matches!(
+        b1.outcome,
+        SyncExecutionOutcome::PulledFastForward {
+            workspace_updated: true,
+            ..
+        }
+    ));
+
+    // 2. 机器 A 连续产出 3 次局内热备 + 1 次退出快照，随后执行保留策略剪枝掉旧热备
+    let _auto1 = pc_a.commit(game_id, b"v2-auto1", SnapshotKind::Autosave, "laptop-a");
+    let _auto2 = pc_a.commit(game_id, b"v3-auto2", SnapshotKind::Autosave, "laptop-a");
+    let _auto3 = pc_a.commit(game_id, b"v4-auto3", SnapshotKind::Autosave, "laptop-a");
+    let exit1 = pc_a.commit(game_id, b"v5-exit1", SnapshotKind::Exit, "laptop-a");
+
+    let gc = pc_a
+        .vault
+        .prune_and_gc(RetentionPolicy {
+            keep_versions_per_branch: 20,
+            keep_autosaves_per_game: 1,
+        })
+        .unwrap();
+    assert_eq!(gc.pruned_snapshots, 2, "应剪枝掉 2 个最旧热备");
+    assert!(
+        pc_a.vault.is_ancestor(&s1, &exit1).unwrap(),
+        "剪枝中间热备后，父链桥接必须保持 S1 仍是 exit1 的祖先"
+    );
+
+    // 3. 机器 A 退出自动同步：必须正常 Pushed，绝不可产生同设备伪自冲突分支
+    let p2 = sync_a.sync_game_auto(game_id, "main").await.unwrap();
+    assert!(
+        matches!(p2.outcome, SyncExecutionOutcome::Pushed { ref tip_snapshot_id, .. } if tip_snapshot_id == &exit1),
+        "expected Pushed, got {:?}",
+        p2.outcome
+    );
+    assert!(pc_a
+        .vault
+        .list_branches(game_id)
+        .unwrap()
+        .iter()
+        .all(|b| !b.is_conflict));
+    assert_eq!(
+        sync_a.inspect_sync_status(game_id, "main").await.unwrap().relation,
+        DagRelation::UpToDate
+    );
+
+    // 4. 机器 B 从 S1 同步：即使中间热备 auto1/auto2 未曾上云，也应干净快进到 exit1 而无冲突
+    let b2 = sync_b.sync_game_auto(game_id, "main").await.unwrap();
+    assert!(
+        matches!(
+            b2.outcome,
+            SyncExecutionOutcome::PulledFastForward {
+                ref tip_snapshot_id,
+                workspace_updated: true,
+                ..
+            } if tip_snapshot_id == &exit1
+        ),
+        "expected PulledFastForward, got {:?}",
+        b2.outcome
+    );
+    assert_eq!(
+        fs::read(pc_b.game_root.join("saves/slot1.sav")).unwrap(),
+        b"v5-exit1"
+    );
+}
+
+#[test]
+fn repair_pruned_dag_and_self_conflicts_cleans_own_fake_conflict_but_keeps_other_device_conflict() {
+    let game_id = "repair-game";
+    let pc = TestMachine::new(game_id);
+    let s1 = pc.commit(game_id, b"s1", SnapshotKind::Manual, "own-dev");
+    let s2 = pc.commit(game_id, b"s2", SnapshotKind::Exit, "own-dev");
+
+    // 模拟旧版伪自冲突分支 + 真实他机冲突分支
+    pc.vault
+        .upsert_branch_tip(game_id, "conflict/own-dev-1797822831", &s1, true)
+        .unwrap();
+    pc.vault
+        .upsert_branch_tip(game_id, "conflict/other-pc-1797822999", &s2, true)
+        .unwrap();
+
+    let repaired = pc
+        .vault
+        .repair_pruned_dag_and_self_conflicts("own-dev")
+        .unwrap();
+    assert!(repaired >= 1);
+
+    let branches = pc.vault.list_branches(game_id).unwrap();
+    assert!(
+        !branches
+            .iter()
+            .any(|b| b.branch_name == "conflict/own-dev-1797822831"),
+        "本机伪自冲突分支应被自动清理"
+    );
+    assert!(
+        branches
+            .iter()
+            .any(|b| b.branch_name == "conflict/other-pc-1797822999" && b.is_conflict),
+        "其他设备的真实多机冲突分支必须完整保留"
+    );
+}

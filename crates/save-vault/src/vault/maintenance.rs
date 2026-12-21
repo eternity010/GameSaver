@@ -12,13 +12,15 @@ impl Vault {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
 
-            // 收集所有绝对受保护的快照 ID（当前 head、所有分支 tip、pinned=1、pending_operations 引用）
+            // 收集所有绝对受保护的快照 ID（当前 head、所有分支 tip、云端最新同步锚点、pinned=1、pending_operations 引用）
             let mut protected_ids: HashSet<String> = HashSet::new();
             {
                 let mut stmt = tx.prepare(
                     "SELECT head_snapshot_id FROM games WHERE head_snapshot_id IS NOT NULL
                      UNION
                      SELECT tip_snapshot_id FROM branches
+                     UNION
+                     SELECT remote_tip_id FROM sync_refs WHERE remote_tip_id IS NOT NULL
                      UNION
                      SELECT snapshot_id FROM snapshots WHERE pinned = 1
                      UNION
@@ -75,7 +77,27 @@ impl Vault {
                 }
             }
 
+            // 删除前逐个做 DAG 父链桥接（A -> B -> C 删 B 时把 C.parent_id 接回 A），
+            // 严禁依赖 ON DELETE SET NULL 斩断祖先血缘导致云端误判分叉冲突！
             for sid in &to_delete {
+                let parent_id: Option<String> = tx
+                    .query_row(
+                        "SELECT parent_id FROM snapshots WHERE snapshot_id = ?1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                tx.execute(
+                    "UPDATE snapshots SET parent_id = ?1 WHERE parent_id = ?2",
+                    params![parent_id, sid],
+                )?;
+                tx.execute(
+                    "UPDATE snapshots
+                     SET second_parent_id = CASE WHEN parent_id = ?1 THEN NULL ELSE ?1 END
+                     WHERE second_parent_id = ?2",
+                    params![parent_id, sid],
+                )?;
                 tx.execute("DELETE FROM snapshots WHERE snapshot_id = ?1", params![sid])?;
             }
 
@@ -207,6 +229,86 @@ impl Vault {
             corrupted_objects,
             missing_objects,
         })
+    }
+
+    /// 启动自愈：修复旧版热备剪枝造成的同分支孤立父链，并清理同设备误生成的伪自冲突分支（不触碰真正的多机冲突分支）。
+    pub fn repair_pruned_dag_and_self_conflicts(
+        &self,
+        own_device_id: &str,
+    ) -> Result<usize, VaultError> {
+        let own_slug: String = own_device_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let own_conflict_prefix = format!("conflict/{own_slug}-");
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut repaired = 0usize;
+
+        // 1. 按 (game_id, branch_name) 升序修复被旧版 ON DELETE SET NULL 斩断的同设备 parent_id
+        let rows: Vec<(String, String, String, Option<String>, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT snapshot_id, game_id, branch_name, parent_id, device_id
+                 FROM snapshots
+                 ORDER BY game_id ASC, branch_name ASC, created_at ASC, rowid ASC",
+            )?;
+            let collected = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+
+        let mut prev_by_branch: HashMap<(String, String), (String, String)> = HashMap::new();
+        for (sid, gid, branch, parent_id, dev_id) in rows {
+            let key = (gid, branch);
+            if parent_id.is_none() {
+                if let Some((prev_sid, prev_dev)) = prev_by_branch.get(&key) {
+                    if dev_id == own_device_id && prev_dev == own_device_id && prev_sid != &sid {
+                        tx.execute(
+                            "UPDATE snapshots SET parent_id = ?1 WHERE snapshot_id = ?2",
+                            params![prev_sid, sid],
+                        )?;
+                        repaired += 1;
+                    }
+                }
+            }
+            prev_by_branch.insert(key, (sid, dev_id));
+        }
+
+        // 2. 删除本机误生成的伪自冲突分支（保留所有其他设备的真多机冲突分支）
+        let self_conflicts: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT b.game_id, b.branch_name
+                 FROM branches b
+                 JOIN games g ON g.game_id = b.game_id
+                 WHERE b.is_conflict = 1 AND g.active_branch != b.branch_name",
+            )?;
+            let collected = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+        for (gid, branch_name) in self_conflicts {
+            if branch_name.starts_with(&own_conflict_prefix) {
+                tx.execute(
+                    "DELETE FROM branches WHERE game_id = ?1 AND branch_name = ?2",
+                    params![gid, branch_name],
+                )?;
+                repaired += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(repaired)
     }
 
     fn collect_manifest_live_hashes(

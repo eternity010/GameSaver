@@ -121,6 +121,22 @@ impl Vault {
         Ok(exists)
     }
 
+    /// 读取 SQLite 中桥接维护后的父快照引用 `(parent_id, second_parent_id)`
+    pub fn get_snapshot_parents(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<(Option<String>, Option<String>), VaultError> {
+        let conn = self.conn.lock().unwrap();
+        let pair = conn
+            .query_row(
+                "SELECT parent_id, second_parent_id FROM snapshots WHERE snapshot_id = ?1",
+                params![snapshot_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(pair.unwrap_or((None, None)))
+    }
+
     /// 收集指定快照在本地已入库的所有祖先节点集合（沿 parent_id + second_parent_id 广度遍历）
     pub fn snapshot_ancestors(&self, snapshot_id: &str) -> Result<HashSet<String>, VaultError> {
         let conn = self.conn.lock().unwrap();
