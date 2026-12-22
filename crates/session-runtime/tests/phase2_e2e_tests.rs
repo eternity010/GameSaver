@@ -319,6 +319,13 @@ fn full_learning_session_runs_l3_scoring_and_persists_acceptable_rule_suggestion
         }
         other => panic!("expected RuleSuggestionReady, got {other:?}"),
     };
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        SessionNotification::ExitSnapshotCommitted { diagnostics, .. }
+            if diagnostics.mode == SessionCaptureMode::FullLearning
+                && diagnostics.raw_file_events == 1
+                && diagnostics.suggested_scopes == 1
+    )));
 
     // 用户一键采纳建议 -> 立刻成为生效规则并可正常提交快照
     vault.accept_rule_suggestion(&suggestion_id).unwrap();

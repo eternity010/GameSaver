@@ -1,5 +1,6 @@
 use super::process_filter::{
-    classify_child_process, is_non_blocking_helper_exe, path_is_under, ChildProcessRole,
+    classify_child_process, extract_temp_unpack_root, is_non_blocking_helper_exe, path_is_under,
+    ChildProcessRole,
 };
 use super::{ActiveSessionState, TelemetryAggregator};
 use gamesaver_ipc_proto::{DaemonToAgent, ProcessNodeInfo};
@@ -22,10 +23,18 @@ impl TelemetryAggregator {
                 match classify_child_process(
                     &dos_lower,
                     &sess.install_root_lower,
+                    &sess.extra_runtime_roots,
                     &sess.executable_paths_lower,
                 ) {
                     ChildProcessRole::Ignore => return,
                     ChildProcessRole::NonBlockingTracked => {
+                        if let Some(temp_root) = extract_temp_unpack_root(&dos_lower) {
+                            if sess.extra_runtime_roots.len() < 16
+                                && !sess.extra_runtime_roots.contains(&temp_root)
+                            {
+                                sess.extra_runtime_roots.push(temp_root);
+                            }
+                        }
                         sess.all_pids.insert(pid);
                         sess.last_activity_ms = ts_ms;
                         self.pid_to_session.insert(pid, sid.clone());
@@ -40,6 +49,13 @@ impl TelemetryAggregator {
                         });
                     }
                     ChildProcessRole::Blocking => {
+                        if let Some(temp_root) = extract_temp_unpack_root(&dos_lower) {
+                            if sess.extra_runtime_roots.len() < 16
+                                && !sess.extra_runtime_roots.contains(&temp_root)
+                            {
+                                sess.extra_runtime_roots.push(temp_root);
+                            }
+                        }
                         sess.all_pids.insert(pid);
                         sess.blocking_pids.insert(pid);
                         sess.handoff_deadline_ms = None;
@@ -62,14 +78,17 @@ impl TelemetryAggregator {
 
         let is_non_blocking_helper = is_non_blocking_helper_exe(&dos_lower);
 
-        // 情况 B：存在正处于 Launcher Handoff 宽限态的同目录游戏会话
+        // 情况 B：存在正处于 Launcher Handoff 宽限态的同目录（含自解压临时目录）游戏会话
         let handoff_sid = self
             .sessions
             .values()
             .find(|s| {
                 s.handoff_deadline_ms.is_some()
-                    && !s.install_root_lower.is_empty()
-                    && path_is_under(&dos_lower, &s.install_root_lower)
+                    && ((!s.install_root_lower.is_empty()
+                        && path_is_under(&dos_lower, &s.install_root_lower))
+                        || s.extra_runtime_roots
+                            .iter()
+                            .any(|r| path_is_under(&dos_lower, r)))
             })
             .map(|s| s.session_id.clone());
 
@@ -133,6 +152,7 @@ impl TelemetryAggregator {
                 session_id: session_id.clone(),
                 game_id: wl.game_id.clone(),
                 install_root_lower: wl.install_root.clone(),
+                extra_runtime_roots: Vec::new(),
                 executable_paths_lower: wl.executable_paths.clone(),
                 mode: wl.default_mode,
                 started_at_ms: ts_ms,

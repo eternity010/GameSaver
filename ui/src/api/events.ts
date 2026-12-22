@@ -36,6 +36,9 @@ export interface AppEventPayloads {
     exitSnapshotId?: string | null;
     hadTelemetryGap?: boolean;
     exitError?: string | null;
+    learningEmpty?: boolean;
+    trackedPidCount?: number;
+    filteredNoiseCount?: number;
   };
   "rule://suggestion-ready": {
     gameId: string;

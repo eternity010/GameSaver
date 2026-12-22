@@ -61,6 +61,8 @@ pub(super) struct ActiveSessionState {
     pub(super) session_id: String,
     pub(super) game_id: String,
     pub(super) install_root_lower: String,
+    /// 自解压便携游戏在会话期间解包到 `%TEMP%\<subdir>` 产生的动态运行时根目录（最多保留 16 个）
+    pub(super) extra_runtime_roots: Vec<String>,
     pub(super) executable_paths_lower: Vec<String>,
     pub(super) mode: SessionCaptureMode,
     pub(super) started_at_ms: i64,
@@ -192,6 +194,7 @@ impl TelemetryAggregator {
             session_id: session_id.clone(),
             game_id: game_id.to_string(),
             install_root_lower: wl.as_ref().map(|w| w.install_root.clone()).unwrap_or_default(),
+            extra_runtime_roots: Vec::new(),
             executable_paths_lower: wl
                 .as_ref()
                 .map(|w| w.executable_paths.clone())

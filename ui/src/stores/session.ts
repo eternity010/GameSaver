@@ -106,12 +106,25 @@ export const useSessionStore = defineStore("session", () => {
     gameId: string;
     exitSnapshotId?: string | null;
     exitError?: string | null;
+    learningEmpty?: boolean;
+    trackedPidCount?: number;
+    filteredNoiseCount?: number;
   }) {
     const next = { ...activeSessions.value };
     delete next[payload.gameId];
     activeSessions.value = next;
     if (payload.exitError) {
       pushFeed(payload.gameId, `游戏已退出，但提交退出快照失败：${payload.exitError}`, "warn");
+      return;
+    }
+    if (payload.learningEmpty) {
+      const pids = payload.trackedPidCount ?? 1;
+      const noise = payload.filteredNoiseCount ?? 0;
+      pushFeed(
+        payload.gameId,
+        `首玩学习结束但未识别到有效存档（追踪 ${pids} 个进程、过滤 ${noise} 项噪音），可再次存盘学习或手动指定存档目录`,
+        "warn",
+      );
       return;
     }
     pushFeed(

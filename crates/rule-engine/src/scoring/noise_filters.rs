@@ -112,9 +112,12 @@ pub(super) const NOISE_EXACT_FILENAMES: &[&str] = &[
     "login data",
     "shortcuts",
     "network persistent state",
+    "networkdatamigrated",
     "transportsecurity",
     "reporting and nel",
+    "reporting and nel-journal",
     "trust tokens",
+    "trust tokens-journal",
     "current session",
     "current tabs",
     "last session",
@@ -125,7 +128,12 @@ pub(super) const NOISE_EXACT_FILENAMES: &[&str] = &[
     "last browser",
     "network action predictor",
     "dips",
+    "dips-journal",
+    "dips-wal",
+    "dips-shm",
     "sharedstorage",
+    "sharedstorage-wal",
+    "sharedstorage-shm",
 ];
 
 /// 第三方输入法 / 显卡驱动 / 系统组件注入游戏进程产生的噪声路径片段

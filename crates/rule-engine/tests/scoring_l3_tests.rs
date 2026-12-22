@@ -354,3 +354,108 @@ fn nwjs_chromium_shell_windows_spelling_and_ime_noise_produce_zero_false_save_su
         .iter()
         .all(|r| r.verdict == CandidateVerdict::Noise));
 }
+
+#[test]
+fn dokidoki_massage_electron_session_learns_only_saves_dir_and_filters_chromium_noise() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/dokidoki-massage-12a1f640");
+    let app_dir = tmp.path().join("AppData/Roaming/dokidoki-massage");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::create_dir_all(app_dir.join("saves")).unwrap();
+    fs::create_dir_all(app_dir.join("Network")).unwrap();
+    fs::create_dir_all(app_dir.join("Shared Dictionary")).unwrap();
+    fs::create_dir_all(app_dir.join("Session Storage")).unwrap();
+    fs::create_dir_all(app_dir.join("DawnCache")).unwrap();
+    fs::create_dir_all(app_dir.join("GPUCache")).unwrap();
+
+    let saves_json = app_dir.join("saves/saves.json");
+    let settings_json = app_dir.join("saves/settings.json");
+    fs::write(&saves_json, br#"{"slots":[{"week":3,"money":5200}]}"#).unwrap();
+    fs::write(&settings_json, br#"{"volume":0.8,"lang":"zh-CN"}"#).unwrap();
+
+    let noise_files = [
+        (app_dir.join("Local State"), br#"{"os_crypt":{}}"#.as_slice()),
+        (app_dir.join("Preferences"), br#"{"spellcheck":{}}"#.as_slice()),
+        (app_dir.join("SharedStorage"), b"SQLite format 3\0data".as_slice()),
+        (app_dir.join("SharedStorage-wal"), b"wal-bytes-1234567890".as_slice()),
+        (app_dir.join("Network/Network Persistent State"), br#"{"net":{}}"#.as_slice()),
+        (app_dir.join("Network/Trust Tokens"), b"SQLite format 3\0tt".as_slice()),
+        (app_dir.join("Network/Trust Tokens-journal"), b"journal-payload-12345".as_slice()),
+        (app_dir.join("Shared Dictionary/db"), b"SQLite format 3\0sd".as_slice()),
+        (app_dir.join("Session Storage/MANIFEST-000001"), b"manifest-data-12345".as_slice()),
+        (app_dir.join("DawnCache/data_1"), b"dawn-shader-cache-123".as_slice()),
+        (app_dir.join("GPUCache/data_3"), b"gpu-shader-cache-1234".as_slice()),
+    ];
+    for (p, body) in &noise_files {
+        fs::write(p, body).unwrap();
+    }
+
+    let t0 = 1_797_950_000_000i64;
+    let mut events = vec![
+        NormalizedFileEvent {
+            ts_ms: t0 + 30_000,
+            pid: 8001,
+            dos_path: settings_json.to_string_lossy().into_owned(),
+            op: FileSemanticOp::CreateAndWrite,
+            write_bytes: 571,
+            was_read_before_write: false,
+        },
+        NormalizedFileEvent {
+            ts_ms: t0 + 180_000,
+            pid: 8001,
+            dos_path: saves_json.to_string_lossy().into_owned(),
+            op: FileSemanticOp::CreateAndWrite,
+            write_bytes: 753_832,
+            was_read_before_write: false,
+        },
+    ];
+    for (idx, (p, body)) in noise_files.iter().enumerate() {
+        events.push(NormalizedFileEvent {
+            ts_ms: t0 + 170_000 + idx as i64 * 100,
+            pid: 8001,
+            dos_path: p.to_string_lossy().into_owned(),
+            op: FileSemanticOp::AtomicReplace,
+            write_bytes: body.len() as u64,
+            was_read_before_write: true,
+        });
+    }
+
+    let proposal = score_learning_session(
+        &LearningTraceSession {
+            game_id: "dokidoki-massage-12a1f640".into(),
+            install_root: game_dir,
+            started_at_ms: t0,
+            ended_at_ms: t0 + 185_000,
+            prior_hint_roots: vec![],
+            file_events: events,
+            registry_events: vec![],
+        },
+        &resolver,
+    );
+
+    assert_eq!(
+        proposal.suggested_rule.scopes.len(),
+        1,
+        "must propose only the real saves directory, got: {:?}",
+        proposal.suggested_rule.scopes
+    );
+    match &proposal.suggested_rule.scopes[0] {
+        ScopeRule::File(f) => {
+            assert_eq!(f.root, "<winAppData>/dokidoki-massage/saves");
+            assert_eq!(f.policy, FileScopePolicy::WholeSubtree);
+        }
+        other => panic!("expected File scope, got {other:?}"),
+    }
+    assert!(proposal.overall_confidence >= 65);
+    assert!(proposal.filtered_noise_count >= noise_files.len());
+    for (p, _) in &noise_files {
+        let p_str = p.to_string_lossy();
+        let eval = proposal
+            .file_evaluations
+            .iter()
+            .find(|e| e.dos_path == p_str)
+            .expect("noise file must be evaluated");
+        assert_eq!(eval.verdict, CandidateVerdict::Noise, "noise file `{p_str}` leaked");
+    }
+}

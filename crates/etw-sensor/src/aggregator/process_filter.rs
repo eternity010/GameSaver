@@ -12,6 +12,7 @@ const NON_BLOCKING_HELPER_EXES: &[&str] = &[
     "bsgbugreporter.exe",
     "ue4prereqsetup_x64.exe",
     "ueprereqsetup_x64.exe",
+    "notification_helper.exe",
 ];
 
 /// 游戏目录之外的已知合法外部运行时（例如外部 Java / Python / 模拟器启动的游戏）
@@ -153,14 +154,43 @@ fn is_windows_system_path(dos_lower: &str) -> bool {
     dos_lower.contains(":\\windows\\")
 }
 
+/// 识别用户临时目录（如 `%TEMP%` / `AppData\Local\Temp`），覆盖 NSIS 便携版 / electron-builder portable /
+/// PyInstaller `_MEI*` / 7z SFX 等自解压单文件游戏把真实可执行体解包到临时目录再拉起的场景。
+pub(super) fn is_user_temp_path(dos_lower: &str) -> bool {
+    dos_lower.contains("\\appdata\\local\\temp\\") || dos_lower.contains("\\local\\temp\\")
+}
+
+/// 从用户临时目录内启动的子进程路径中提取其专属解包目录（绝不返回裸 `temp` 根目录），
+/// 供后续 Electron/多进程孙进程与 Launcher Handoff 续接识别。
+pub(super) fn extract_temp_unpack_root(dos_lower: &str) -> Option<String> {
+    let marker = if dos_lower.contains("\\appdata\\local\\temp\\") {
+        "\\appdata\\local\\temp\\"
+    } else if dos_lower.contains("\\local\\temp\\") {
+        "\\local\\temp\\"
+    } else {
+        return None;
+    };
+    let idx = dos_lower.find(marker)?;
+    let prefix_end = idx + marker.len();
+    let rest = &dos_lower[prefix_end..];
+    // 至少包含一层子目录（如 `2z8kx...\DokiDoki Massage.exe`），防止把整个 Temp 根目录加入追踪
+    let first_sep = rest.find('\\')?;
+    if first_sep == 0 {
+        return None;
+    }
+    Some(dos_lower[..prefix_end + first_sep].to_string())
+}
+
 /// 对会话内游戏进程派生的子进程进行角色判定：
-/// 1. 位于 `install_root` 内的子进程默认纳入追踪（崩溃上报器类助手降级为非阻塞）；
+/// 1. 位于 `install_root` 或动态解包目录 `extra_runtime_roots` 内的子进程默认纳入追踪（崩溃上报器类助手降级为非阻塞）；
 /// 2. 显式命中该游戏配置可执行路径的进程纳入追踪；
-/// 3. 位于 `install_root` 之外的子进程：仅放行常见外部运行时（Java/Python/模拟器等），
-///    彻底隔离 Steam/Epic/浏览器/系统工具等常驻外部进程，防止阻塞退出与污染学习遥测。
+/// 3. 平台客户端/浏览器/Windows 系统程序始终直接忽略，防止劫持会话寿命与污染遥测；
+/// 4. 位于用户临时目录（`AppData\Local\Temp`）内的非黑名单自解压子进程纳入追踪（覆盖 Portable SFX 封装游戏）；
+/// 5. 其余 `install_root` 之外的子进程仅放行常见外部运行时（Java/Python/模拟器等）。
 pub(super) fn classify_child_process(
     dos_lower: &str,
     install_root_lower: &str,
+    extra_runtime_roots: &[String],
     game_executables: &[String],
 ) -> ChildProcessRole {
     if !install_root_lower.is_empty() && path_is_under(dos_lower, install_root_lower) {
@@ -183,8 +213,27 @@ pub(super) fn classify_child_process(
         return ChildProcessRole::Ignore;
     }
 
+    if extra_runtime_roots
+        .iter()
+        .any(|r| path_is_under(dos_lower, r))
+    {
+        return if is_non_blocking_helper_exe(dos_lower) {
+            ChildProcessRole::NonBlockingTracked
+        } else {
+            ChildProcessRole::Blocking
+        };
+    }
+
     if is_allowed_external_runtime_exe(dos_lower) {
         return ChildProcessRole::Blocking;
+    }
+
+    if is_user_temp_path(dos_lower) {
+        return if is_non_blocking_helper_exe(dos_lower) {
+            ChildProcessRole::NonBlockingTracked
+        } else {
+            ChildProcessRole::Blocking
+        };
     }
 
     if install_root_lower.is_empty() {
@@ -200,17 +249,41 @@ pub(super) fn classify_child_process(
     ChildProcessRole::Ignore
 }
 
-pub(super) fn is_obvious_sensor_noise(dos_lower: &str) -> bool {
+/// 在 `FullLearning` 与 `GuardAndAdapt` 下均应直接前置丢弃的确定性高频噪声路径：
+/// 防止 Portable SFX 向 `AppData\Local\Temp` 释放数百个 `.dll/.pak/.asar` 或 Chromium 狂写 GPU/Code 缓存
+/// 冲爆有界事件队列、挤掉真实存档写入。
+pub(super) fn is_unconditional_sensor_noise(dos_lower: &str) -> bool {
     dos_lower.contains("\\windows\\")
+        || dos_lower.contains("\\appdata\\local\\temp\\")
         || dos_lower.contains("\\shadercache\\")
         || dos_lower.contains("\\gpucache\\")
         || dos_lower.contains("\\dxcache\\")
+        || dos_lower.contains("\\code cache\\")
+        || dos_lower.contains("\\dawncache\\")
+        || dos_lower.contains("\\graphite_dawn_cache\\")
+        || dos_lower.contains("\\grshadercache\\")
+        || dos_lower.contains("\\cache\\cache_data\\")
+        || dos_lower.contains("\\blob_storage\\")
+        || dos_lower.contains("\\shared dictionary\\")
+        || dos_lower.contains("\\session storage\\")
         || dos_lower.contains("\\crashpad\\")
         || dos_lower.contains("\\tencent\\wetype\\")
+        || dos_lower.contains("\\sogoupy\\")
+        || dos_lower.contains("\\sogouinput\\")
+        || dos_lower.contains("\\baiduinput\\")
         || dos_lower.contains("\\data_reduction_proxy_leveldb\\")
         || dos_lower.contains("\\shared_proto_db\\")
         || dos_lower.contains("\\web applications\\")
-        || dos_lower.ends_with(".log")
         || dos_lower.ends_with(".xlog")
         || dos_lower.ends_with(".etl")
+        || dos_lower.ends_with(".dll")
+        || dos_lower.ends_with(".exe")
+        || dos_lower.ends_with(".pak")
+        || dos_lower.ends_with(".asar")
+        || dos_lower.ends_with(".pdb")
+        || dos_lower.ends_with(".dmp")
+}
+
+pub(super) fn is_obvious_sensor_noise(dos_lower: &str) -> bool {
+    is_unconditional_sensor_noise(dos_lower) || dos_lower.ends_with(".log")
 }

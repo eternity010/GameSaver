@@ -11,7 +11,8 @@ pub use lock_check::{
 };
 pub use orchestrator::{
     ActiveSessionView, ExitRetryConfig, ExitedSessionTask, HotSnapshotConfig, LaunchOptions,
-    LaunchOutcome, SessionNotification, SessionOrchestrator,
+    LaunchOutcome, SessionCandidateDigest, SessionExitDiagnostics, SessionNotification,
+    SessionOrchestrator,
 };
 #[cfg(windows)]
 pub use pipe_client::DaemonPipeClient;

@@ -2,8 +2,9 @@ use crate::events::{
     emit_event, EVENT_DAEMON_STATUS_CHANGED, EVENT_RULE_SUGGESTION_READY, EVENT_SESSION_EXITED,
     EVENT_SESSION_HOT_SNAPSHOT, EVENT_SESSION_STARTED, EVENT_VAULT_WORKSPACE_CHANGED,
 };
+use crate::session_diagnostics::append_session_diagnostic;
 use crate::state::{DaemonStatusView, DesktopAppState};
-use gamesaver_ipc_proto::AgentToDaemon;
+use gamesaver_ipc_proto::{AgentToDaemon, SessionCaptureMode};
 use gamesaver_session_runtime::SessionNotification;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,11 +59,22 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
                 session_id,
                 game_id,
                 snapshot,
+                diagnostics,
                 ..
             } => {
+                let state = app.state::<DesktopAppState>();
                 let snap_id = snapshot.as_ref().map(|s| s.snapshot_id.clone());
                 let committed = snapshot.is_some();
                 let sync_branch = snapshot.as_ref().map(|s| s.branch_name.clone());
+                append_session_diagnostic(
+                    &state.data_root,
+                    &session_id,
+                    &game_id,
+                    snap_id.as_deref(),
+                    &diagnostics,
+                );
+                let learning_empty = diagnostics.mode == SessionCaptureMode::FullLearning
+                    && diagnostics.suggested_scopes == 0;
                 emit_event(
                     app,
                     EVENT_SESSION_EXITED,
@@ -70,6 +82,9 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
                         "sessionId": session_id,
                         "gameId": game_id,
                         "exitSnapshotId": snap_id,
+                        "learningEmpty": learning_empty,
+                        "trackedPidCount": diagnostics.tracked_pid_count,
+                        "filteredNoiseCount": diagnostics.filtered_noise_count,
                     }),
                 );
                 if let Some(s) = snapshot {
@@ -83,7 +98,6 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
                         }),
                     );
                 }
-                let state = app.state::<DesktopAppState>();
                 if crate::commands::game_needs_exit_cloud_sync(&state, &game_id, committed) {
                     let branch = sync_branch
                         .or_else(|| state.vault.get_game(&game_id).ok().map(|g| g.active_branch))

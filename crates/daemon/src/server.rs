@@ -144,7 +144,8 @@ where
         }
     }
 
-    let (raw_tx, mut raw_rx) = bounded::<RawKernelEvent>(config.aggregator.max_buffered_events);
+    let raw_cap = config.aggregator.max_buffered_events.max(65_536);
+    let (raw_tx, mut raw_rx) = bounded::<RawKernelEvent>(raw_cap);
     if let Err(e) = etw_source.start(raw_tx) {
         finish_reader(&cancel_io, reader_thread);
         return Err(e.into());

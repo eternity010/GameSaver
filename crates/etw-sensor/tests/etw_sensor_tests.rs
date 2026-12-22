@@ -699,3 +699,201 @@ fn sensor_drops_nwjs_spelling_and_ime_registry_noise_before_ipc() {
         Some(r"<hkcu>\Software\HT3Studio\DreamOfLadyZombie")
     );
 }
+
+#[test]
+fn portable_sfx_temp_child_and_electron_grandchildren_are_tracked_while_temp_unpack_noise_is_filtered() {
+    let mut agg = TelemetryAggregator::new(
+        "S-1-5-21-1001",
+        NtPathMapper::from_pairs([
+            (r"\Device\HarddiskVolume3", "C:"),
+            (r"\Device\HarddiskVolume5", "E:"),
+        ]),
+        AggregatorConfig {
+            short_session_threshold_ms: 15_000,
+            launcher_handoff_window_ms: 180_000,
+            normal_exit_flush_ms: 1_000,
+            batch_flush_interval_ms: 200,
+            max_buffered_events: 128,
+        },
+    );
+
+    agg.update_watchlist(vec![WatchlistEntry {
+        game_id: "dokidoki-massage-12a1f640".into(),
+        executable_paths: vec![
+            r"E:\GAMEsaver2games\dokidoki-massage-12a1f640\DokiDoki-Massage-Portable.exe".into(),
+        ],
+        install_root: r"E:\GAMEsaver2games\dokidoki-massage-12a1f640".into(),
+        default_mode: SessionCaptureMode::FullLearning,
+        protected_file_prefixes: vec![],
+        protected_registry_prefixes: vec![],
+    }]);
+
+    let t0 = 1_797_950_000_000i64;
+
+    // 1. 平台内启动 NSIS 便携版封装入口（PID 8000）
+    let started = agg.ingest(RawKernelEvent::ProcessStart {
+        ts_ms: t0,
+        pid: 8000,
+        ppid: 400,
+        session_id: 1,
+        image_nt_path: r"\Device\HarddiskVolume5\GAMEsaver2games\dokidoki-massage-12a1f640\DokiDoki-Massage-Portable.exe".into(),
+    });
+    assert!(matches!(
+        started.first(),
+        Some(DaemonToAgent::GameSessionStarted { game_id, .. }) if game_id == "dokidoki-massage-12a1f640"
+    ));
+
+    // 2. 便携壳向 AppData\Local\Temp\2z8kx 解压大量 .dll/.pak/.asar：必须前置丢弃，绝不冲爆 128 上限缓冲
+    for i in 0..300u64 {
+        let ts = t0 + 10 + i as i64;
+        let _ = agg.ingest(RawKernelEvent::FileCreate {
+            ts_ms: ts,
+            pid: 8000,
+            file_obj: 100 + i,
+            nt_path: format!(
+                r"\Device\HarddiskVolume3\Users\Player\AppData\Local\Temp\2z8kx\resources\chunk_{i}.pak"
+            ),
+            create_disposition: 2,
+        });
+        let _ = agg.ingest(RawKernelEvent::FileWrite {
+            ts_ms: ts,
+            pid: 8000,
+            file_obj: 100 + i,
+            bytes: 65536,
+        });
+        let _ = agg.ingest(RawKernelEvent::FileClose {
+            ts_ms: ts,
+            pid: 8000,
+            file_obj: 100 + i,
+        });
+    }
+
+    // 3. 便携壳拉起位于 %TEMP%\2z8kx 的真正 Electron 主进程（PID 8001）及其渲染孙进程（PID 8002）
+    let child_out = agg.ingest(RawKernelEvent::ProcessStart {
+        ts_ms: t0 + 2_000,
+        pid: 8001,
+        ppid: 8000,
+        session_id: 1,
+        image_nt_path: r"\Device\HarddiskVolume3\Users\Player\AppData\Local\Temp\2z8kx\DokiDoki Massage.exe".into(),
+    });
+    assert!(
+        matches!(
+            child_out.first(),
+            Some(DaemonToAgent::ProcessTreeUpdated { added_pids, .. }) if added_pids[0].pid == 8001
+        ),
+        "portable SFX child in AppData\\Local\\Temp must be tracked, got: {child_out:?}"
+    );
+
+    let grandchild_out = agg.ingest(RawKernelEvent::ProcessStart {
+        ts_ms: t0 + 2_500,
+        pid: 8002,
+        ppid: 8001,
+        session_id: 1,
+        image_nt_path: r"\Device\HarddiskVolume3\Users\Player\AppData\Local\Temp\2z8kx\DokiDoki Massage.exe".into(),
+    });
+    assert!(matches!(
+        grandchild_out.first(),
+        Some(DaemonToAgent::ProcessTreeUpdated { added_pids, .. }) if added_pids[0].pid == 8002
+    ));
+
+    // 黑名单外部程序（即便在 Temp 或其他目录）依然必须严格忽略
+    let ignored_cmd = agg.ingest(RawKernelEvent::ProcessStart {
+        ts_ms: t0 + 2_600,
+        pid: 8003,
+        ppid: 8001,
+        session_id: 1,
+        image_nt_path: r"\Device\HarddiskVolume3\Users\Player\AppData\Local\Temp\2z8kx\msedge.exe".into(),
+    });
+    assert!(ignored_cmd.is_empty());
+
+    // 4. Electron 写入 GPUCache / DawnCache（前置丢弃）与真实存档 saves.json（精准捕获！）
+    for (idx, noisy_nt) in [
+        r"\Device\HarddiskVolume3\Users\Player\AppData\Roaming\dokidoki-massage\GPUCache\data_3",
+        r"\Device\HarddiskVolume3\Users\Player\AppData\Roaming\dokidoki-massage\DawnCache\data_1",
+        r"\Device\HarddiskVolume3\Users\Player\AppData\Roaming\dokidoki-massage\Code Cache\js\index",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let fobj = 900 + idx as u64;
+        let _ = agg.ingest(RawKernelEvent::FileCreate {
+            ts_ms: t0 + 10_000,
+            pid: 8002,
+            file_obj: fobj,
+            nt_path: (*noisy_nt).into(),
+            create_disposition: 2,
+        });
+        let _ = agg.ingest(RawKernelEvent::FileWrite {
+            ts_ms: t0 + 10_010,
+            pid: 8002,
+            file_obj: fobj,
+            bytes: 8192,
+        });
+        let _ = agg.ingest(RawKernelEvent::FileClose {
+            ts_ms: t0 + 10_020,
+            pid: 8002,
+            file_obj: fobj,
+        });
+    }
+
+    let _ = agg.ingest(RawKernelEvent::FileCreate {
+        ts_ms: t0 + 60_000,
+        pid: 8001,
+        file_obj: 0x5A7E,
+        nt_path: r"\Device\HarddiskVolume3\Users\Player\AppData\Roaming\dokidoki-massage\saves\saves.json".into(),
+        create_disposition: 5,
+    });
+    let _ = agg.ingest(RawKernelEvent::FileWrite {
+        ts_ms: t0 + 60_010,
+        pid: 8001,
+        file_obj: 0x5A7E,
+        bytes: 753_832,
+    });
+    let _ = agg.ingest(RawKernelEvent::FileClose {
+        ts_ms: t0 + 60_020,
+        pid: 8001,
+        file_obj: 0x5A7E,
+    });
+
+    let flushed = agg.tick(t0 + 60_400);
+    let file_batch = flushed
+        .iter()
+        .find_map(|m| match m {
+            DaemonToAgent::FileActivityBatch { events, .. } => Some(events),
+            _ => None,
+        })
+        .expect("saves.json batch must be captured without overflow");
+    assert_eq!(file_batch.len(), 1);
+    assert!(file_batch[0].dos_path.ends_with(r"dokidoki-massage\saves\saves.json"));
+
+    // 5. 若便携外壳 8000 先退，只要 8001/8002 仍在运行，会话绝不可提前结束
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t0 + 61_000,
+        pid: 8000,
+        exit_code: 0,
+    });
+    assert!(agg.tick(t0 + 65_000).is_empty());
+    assert_eq!(agg.active_session_count(), 1);
+
+    // 真实 Electron 进程全部退出后正常收口，且无 TelemetryGap
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t0 + 70_000,
+        pid: 8002,
+        exit_code: 0,
+    });
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t0 + 70_100,
+        pid: 8001,
+        exit_code: 0,
+    });
+    let exited = agg.tick(t0 + 71_500);
+    assert!(exited.iter().any(|m| matches!(
+        m,
+        DaemonToAgent::GameSessionExited {
+            game_id,
+            total_file_events: 1,
+            had_telemetry_gap: false,
+            ..
+        } if game_id == "dokidoki-massage-12a1f640"
+    )));
+}

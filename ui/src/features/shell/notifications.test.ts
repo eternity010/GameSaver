@@ -731,6 +731,19 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     expect(toast.items.some((t) => t.message === "已忽略该条规则建议")).toBe(true);
     expect(notifications.history).toHaveLength(0);
     expect(notifications.unreadCount).toBe(0);
+
+    // FullLearning 结束但未识别到存档时，应输出清晰的诊断提示而非误导性的「存档无变化」
+    mockCtrl.emit(APP_EVENTS.SESSION_EXITED, {
+      sessionId: "sess-learn-empty",
+      gameId: "hollow_knight",
+      exitSnapshotId: null,
+      learningEmpty: true,
+      trackedPidCount: 3,
+      filteredNoiseCount: 12,
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain("首玩学习结束但未识别到有效存档");
+    expect(wrapper.text()).toContain("追踪 3 个进程");
     wrapper.unmount();
   });
 });

@@ -1,4 +1,7 @@
+mod diagnostics;
 mod snapshot_ops;
+
+pub use diagnostics::{SessionCandidateDigest, SessionExitDiagnostics};
 
 use crate::error::SessionError;
 use gamesaver_ipc_proto::{
@@ -113,6 +116,7 @@ pub enum SessionNotification {
         game_id: String,
         snapshot: Option<SnapshotSummary>,
         pruned_autosaves: usize,
+        diagnostics: SessionExitDiagnostics,
     },
     RuleSuggestionReady {
         game_id: String,

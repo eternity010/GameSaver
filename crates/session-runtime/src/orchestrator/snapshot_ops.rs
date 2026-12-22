@@ -1,4 +1,4 @@
-use super::{ExitedSessionTask, SessionNotification, SessionOrchestrator};
+use super::{ExitedSessionTask, SessionExitDiagnostics, SessionNotification, SessionOrchestrator};
 use crate::error::SessionError;
 use crate::lock_check::{
     find_locking_processes, probe_file_readable_non_exclusive, FileLockProbe,
@@ -126,10 +126,15 @@ impl SessionOrchestrator {
         let mut notifications = Vec::new();
         let prior_hints = build_prior_hint_roots(&vault, resolver.as_ref(), &sess.game_id, &sess.install_root);
 
+        let duration_ms = ended_at_ms.saturating_sub(sess.started_at_ms);
+        let tracked_pid_count = sess.tracked_pids.len().max(1);
+
         match sess.mode {
             SessionCaptureMode::FullLearning => {
                 let session_id = sess.session_id.clone();
                 let game_id = sess.game_id.clone();
+                let raw_file_events = sess.learning_files.len();
+                let raw_registry_events = sess.learning_regs.len();
                 let trace = LearningTraceSession {
                     game_id: game_id.clone(),
                     install_root: sess.install_root,
@@ -140,6 +145,14 @@ impl SessionOrchestrator {
                     registry_events: sess.learning_regs,
                 };
                 let proposal = score_learning_session(&trace, resolver.as_ref());
+                let diagnostics = SessionExitDiagnostics::from_proposal(
+                    SessionCaptureMode::FullLearning,
+                    duration_ms,
+                    tracked_pid_count,
+                    raw_file_events,
+                    raw_registry_events,
+                    Some(&proposal),
+                );
                 if !proposal.suggested_rule.scopes.is_empty() {
                     let summary_json = serde_json::to_string(&proposal).unwrap_or_default();
                     let suggestion_id = vault.insert_rule_suggestion(
@@ -161,6 +174,7 @@ impl SessionOrchestrator {
                     game_id,
                     snapshot: None,
                     pruned_autosaves: 0,
+                    diagnostics,
                 });
             }
             SessionCaptureMode::GuardAndAdapt => {
@@ -177,14 +191,12 @@ impl SessionOrchestrator {
 
                 // 2. 折叠多余的 autosave 过程快照（仅保留策略允许数）
                 let gc = vault.prune_and_gc(exit_config.retention_policy.clone())?;
-                notifications.push(SessionNotification::ExitSnapshotCommitted {
-                    session_id: sess.session_id.clone(),
-                    game_id: sess.game_id.clone(),
-                    snapshot: snap,
-                    pruned_autosaves: gc.pruned_snapshots,
-                });
 
                 // 3. 持续自适应发现：安全合并进现有活跃规则后入队建议
+                let raw_file_events = sess.adaptive_extra_files.len();
+                let raw_registry_events = sess.adaptive_extra_regs.len();
+                let mut adaptive_proposal = None;
+                let mut suggestion_notif = None;
                 if !sess.adaptive_extra_files.is_empty() || !sess.adaptive_extra_regs.is_empty() {
                     let trace = LearningTraceSession {
                         game_id: sess.game_id.clone(),
@@ -201,8 +213,10 @@ impl SessionOrchestrator {
                         let merged_rule = if let Ok(mut existing) =
                             vault.get_active_rule(&sess.game_id)
                         {
-                            let added =
-                                merge_unique_scopes(&mut existing, proposal.suggested_rule.scopes);
+                            let added = merge_unique_scopes(
+                                &mut existing,
+                                proposal.suggested_rule.scopes.clone(),
+                            );
                             if added.is_empty() {
                                 None
                             } else {
@@ -213,7 +227,7 @@ impl SessionOrchestrator {
                                 Some(existing)
                             }
                         } else {
-                            Some(proposal.suggested_rule)
+                            Some(proposal.suggested_rule.clone())
                         };
 
                         if let Some(final_rule) = merged_rule {
@@ -226,8 +240,8 @@ impl SessionOrchestrator {
                                 &final_rule,
                                 &summary_json,
                             )?;
-                            notifications.push(SessionNotification::RuleSuggestionReady {
-                                game_id: sess.game_id,
+                            suggestion_notif = Some(SessionNotification::RuleSuggestionReady {
+                                game_id: sess.game_id.clone(),
                                 suggestion_id,
                                 confidence: proposal.overall_confidence,
                                 scope_count,
@@ -235,6 +249,25 @@ impl SessionOrchestrator {
                             });
                         }
                     }
+                    adaptive_proposal = Some(proposal);
+                }
+                let diagnostics = SessionExitDiagnostics::from_proposal(
+                    SessionCaptureMode::GuardAndAdapt,
+                    duration_ms,
+                    tracked_pid_count,
+                    raw_file_events,
+                    raw_registry_events,
+                    adaptive_proposal.as_ref(),
+                );
+                notifications.push(SessionNotification::ExitSnapshotCommitted {
+                    session_id: sess.session_id.clone(),
+                    game_id: sess.game_id,
+                    snapshot: snap,
+                    pruned_autosaves: gc.pruned_snapshots,
+                    diagnostics,
+                });
+                if let Some(sn) = suggestion_notif {
+                    notifications.push(sn);
                 }
             }
         }

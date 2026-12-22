@@ -1,4 +1,6 @@
-use super::process_filter::{is_obvious_sensor_noise, normalize_dos_lower, path_is_under};
+use super::process_filter::{
+    is_obvious_sensor_noise, is_unconditional_sensor_noise, normalize_dos_lower, path_is_under,
+};
 use super::{ActiveSessionState, OpenFileState, TelemetryAggregator, MAX_EVENTS_PER_IPC_BATCH};
 use gamesaver_ipc_proto::{
     DaemonToAgent, FileSemanticOp, GapReason, NormalizedFileEvent, NormalizedRegistryEvent,
@@ -89,14 +91,21 @@ impl TelemetryAggregator {
             return;
         };
 
-        if sess.mode == SessionCaptureMode::GuardAndAdapt {
-            let lower = normalize_dos_lower(&ev.dos_path);
-            let hits_protected = sess
-                .protected_file_prefixes
-                .iter()
-                .any(|p| path_is_under(&lower, p));
-            if !hits_protected && is_obvious_sensor_noise(&lower) {
-                return;
+        let lower = normalize_dos_lower(&ev.dos_path);
+        match sess.mode {
+            SessionCaptureMode::GuardAndAdapt => {
+                let hits_protected = sess
+                    .protected_file_prefixes
+                    .iter()
+                    .any(|p| path_is_under(&lower, p));
+                if !hits_protected && is_obvious_sensor_noise(&lower) {
+                    return;
+                }
+            }
+            SessionCaptureMode::FullLearning => {
+                if is_unconditional_sensor_noise(&lower) {
+                    return;
+                }
             }
         }
 

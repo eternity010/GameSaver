@@ -2,6 +2,7 @@ pub mod commands;
 pub mod daemon_bridge;
 pub mod error;
 pub mod events;
+pub mod session_diagnostics;
 pub mod state;
 pub mod window_state;
 
