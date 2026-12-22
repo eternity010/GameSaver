@@ -266,6 +266,7 @@ pub(super) fn is_unconditional_sensor_noise(dos_lower: &str) -> bool {
         || dos_lower.contains("\\blob_storage\\")
         || dos_lower.contains("\\shared dictionary\\")
         || dos_lower.contains("\\session storage\\")
+        || dos_lower.contains("\\videodecodestats\\")
         || dos_lower.contains("\\crashpad\\")
         || dos_lower.contains("\\tencent\\wetype\\")
         || dos_lower.contains("\\sogoupy\\")

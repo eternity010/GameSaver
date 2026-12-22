@@ -35,7 +35,15 @@ function previewManagedDir(gameId: string): string {
 
 function summarizeScopes(preview: ScannedGamePreview): string[] {
   const scopes = preview.recognition.rule?.scopes ?? [];
-  return scopes.map((s) => (s.kind === "file" ? s.root : `注册表 ${s.root}`));
+  return scopes.map((s) => {
+    if (s.kind !== "file") return `注册表 ${s.root}`;
+    if (s.policy !== "whole_subtree" && s.include?.length) {
+      const shown = s.include.slice(0, 3).join(", ");
+      const more = s.include.length > 3 ? ` 等 ${s.include.length} 项` : "";
+      return `${s.root} (${shown}${more})`;
+    }
+    return s.root;
+  });
 }
 </script>
 

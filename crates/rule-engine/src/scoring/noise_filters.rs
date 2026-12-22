@@ -45,6 +45,7 @@ pub(super) const NOISE_DIR_SEGMENTS: &[&str] = &[
     "optimization_guide_prediction_model_downloads",
     "safe browsing",
     "video_decode_stats",
+    "videodecodestats",
     "session storage",
     "pepper data",
     "browsermetrics",

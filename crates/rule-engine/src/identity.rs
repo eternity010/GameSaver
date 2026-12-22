@@ -428,6 +428,13 @@ fn is_generic_engine_product(name: &str) -> bool {
             | "defaultcompany"
             | "unity"
             | "unityplayer"
+            | "unity game"
+            | "my project"
+            | "new unity project"
+            | "untitled"
+            | "project"
+            | "sample"
+            | "template"
             | "unrealengine"
             | "unreal engine"
             | "unreal engine 4"
@@ -439,7 +446,33 @@ fn is_generic_engine_product(name: &str) -> bool {
             | "bootstrappackagedgame"
             | "nwjs"
             | "nw.js"
+            | "nwjs app"
             | "electron"
+            | "electron app"
+            | "tyranoproject"
+            | "tyranoscript"
+            | "tyranobuilder"
+            | "tyrano"
+            | "kirikiri"
+            | "krkr"
+            | "krkr2"
+            | "krkrz"
+            | "tvp"
+            | "kag"
+            | "kag3"
+            | "wolf rpg"
+            | "wolf rpg editor"
+            | "wolfrpg"
+            | "bgi"
+            | "ethornell"
+            | "yu-ris"
+            | "artemis"
+            | "artemis engine"
+            | "catsystem2"
+            | "cat system"
+            | "naninovel"
+            | "utage"
+            | "live2d"
             | "rpgmv"
             | "rpgmz"
             | "rpg maker mv"
@@ -563,5 +596,48 @@ mod tests {
         });
         assert_eq!(fp_a.basis, IdentityBasis::RpgmSystem);
         assert_eq!(fp_a.game_id, fp_b.game_id);
+    }
+
+    #[test]
+    fn generic_tyrano_and_vn_engine_pe_product_names_never_collide_across_games() {
+        let tmp = TempDir::new().unwrap();
+        let dir_a = tmp.path().join("game_a");
+        let dir_b = tmp.path().join("game_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let tyrano_pe = PeMetadata {
+            product_name: Some("tyranoproject".to_string()),
+            company_name: None,
+            file_description: Some("tyranoproject".to_string()),
+            original_filename: Some("tyranoproject.exe".to_string()),
+        };
+
+        let fp_a = derive_game_identity(&IdentityProbeInput {
+            install_root: &dir_a,
+            executable_rel: Path::new("人妻LovelyMoment.exe"),
+            display_name: "人妻LovelyMoment",
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+            pe_metadata: Some(&tyrano_pe),
+        });
+        let fp_b = derive_game_identity(&IdentityProbeInput {
+            install_root: &dir_b,
+            executable_rel: Path::new("另一款Tyrano作品.exe"),
+            display_name: "另一款Tyrano作品",
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+            pe_metadata: Some(&tyrano_pe),
+        });
+
+        assert_eq!(fp_a.basis, IdentityBasis::NormalizedTitle);
+        assert_eq!(fp_b.basis, IdentityBasis::NormalizedTitle);
+        assert!(
+            !fp_a.game_id.starts_with("tyranoproject"),
+            "must not collapse onto generic engine id: {}",
+            fp_a.game_id
+        );
+        assert!(fp_a.game_id.starts_with("lovelymoment-"), "got {}", fp_a.game_id);
+        assert_ne!(fp_a.game_id, fp_b.game_id);
     }
 }

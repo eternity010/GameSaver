@@ -112,4 +112,61 @@ describe("Onboarding: Zero-Copy Scan & Global Drag-Drop", () => {
     expect(document.body.textContent).toContain("L1 引擎直通");
     wrapper.unmount();
   });
+
+  it("displays include globs next to <gameRoot> in ScanResultList so root-level save rules are clear", async () => {
+    mockCtrl.handlers.library_probe_paths = () => [
+      {
+        suggestedGameId: "lovelymoment-a1b2c3d4",
+        identityBasis: "normalized_title",
+        identityDetail: "规范化标题指纹「人妻LovelyMoment」",
+        displayName: "人妻LovelyMoment",
+        installRoot: "E:\\Games\\LovelyMoment",
+        executableRel: "人妻LovelyMoment.exe",
+        platformSource: "local",
+        platformAppId: null,
+        recognition: {
+          tier: "l1_plugin",
+          confidence: 88,
+          direct_activate: true,
+          rule: {
+            schema_version: 2,
+            game_id: "lovelymoment-a1b2c3d4",
+            source: "engine_plugin",
+            confidence: 88,
+            scopes: [
+              {
+                kind: "file",
+                id: "portable-root-saves-1",
+                root: "<gameRoot>",
+                policy: "include_globs",
+                include: ["*.sav"],
+                exclude: [],
+                max_file_bytes: 67108864,
+                max_file_count: 2000,
+              },
+            ],
+            notes: [],
+          },
+          prior_hint_roots: [],
+          reason: "L1 便携根目录强扩展名存档识别",
+        },
+      },
+    ];
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).openDialogWithDroppedPaths([
+      "E:\\Games\\LovelyMoment\\人妻LovelyMoment.exe",
+    ]);
+    await flushPromises();
+
+    expect(document.body.textContent).toContain("<gameRoot> (*.sav)");
+    expect(document.body.textContent).toContain("lovelymoment-a1b2c3d4");
+    wrapper.unmount();
+  });
 });
