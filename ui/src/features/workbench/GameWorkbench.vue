@@ -13,6 +13,7 @@ import GameHero from "./GameHero.vue";
 import RuleEditorDialog from "./RuleEditorDialog.vue";
 import RuleMappingTab from "./RuleMappingTab.vue";
 import RuleSuggestionSheet from "./RuleSuggestionSheet.vue";
+import SnapshotContentDrawer from "./SnapshotContentDrawer.vue";
 import SnapshotDiffDrawer from "./SnapshotDiffDrawer.vue";
 import WorkbenchBannerSlot from "./WorkbenchBannerSlot.vue";
 
@@ -95,6 +96,7 @@ function handleExportFromHero() {
       </TabsRoot>
     </div>
 
+    <SnapshotContentDrawer />
     <SnapshotDiffDrawer />
     <RuleSuggestionSheet />
     <RuleEditorDialog />

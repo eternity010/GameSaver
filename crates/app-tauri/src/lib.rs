@@ -62,6 +62,7 @@ pub fn run() {
             commands::vault_get_workbench,
             commands::vault_commit_snapshot,
             commands::vault_list_snapshots,
+            commands::vault_get_snapshot_detail,
             commands::vault_diff_snapshots,
             commands::vault_create_branch,
             commands::vault_switch_branch,

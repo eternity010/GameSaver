@@ -694,4 +694,41 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
     expect(document.body.querySelector('[data-testid="conflict-resolve-dialog"]')).toBeTruthy();
     wrapper.unmount();
   });
+
+  it("opens SnapshotContentDrawer to inspect all saved files, sizes, resolved paths and registries inside a snapshot", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    const inspectBtn = wrapper.find('[data-testid="inspect-snap-snap-hk-002"]');
+    expect(inspectBtn.exists()).toBe(true);
+    await inspectBtn.trigger("click");
+    await flushPromises();
+
+    const drawer = document.body.querySelector('[data-testid="snapshot-content-drawer"]');
+    expect(drawer).toBeTruthy();
+    expect(drawer!.textContent).toContain("3 个文件");
+    expect(drawer!.textContent).toContain("tyranoproject_tyrano_data.sav");
+    expect(drawer!.textContent).toContain("tyranoproject_tyrano_quick_save.sav");
+    expect(drawer!.textContent).toContain("tyranoproject_sf.sav");
+    expect(drawer!.textContent).toContain("<gameRoot>");
+    expect(drawer!.textContent).toContain("TeamCherry\\HollowKnight");
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "vault_get_snapshot_detail" && i.args?.snapshotId === "snap-hk-002",
+      ),
+    ).toBe(true);
+
+    // 抽屉底部可直接跳转到与上一版本的差异对比
+    drawer!.querySelector<HTMLButtonElement>('[data-testid="content-drawer-jump-diff"]')!.click();
+    await flushPromises();
+    expect(document.body.querySelector('[data-testid="snapshot-diff-drawer"]')).toBeTruthy();
+    wrapper.unmount();
+  });
 });

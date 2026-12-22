@@ -1,8 +1,8 @@
 use crate::state::StoredRemoteConfig;
 use gamesaver_rule_engine::{IdentityBasis, PlatformSource, RecognitionOutcome, SaveRuleDocument};
 use gamesaver_save_vault::{
-    BranchInfo, GameRecord, GcReport, RuleSuggestionRecord, ScrubReport, SnapshotSummary,
-    WorkspaceDiff,
+    BranchInfo, GameRecord, GcReport, RuleSuggestionRecord, ScrubReport, SnapshotKind,
+    SnapshotSummary, WorkspaceDiff,
 };
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,43 @@ pub struct GameWorkbenchBundle {
     pub snapshots: Vec<SnapshotSummary>,
     pub workspace_diff: Option<WorkspaceDiff>,
     pub sync_refs: Vec<BranchSyncSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotFileItemView {
+    pub scope_id: String,
+    pub scope_root_template: String,
+    pub resolved_root: Option<String>,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime_unix: i64,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotRegistryItemView {
+    pub scope_id: String,
+    pub root_template: String,
+    pub key_count: u32,
+    pub value_count: u32,
+    pub tree_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotDetailView {
+    pub snapshot_id: String,
+    pub game_id: String,
+    pub branch_name: String,
+    pub kind: SnapshotKind,
+    pub device_id: String,
+    pub created_at: i64,
+    pub parent_id: Option<String>,
+    pub total_logical_bytes: u64,
+    pub files: Vec<SnapshotFileItemView>,
+    pub registries: Vec<SnapshotRegistryItemView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

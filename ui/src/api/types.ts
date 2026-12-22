@@ -190,6 +190,37 @@ export interface SnapshotDiff {
   changed_registries: string[];
 }
 
+export interface SnapshotFileItemView {
+  scopeId: string;
+  scopeRootTemplate: string;
+  resolvedRoot: string | null;
+  relPath: string;
+  size: number;
+  mtimeUnix: number;
+  contentHash: string;
+}
+
+export interface SnapshotRegistryItemView {
+  scopeId: string;
+  rootTemplate: string;
+  keyCount: number;
+  valueCount: number;
+  treeHash: string;
+}
+
+export interface SnapshotDetailView {
+  snapshotId: string;
+  gameId: string;
+  branchName: string;
+  kind: SnapshotKind;
+  deviceId: string;
+  createdAt: number;
+  parentId: string | null;
+  totalLogicalBytes: number;
+  files: SnapshotFileItemView[];
+  registries: SnapshotRegistryItemView[];
+}
+
 export interface WorkspaceDiff {
   game_id: string;
   head_snapshot_id: string | null;

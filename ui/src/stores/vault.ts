@@ -7,6 +7,7 @@ import {
   vaultDiffSnapshots,
   vaultDismissSuggestion,
   vaultExportLudusaviYaml,
+  vaultGetSnapshotDetail,
   vaultGetWorkbench,
   vaultListSnapshots,
   vaultRestoreSnapshot,
@@ -22,6 +23,7 @@ import type {
   RuleSuggestionRecord,
   SaveRuleDocument,
   ScopeRule,
+  SnapshotDetailView,
   SnapshotDiff,
   SnapshotSummary,
   WorkspaceDiff,
@@ -46,6 +48,11 @@ export const useVaultStore = defineStore("vault", () => {
   const diffResult = ref<SnapshotDiff | null>(null);
   const diffLabel = ref("");
   let diffGeneration = 0;
+
+  const contentDrawerOpen = ref(false);
+  const snapshotDetail = ref<SnapshotDetailView | null>(null);
+  const snapshotDetailLabel = ref("");
+  let detailGeneration = 0;
 
   const suggestionSheetOpen = ref(false);
   const ruleEditorOpen = ref(false);
@@ -150,6 +157,15 @@ export const useVaultStore = defineStore("vault", () => {
     diffDrawerOpen.value = true;
   }
 
+  async function openSnapshotDetail(snapshotId: string, label: string) {
+    const gen = ++detailGeneration;
+    const res = await vaultGetSnapshotDetail(snapshotId);
+    if (gen !== detailGeneration) return;
+    snapshotDetailLabel.value = label;
+    snapshotDetail.value = res;
+    contentDrawerOpen.value = true;
+  }
+
   async function acceptSuggestion(gameId: string, suggestionId: string, ruleYaml = "") {
     return withBusy(gameId, async () => {
       await vaultApplyRule(gameId, ruleYaml, suggestionId);
@@ -218,6 +234,9 @@ export const useVaultStore = defineStore("vault", () => {
     diffDrawerOpen,
     diffResult,
     diffLabel,
+    contentDrawerOpen,
+    snapshotDetail,
+    snapshotDetailLabel,
     suggestionSheetOpen,
     ruleEditorOpen,
     loadWorkbench,
@@ -226,6 +245,7 @@ export const useVaultStore = defineStore("vault", () => {
     switchBranch,
     restoreSnapshot,
     openSnapshotDiff,
+    openSnapshotDetail,
     acceptSuggestion,
     saveManualRule,
     dismissSuggestion,

@@ -29,6 +29,7 @@ import type {
   SaveRuleDocument,
   ScannedGamePreview,
   ScopeRule,
+  SnapshotDetailView,
   SnapshotDiff,
   SnapshotSummary,
   StoreBodyCardView,
@@ -99,6 +100,8 @@ export const vaultListSnapshots = (gameId: string, branch?: string, limit = 100)
     branch: branch ?? null,
     limit,
   });
+export const vaultGetSnapshotDetail = (snapshotId: string) =>
+  invoke<SnapshotDetailView>("vault_get_snapshot_detail", { snapshotId });
 export const vaultDiffSnapshots = (fromId: string, toId: string) =>
   invoke<SnapshotDiff>("vault_diff_snapshots", { fromId, toId });
 export const vaultCreateBranch = (gameId: string, name: string, fromSnapshotId?: string) =>

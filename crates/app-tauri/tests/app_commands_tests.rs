@@ -472,3 +472,78 @@ fn cover_auto_discovers_steam_cache_and_rpgm_title_and_persists_custom_override(
         "VALIDATION_ERROR"
     );
 }
+
+#[test]
+fn get_snapshot_detail_lists_manifest_files_resolved_roots_and_total_bytes() {
+    use gamesaver_app_lib::commands::get_snapshot_detail_inner;
+    use gamesaver_rule_engine::{
+        FileScopePolicy, FileScopeRule, RuleSource, SaveRuleDocument, ScopeRule,
+        RULE_SCHEMA_VERSION,
+    };
+    use gamesaver_save_vault::{CommitSnapshotRequest, SnapshotKind};
+
+    let tmp = TempDir::new().unwrap();
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let game_dir = tmp.path().join("Games/LovelyMoment");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+    fs::write(game_dir.join("tyranoproject_sf.sav"), vec![1u8; 1_129]).unwrap();
+    fs::write(game_dir.join("tyranoproject_tyrano_data.sav"), vec![2u8; 4_096]).unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "lovelymoment-test".into(),
+            display_name: "LovelyMoment".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    state
+        .vault
+        .set_active_rule(
+            "lovelymoment-test",
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: "lovelymoment-test".into(),
+                source: RuleSource::EnginePlugin,
+                confidence: 88,
+                steam_id_format: None,
+                scopes: vec![ScopeRule::File(FileScopeRule {
+                    id: "portable-root-saves-1".into(),
+                    root: "<gameRoot>".into(),
+                    policy: FileScopePolicy::IncludeGlobs,
+                    include: vec!["*.sav".into()],
+                    exclude: vec![],
+                    max_file_bytes: 64 * 1024 * 1024,
+                    max_file_count: 1000,
+                })],
+                notes: vec![],
+            },
+        )
+        .unwrap();
+
+    let snap = state
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "lovelymoment-test".into(),
+            kind: SnapshotKind::Exit,
+            device_id: "dev-test".into(),
+            note: None,
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .expect("snapshot committed");
+
+    let detail = get_snapshot_detail_inner(&state, &snap.snapshot_id).unwrap();
+    assert_eq!(detail.snapshot_id, snap.snapshot_id);
+    assert_eq!(detail.files.len(), 2);
+    assert_eq!(detail.total_logical_bytes, 1_129 + 4_096);
+    assert_eq!(detail.files[0].scope_root_template, "<gameRoot>");
+    assert!(detail.files[0].resolved_root.as_deref().unwrap().contains("LovelyMoment"));
+    let names: Vec<&str> = detail.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(names, vec!["tyranoproject_sf.sav", "tyranoproject_tyrano_data.sav"]);
+}

@@ -1,15 +1,5 @@
 <script setup lang="ts">
-import {
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogOverlay,
-  AlertDialogPortal,
-  AlertDialogRoot,
-  AlertDialogTitle,
-} from "reka-ui";
-import { CheckCircle2, ChevronDown, ChevronRight, FileDiff, GitBranch, History, Pin, Plus, RotateCcw } from "lucide-vue-next";
+import { CheckCircle2, ChevronDown, ChevronRight, FileDiff, FolderSearch, GitBranch, History, Pin, Plus, RotateCcw } from "lucide-vue-next";
 import { computed, ref } from "vue";
 import type { SnapshotSummary } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
@@ -18,6 +8,7 @@ import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes, formatUnixTime } from "../../utils/format";
 import BranchSyncBar from "./BranchSyncBar.vue";
+import TimelineConfirmDialog from "./TimelineConfirmDialog.vue";
 
 const library = useLibraryStore();
 const sync = useSyncStore();
@@ -82,15 +73,11 @@ function toggleAutosaveGroup(key: string) {
 }
 
 function kindLabel(kind: SnapshotSummary["kind"]): string {
-  return {
-    exit: "退出快照",
-    autosave: "局内热备",
-    manual: "手动快照",
-    pre_launch: "启动前保护",
-    pre_restore: "恢复前保护",
-    cloud_import: "云端导入",
-    conflict_merge: "冲突合并",
-  }[kind] ?? kind;
+  const map: Record<string, string> = {
+    exit: "退出快照", autosave: "局内热备", manual: "手动快照",
+    pre_launch: "启动前保护", pre_restore: "恢复前保护", cloud_import: "云端导入", conflict_merge: "冲突合并",
+  };
+  return map[kind] ?? kind;
 }
 
 async function handleCreateBranch() {
@@ -154,9 +141,20 @@ async function openConflictBranch(branchName: string) {
   }
 }
 
+async function handleInspect(snap: SnapshotSummary) {
+  try {
+    await vault.openSnapshotDetail(
+      snap.snapshot_id,
+      `${kindLabel(snap.kind)} #${snap.snapshot_id.slice(0, 8)} · ${snap.branch_name}`,
+    );
+  } catch (err) {
+    toast.push(`读取快照内容失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
 async function handleDiff(snap: SnapshotSummary) {
   if (!snap.parent_id) {
-    toast.push("该快照为首个基线版本，无父节点可对比", "info");
+    toast.flash("该快照为首个基线版本，无父节点可对比，可点击「内容」查看全部文件", "info");
     return;
   }
   try {
@@ -289,7 +287,13 @@ async function handleDiff(snap: SnapshotSummary) {
               </div>
               <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
                 <span>{{ formatUnixTime(row.snapshot.created_at) }}</span>
-                <span>{{ row.snapshot.file_count }} 文件 · {{ row.snapshot.registry_count }} 注册表项</span>
+                <button
+                  type="button"
+                  class="text-slate-400 underline-offset-2 hover:text-live hover:underline cursor-pointer"
+                  @click="handleInspect(row.snapshot)"
+                >
+                  {{ row.snapshot.file_count }} 文件 · {{ row.snapshot.registry_count }} 注册表项
+                </button>
                 <span>
                   逻辑 {{ formatBytes(row.snapshot.logical_bytes) }} → CAS 实占
                   <strong class="text-slate-300">{{ formatBytes(row.snapshot.stored_bytes) }}</strong>
@@ -298,6 +302,15 @@ async function handleDiff(snap: SnapshotSummary) {
             </div>
 
             <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                :data-testid="`inspect-snap-${row.snapshot.snapshot_id}`"
+                class="flex items-center gap-1 rounded-md border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-live/60 hover:text-white cursor-pointer"
+                @click="handleInspect(row.snapshot)"
+              >
+                <FolderSearch :size="12" />
+                内容
+              </button>
               <button
                 type="button"
                 :data-testid="`diff-snap-${row.snapshot.snapshot_id}`"
@@ -358,6 +371,7 @@ async function handleDiff(snap: SnapshotSummary) {
                   <span class="text-slate-500">增量实占 {{ formatBytes(autoSnap.stored_bytes) }}</span>
                 </div>
                 <div class="flex items-center gap-1.5">
+                  <button type="button" class="rounded border border-slate-700 px-2 py-1 text-slate-300 hover:bg-elevated cursor-pointer" @click="handleInspect(autoSnap)">内容</button>
                   <button type="button" class="rounded border border-slate-700 px-2 py-1 text-slate-300 hover:bg-elevated cursor-pointer" @click="handleDiff(autoSnap)">差异</button>
                   <button type="button" class="rounded border border-slate-700 px-2 py-1 text-slate-300 hover:border-brand cursor-pointer" @click="requestConfirm({ kind: 'restore', snapshot: autoSnap })">恢复</button>
                 </div>
@@ -368,26 +382,10 @@ async function handleDiff(snap: SnapshotSummary) {
       </div>
     </div>
 
-    <!-- Reka UI AlertDialog 安全确认对话框 -->
-    <AlertDialogRoot v-model:open="confirmOpen">
-      <AlertDialogPortal>
-        <AlertDialogOverlay class="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs" />
-        <AlertDialogContent
-          data-testid="vault-confirm-dialog"
-          class="fixed left-1/2 top-1/2 z-50 w-full max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl border border-slate-700 bg-surface p-5 shadow-2xl focus:outline-none"
-        >
-          <AlertDialogTitle class="text-sm font-semibold text-white">
-            {{ confirmAction?.kind === "switch_branch" ? `确认切换到分支「${confirmAction.branchName}」？` : "确认恢复到选定历史快照？" }}
-          </AlertDialogTitle>
-          <AlertDialogDescription class="mt-2 text-xs leading-relaxed text-slate-400">
-            系统会先自动为当前工作区保存一份 <code class="text-slate-200">pre_restore</code> 保护快照，校验后原子替换；遇文件锁定将自动回滚。
-          </AlertDialogDescription>
-          <div class="mt-5 flex justify-end gap-2">
-            <AlertDialogCancel class="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs text-slate-300 hover:bg-elevated cursor-pointer">取消</AlertDialogCancel>
-            <AlertDialogAction data-testid="vault-confirm-proceed-btn" class="rounded-lg bg-brand px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer" @click="executeConfirmedAction">确认执行</AlertDialogAction>
-          </div>
-        </AlertDialogContent>
-      </AlertDialogPortal>
-    </AlertDialogRoot>
+    <TimelineConfirmDialog
+      v-model:open="confirmOpen"
+      :title="confirmAction?.kind === 'switch_branch' ? `确认切换到分支「${confirmAction.branchName}」？` : '确认恢复到选定历史快照？'"
+      @confirm="executeConfirmedAction"
+    />
   </div>
 </template>

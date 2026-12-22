@@ -1,4 +1,7 @@
-use crate::commands::dto::{BranchSyncSummary, GameWorkbenchBundle, VerifyAndGcResult};
+use crate::commands::dto::{
+    BranchSyncSummary, GameWorkbenchBundle, SnapshotDetailView, SnapshotFileItemView,
+    SnapshotRegistryItemView, VerifyAndGcResult,
+};
 use crate::commands::library::is_local_body_present;
 use crate::error::AppErrorPayload;
 use crate::events::{emit_event, EVENT_VAULT_WORKSPACE_CHANGED};
@@ -133,6 +136,74 @@ pub fn vault_list_snapshots(
     Ok(state
         .vault
         .list_snapshots(&game_id, branch.as_deref(), limit.unwrap_or(100))?)
+}
+
+pub fn get_snapshot_detail_inner(
+    state: &DesktopAppState,
+    snapshot_id: &str,
+) -> Result<SnapshotDetailView, AppErrorPayload> {
+    let manifest = state.vault.get_snapshot_manifest(snapshot_id)?;
+    let game = state.vault.get_game(&manifest.game_id).ok();
+    let mut total_logical_bytes = 0u64;
+    let files = manifest
+        .files
+        .into_iter()
+        .map(|f| {
+            total_logical_bytes = total_logical_bytes.saturating_add(f.size);
+            let resolved_root = game.as_ref().and_then(|g| {
+                state
+                    .resolver
+                    .resolve_file_template(
+                        &f.scope_root_template,
+                        &g.install_root,
+                        g.steam_id_override.as_deref(),
+                    )
+                    .ok()
+                    .map(|r| r.canonical_root.to_string_lossy().into_owned())
+            });
+            SnapshotFileItemView {
+                scope_id: f.scope_id,
+                scope_root_template: f.scope_root_template,
+                resolved_root,
+                rel_path: f.rel_path,
+                size: f.size,
+                mtime_unix: f.mtime_unix,
+                content_hash: f.content_hash,
+            }
+        })
+        .collect();
+    let registries = manifest
+        .registries
+        .into_iter()
+        .map(|r| SnapshotRegistryItemView {
+            scope_id: r.scope_id,
+            root_template: r.root_template,
+            key_count: r.key_count,
+            value_count: r.value_count,
+            tree_hash: r.tree_hash,
+        })
+        .collect();
+
+    Ok(SnapshotDetailView {
+        snapshot_id: snapshot_id.to_string(),
+        game_id: manifest.game_id,
+        branch_name: manifest.branch_name,
+        kind: manifest.kind,
+        device_id: manifest.device_id,
+        created_at: manifest.created_at,
+        parent_id: manifest.parent_id,
+        total_logical_bytes,
+        files,
+        registries,
+    })
+}
+
+#[tauri::command]
+pub fn vault_get_snapshot_detail(
+    state: State<'_, DesktopAppState>,
+    snapshot_id: String,
+) -> Result<SnapshotDetailView, AppErrorPayload> {
+    get_snapshot_detail_inner(&state, &snapshot_id)
 }
 
 #[tauri::command]
