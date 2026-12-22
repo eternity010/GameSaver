@@ -23,7 +23,7 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) {
+pub(crate) fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) {
     for n in notifications {
         match n {
             SessionNotification::SessionStarted {
@@ -140,7 +140,12 @@ fn emit_notifications(app: &AppHandle, notifications: Vec<SessionNotification>) 
     }
 }
 
-fn emit_session_exit_error(app: &AppHandle, session_id: String, game_id: String, reason: String) {
+pub(crate) fn emit_session_exit_error(
+    app: &AppHandle,
+    session_id: String,
+    game_id: String,
+    reason: String,
+) {
     emit_event(
         app,
         EVENT_SESSION_EXITED,

@@ -3,7 +3,7 @@ mod liveness;
 mod process_filter;
 mod process_tree;
 
-pub use liveness::is_os_pid_alive;
+pub use liveness::{is_os_pid_alive, snapshot_os_descendant_processes, OsProcessSnapshot};
 
 use crate::events::RawKernelEvent;
 use crate::nt_paths::NtPathMapper;
@@ -68,6 +68,7 @@ pub(super) struct ActiveSessionState {
     pub(super) started_at_ms: i64,
     pub(super) blocking_pids: HashSet<u32>,
     pub(super) all_pids: HashSet<u32>,
+    pub(super) saw_platform_launcher_child: bool,
     pub(super) handoff_deadline_ms: Option<i64>,
     pub(super) last_activity_ms: i64,
     pub(super) pending_files: Vec<NormalizedFileEvent>,
@@ -203,6 +204,7 @@ impl TelemetryAggregator {
             started_at_ms: now_ms,
             blocking_pids: HashSet::from([root_pid]),
             all_pids: HashSet::from([root_pid]),
+            saw_platform_launcher_child: false,
             handoff_deadline_ms: None,
             last_activity_ms: now_ms,
             pending_files: Vec::new(),
@@ -226,6 +228,34 @@ impl TelemetryAggregator {
             started_at_ms: now_ms,
             mode,
         }]
+    }
+
+    /// 将已先于 `AttachGameSession` 派生的现存后代进程纳入追踪树（经与实时 ETW 完全相同的角色过滤）
+    pub fn adopt_existing_descendants(
+        &mut self,
+        root_pid: u32,
+        descendants: &[OsProcessSnapshot],
+        now_ms: i64,
+    ) -> Vec<DaemonToAgent> {
+        if !self.pid_to_session.contains_key(&root_pid) || descendants.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for desc in descendants {
+            if self.pid_to_session.contains_key(&desc.pid) || desc.image_dos_path.is_empty() {
+                continue;
+            }
+            let dos_lower = normalize_dos_lower(&desc.image_dos_path);
+            self.handle_process_start(
+                now_ms,
+                desc.pid,
+                desc.ppid,
+                desc.image_dos_path.clone(),
+                dos_lower,
+                &mut out,
+            );
+        }
+        out
     }
 
     pub fn flush_and_stop_session(&mut self, session_id: &str, now_ms: i64) -> Vec<DaemonToAgent> {

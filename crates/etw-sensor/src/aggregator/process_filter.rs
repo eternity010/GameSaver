@@ -31,6 +31,22 @@ const ALLOWED_EXTERNAL_RUNTIME_EXES: &[&str] = &[
     "renpy.exe",
 ];
 
+/// 会触发二次重启接管（Launcher Handoff）的主流平台客户端可执行名
+const PLATFORM_LAUNCHER_EXES: &[&str] = &[
+    "steam.exe",
+    "epicgameslauncher.exe",
+    "eadesktop.exe",
+    "ealauncher.exe",
+    "origin.exe",
+    "upc.exe",
+    "ubisoftconnect.exe",
+    "galaxyclient.exe",
+    "goggalaxy.exe",
+    "battle.net.exe",
+    "riotclientservices.exe",
+    "xboxapp.exe",
+];
+
 /// 平台客户端、覆盖层、浏览器与系统工具（绝不可纳入游戏进程树，也绝不可阻塞游戏退出）
 const IGNORED_EXTERNAL_EXES: &[&str] = &[
     // 游戏平台与覆盖层（SteamAPI_RestartAppIfNecessary 等会以游戏为父进程拉起 Steam）
@@ -144,6 +160,41 @@ pub(super) fn is_non_blocking_helper_exe(dos_lower: &str) -> bool {
 
 fn is_ignored_external_exe(dos_lower: &str) -> bool {
     IGNORED_EXTERNAL_EXES.contains(&exe_basename(dos_lower))
+}
+
+pub(super) fn is_platform_launcher_exe(dos_lower: &str) -> bool {
+    PLATFORM_LAUNCHER_EXES.contains(&exe_basename(dos_lower))
+}
+
+/// 判断可执行文件名是否属于典型引导器/启动器（退出后可能延迟拉起真实游戏主程序）
+pub(super) fn is_launcher_like_executable(dos_lower: &str) -> bool {
+    let base = exe_basename(dos_lower);
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    [
+        "launcher",
+        "bootstrap",
+        "updater",
+        "patcher",
+        "preloader",
+        "startgame",
+        "playgame",
+    ]
+    .iter()
+    .any(|kw| stem.contains(kw))
+}
+
+/// 判断安装根目录是否位于常见平台商店库下（存在 SteamAPI_RestartAppIfNecessary 等长窗口重启转交）
+pub(super) fn is_platform_library_path(install_root_lower: &str) -> bool {
+    [
+        "\\steamapps\\",
+        "\\epic games\\",
+        "\\gog galaxy\\games\\",
+        "\\ubisoft game launcher\\",
+        "\\ea games\\",
+        "\\origin games\\",
+    ]
+    .iter()
+    .any(|seg| install_root_lower.contains(seg))
 }
 
 fn is_allowed_external_runtime_exe(dos_lower: &str) -> bool {

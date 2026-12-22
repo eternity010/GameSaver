@@ -1,8 +1,8 @@
 use crate::security::{current_process_rss_bytes, DaemonError};
 use crossbeam_channel::{bounded, never, select, tick};
 use gamesaver_etw_sensor::{
-    is_os_pid_alive, AggregatorConfig, EtwEventSource, NtPathMapper, RawKernelEvent,
-    TelemetryAggregator,
+    is_os_pid_alive, snapshot_os_descendant_processes, AggregatorConfig, EtwEventSource,
+    NtPathMapper, RawKernelEvent, TelemetryAggregator,
 };
 use gamesaver_ipc_proto::{
     read_frame, write_frame, ActiveProviders, AgentToDaemon, DaemonToAgent, IpcError,
@@ -180,7 +180,12 @@ where
                 recv(cmd_rx) -> msg => {
                     match msg {
                         Ok(Ok(cmd)) => {
-                            let outgoing = handle_agent_command(&mut aggregator, cmd, now_unix_ms());
+                            let outgoing = handle_agent_command(
+                                &mut aggregator,
+                                cmd,
+                                now_unix_ms(),
+                                enable_os_liveness,
+                            );
                             for m in outgoing {
                                 write_frame(&mut writer, &m)?;
                             }
@@ -240,6 +245,7 @@ fn handle_agent_command(
     aggregator: &mut TelemetryAggregator,
     cmd: AgentToDaemon,
     now_ms: i64,
+    enable_os_liveness: bool,
 ) -> Vec<DaemonToAgent> {
     match cmd {
         AgentToDaemon::Hello { .. } => Vec::new(),
@@ -251,7 +257,14 @@ fn handle_agent_command(
             game_id,
             root_pid,
             mode,
-        } => aggregator.attach_game_session(&game_id, root_pid, mode, now_ms),
+        } => {
+            let mut out = aggregator.attach_game_session(&game_id, root_pid, mode, now_ms);
+            if enable_os_liveness {
+                let descendants = snapshot_os_descendant_processes(root_pid);
+                out.extend(aggregator.adopt_existing_descendants(root_pid, &descendants, now_ms));
+            }
+            out
+        }
         AgentToDaemon::FlushAndStopLearning { session_id } => {
             aggregator.flush_and_stop_session(&session_id, now_ms)
         }

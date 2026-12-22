@@ -1,3 +1,4 @@
+use super::tyrano_compat;
 use super::{
     now_unix, CommitSnapshotRequest, GameRecord, RestoreReport, Vault,
 };
@@ -401,7 +402,11 @@ impl Vault {
                 fs::create_dir_all(parent)?;
             }
             let tmp = dest.with_extension(format!("gs_restore_tmp_{}", Uuid::new_v4()));
-            fs::copy(staged_path, &tmp)?;
+            if let Some(patched) = maybe_reconcile_tyrano_save(&dest, staged_path) {
+                fs::write(&tmp, patched)?;
+            } else {
+                fs::copy(staged_path, &tmp)?;
+            }
             if let Err(err) = replace_file_atomic(&tmp, &dest) {
                 let _ = fs::remove_file(&tmp);
                 return Err(VaultError::Io(err));
@@ -678,6 +683,15 @@ fn clear_readonly_attr(path: &Path) {
             let _ = fs::set_permissions(path, perms);
         }
     }
+}
+
+fn maybe_reconcile_tyrano_save(dest: &Path, staged_path: &Path) -> Option<Vec<u8>> {
+    if !tyrano_compat::is_tyrano_data_sav(dest) || !dest.is_file() {
+        return None;
+    }
+    let existing = fs::read(dest).ok()?;
+    let staged = fs::read(staged_path).ok()?;
+    tyrano_compat::reconcile_tyrano_save_bytes(dest, &existing, &staged)
 }
 
 fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {

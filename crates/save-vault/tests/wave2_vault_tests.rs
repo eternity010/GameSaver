@@ -391,3 +391,95 @@ fn restore_clears_readonly_files_clean_switch_skips_pre_restore_and_reg_none_rou
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn restore_reconciles_tyrano_save_hash_for_migrated_or_cross_machine_snapshots() {
+    let tmp = TempDir::new().unwrap();
+    let game_dir = tmp.path().join("lovelymoment");
+    fs::create_dir_all(&game_dir).unwrap();
+    let sav_path = game_dir.join("tyranoproject_tyrano_data.sav");
+
+    // 1. 迁移前/旧电脑快照：hash 为旧目录键 ABo7Mh4hmDjLZsXm，存档内容为 old_slot
+    let old_sav = "%7B%22kind%22%3A%22save%22%2C%22hash%22%3A%22ABo7Mh4hmDjLZsXm%22%2C%22data%22%3A%5B%7B%22title%22%3A%22old_slot%22%7D%5D%7D";
+    fs::write(&sav_path, old_sav).unwrap();
+
+    let resolver = make_resolver(&tmp);
+    let vault = Vault::open_with_registry(
+        tmp.path().join("vault"),
+        resolver,
+        Box::new(InMemoryRegistryBackend::new()),
+    )
+    .unwrap();
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "tyrano-test".into(),
+            display_name: "TyranoTest".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule(
+            "tyrano-test",
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: "tyrano-test".into(),
+                source: RuleSource::EnginePlugin,
+                confidence: 88,
+                steam_id_format: None,
+                scopes: vec![ScopeRule::File(FileScopeRule {
+                    id: "portable-root-saves-1".into(),
+                    root: "<gameRoot>".into(),
+                    policy: FileScopePolicy::IncludeGlobs,
+                    include: vec!["*.sav".into()],
+                    exclude: vec![],
+                    max_file_bytes: 64 * 1024 * 1024,
+                    max_file_count: 1000,
+                })],
+                notes: vec![],
+            },
+        )
+        .unwrap();
+
+    let s_old = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "tyrano-test".into(),
+            kind: SnapshotKind::PreLaunch,
+            device_id: "pc-a".into(),
+            note: Some("pre_launch old hash".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+
+    // 2. 新目录首次运行后 Tyrano 将 hash 重签为本机键 bj6ZI5SDeUNi29x5，并写入 new_slot
+    let new_sav = "%7B%22kind%22%3A%22save%22%2C%22hash%22%3A%22bj6ZI5SDeUNi29x5%22%2C%22data%22%3A%5B%7B%22title%22%3A%22new_slot%22%7D%5D%7D";
+    fs::write(&sav_path, new_sav).unwrap();
+    let _s_new = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "tyrano-test".into(),
+            kind: SnapshotKind::Exit,
+            device_id: "pc-b".into(),
+            note: Some("post-migration".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+
+    // 3. 恢复旧快照 s_old：必须完整恢复 old_slot，同时自动对齐本机 hash bj6ZI5SDeUNi29x5，避免 save_file_violation
+    vault
+        .restore_snapshot_for_device("tyrano-test", &s_old, "pc-b")
+        .unwrap();
+    let restored_text = fs::read_to_string(&sav_path).unwrap();
+    assert!(restored_text.contains("old_slot"), "save payload must be restored from s_old");
+    assert!(
+        restored_text.contains("%22hash%22%3A%22bj6ZI5SDeUNi29x5%22"),
+        "local Tyrano hash must be preserved to prevent save_file_violation, got: {restored_text}"
+    );
+}

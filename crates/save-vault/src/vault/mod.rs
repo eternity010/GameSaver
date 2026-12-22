@@ -3,6 +3,7 @@ mod library;
 mod maintenance;
 mod restore;
 mod snapshot;
+mod tyrano_compat;
 
 use crate::cas::{CasObjectKind, CasStore, StoredObjectMeta};
 use crate::error::VaultError;

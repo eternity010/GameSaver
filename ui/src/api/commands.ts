@@ -143,6 +143,8 @@ export const vaultVerifyAndGc = (
 export const sessionLaunchGame = (gameId: string, bypassConflictCheck = false) =>
   invoke<LaunchOutcome>("session_launch_game", { gameId, bypassConflictCheck });
 export const sessionListActive = () => invoke<ActiveSessionView[]>("session_list_active");
+export const sessionForceStop = (gameId: string) =>
+  invoke<boolean>("session_force_stop", { gameId });
 
 // --- Sync ---
 export const syncListRemotes = () => invoke<SyncRemoteSummary[]>("sync_list_remotes");

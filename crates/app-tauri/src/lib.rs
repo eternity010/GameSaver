@@ -75,6 +75,7 @@ pub fn run() {
             commands::vault_verify_and_gc,
             commands::session_launch_game,
             commands::session_list_active,
+            commands::session_force_stop,
             commands::sync_list_remotes,
             commands::sync_save_remote,
             commands::sync_delete_remote,

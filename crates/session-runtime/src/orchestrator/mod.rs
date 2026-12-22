@@ -236,6 +236,27 @@ impl SessionOrchestrator {
         cmds
     }
 
+    /// 查询指定游戏当前是否处于活跃守护会话，并返回 `(session_id, tracked_pids)`
+    pub fn active_session_pids_for_game(&self, game_id: &str) -> Option<(String, Vec<u32>)> {
+        self.sessions.values().find(|s| s.game_id == game_id).map(|s| {
+            let mut pids: Vec<u32> = s.tracked_pids.iter().copied().collect();
+            if !pids.contains(&s.root_pid) {
+                pids.push(s.root_pid);
+            }
+            (s.session_id.clone(), pids)
+        })
+    }
+
+    /// 按 `game_id` 摘出活跃会话任务（用于用户显式触发「结束守护」逃生收尾）
+    pub fn take_active_session_for_game(&mut self, game_id: &str) -> Option<ExitedSessionTask> {
+        let sid = self
+            .sessions
+            .values()
+            .find(|s| s.game_id == game_id)
+            .map(|s| s.session_id.clone())?;
+        self.take_exited_session(&sid)
+    }
+
     /// 将已退出会话从活跃表中摘出为独立任务（供外层释放 orchestrator 锁后无阻塞执行 15s 锁重试与 GC）
     pub fn take_exited_session(&mut self, session_id: &str) -> Option<ExitedSessionTask> {
         self.sessions

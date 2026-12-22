@@ -547,3 +547,54 @@ fn get_snapshot_detail_lists_manifest_files_resolved_roots_and_total_bytes() {
     let names: Vec<&str> = detail.files.iter().map(|f| f.rel_path.as_str()).collect();
     assert_eq!(names, vec!["tyranoproject_sf.sav", "tyranoproject_tyrano_data.sav"]);
 }
+
+#[test]
+fn restore_guard_blocks_during_active_session_and_force_stop_releases_it() {
+    use gamesaver_app_lib::commands::{ensure_game_not_running, force_stop_session_inner};
+    use gamesaver_ipc_proto::{DaemonToAgent, SessionCaptureMode};
+
+    let tmp = TempDir::new().unwrap();
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let game_dir = tmp.path().join("Games/GuardTest");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "guard-test".into(),
+            display_name: "GuardTest".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    // 1. 注入存活进程（当前测试进程自身 PID）-> 恢复前守卫必须返回 GAME_RUNNING
+    let live_pid = std::process::id();
+    state
+        .orchestrator
+        .lock()
+        .unwrap()
+        .handle_daemon_event(
+            DaemonToAgent::GameSessionStarted {
+                session_id: "sess-guard-1".into(),
+                game_id: "guard-test".into(),
+                root_pid: live_pid,
+                image_path: game_dir.join("Game.exe").to_string_lossy().into_owned(),
+                started_at_ms: 1_797_955_000_000,
+                mode: SessionCaptureMode::FullLearning,
+            },
+            1_797_955_000_000,
+        )
+        .unwrap();
+
+    let err = ensure_game_not_running(&state, "guard-test", "恢复快照").unwrap_err();
+    assert_eq!(err.code, "GAME_RUNNING");
+
+    // 2. 点击「结束守护」强制收尾后 -> 会话清空，恢复守卫放行
+    assert!(force_stop_session_inner(None, &state, "guard-test").unwrap());
+    assert!(!force_stop_session_inner(None, &state, "guard-test").unwrap());
+    assert!(ensure_game_not_running(&state, "guard-test", "恢复快照").is_ok());
+}

@@ -1,7 +1,19 @@
+use crate::daemon_bridge::{emit_notifications, emit_session_exit_error};
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
-use gamesaver_session_runtime::{ActiveSessionView, LaunchOptions, LaunchOutcome};
-use tauri::State;
+use gamesaver_ipc_proto::AgentToDaemon;
+use gamesaver_session_runtime::{
+    ActiveSessionView, LaunchOptions, LaunchOutcome, SessionOrchestrator,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, State};
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 #[tauri::command]
 pub fn session_launch_game(
@@ -58,4 +70,49 @@ pub fn session_list_active(
     state: State<'_, DesktopAppState>,
 ) -> Result<Vec<ActiveSessionView>, AppErrorPayload> {
     Ok(state.orchestrator.lock().unwrap().list_active_sessions())
+}
+
+/// 强制结束指定游戏的守护会话（逃生通道）：立即通知 Daemon 停止该会话并在本端幂等收尾，
+/// 防止宽限态或外部异常导致界面长期卡在「运行守护中」。
+pub fn force_stop_session_inner(
+    app: Option<&AppHandle>,
+    state: &DesktopAppState,
+    game_id: &str,
+) -> Result<bool, AppErrorPayload> {
+    let detached = state
+        .orchestrator
+        .lock()
+        .unwrap()
+        .take_active_session_for_game(game_id);
+    let Some(task) = detached else {
+        return Ok(false);
+    };
+    let sid = task.session_id().to_string();
+    let gid = task.game_id().to_string();
+    state.send_daemon_message(AgentToDaemon::FlushAndStopLearning {
+        session_id: sid.clone(),
+    });
+    match SessionOrchestrator::finalize_exited_session_detached(task, now_unix_ms()) {
+        Ok(notifs) => {
+            if let Some(a) = app {
+                emit_notifications(a, notifs);
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            if let Some(a) = app {
+                emit_session_exit_error(a, sid, gid, err.to_string());
+            }
+            Err(err.into())
+        }
+    }
+}
+
+#[tauri::command]
+pub fn session_force_stop(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+) -> Result<bool, AppErrorPayload> {
+    force_stop_session_inner(Some(&app), &state, &game_id)
 }

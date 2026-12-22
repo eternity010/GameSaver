@@ -621,6 +621,7 @@ function createDefaultHandlers(): Record<
       notes: ["用户手动配置存档规则"],
     }),
     session_list_active: () => [],
+    session_force_stop: () => true,
     session_launch_game: () => ({
       kind: "started",
       sessionId: "sess-mock-1",

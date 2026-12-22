@@ -3,6 +3,7 @@ import { ref } from "vue";
 import {
   daemonGetStatus,
   daemonReconnect,
+  sessionForceStop,
   sessionLaunchGame,
   sessionListActive,
 } from "../api/commands";
@@ -47,6 +48,15 @@ export const useSessionStore = defineStore("session", () => {
 
   async function launchGame(gameId: string, bypassConflictCheck = false): Promise<LaunchOutcome> {
     return sessionLaunchGame(gameId, bypassConflictCheck);
+  }
+
+  async function forceStopSession(gameId: string): Promise<boolean> {
+    const stopped = await sessionForceStop(gameId);
+    const next = { ...activeSessions.value };
+    delete next[gameId];
+    activeSessions.value = next;
+    await refresh();
+    return stopped;
   }
 
   function applyDaemonStatus(next: DaemonStatusView) {
@@ -152,6 +162,7 @@ export const useSessionStore = defineStore("session", () => {
     refresh,
     reconnect,
     launchGame,
+    forceStopSession,
     applyDaemonStatus,
     applySessionStarted,
     applyHotSnapshot,

@@ -731,4 +731,44 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
     expect(document.body.querySelector('[data-testid="snapshot-diff-drawer"]')).toBeTruthy();
     wrapper.unmount();
   });
+
+  it("shows force-stop button during active session and releases running state on click", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    mockCtrl.emit(APP_EVENTS.SESSION_STARTED, {
+      sessionId: "sess-live-1",
+      gameId: "hollow_knight",
+      pid: 9999,
+      mode: "GuardAndAdapt",
+    });
+    await flushPromises();
+
+    const launchBtn = wrapper.find('[data-testid="launch-game-btn"]');
+    expect((launchBtn.element as HTMLButtonElement).disabled).toBe(true);
+    expect(launchBtn.text()).toContain("运行守护中");
+
+    const stopBtn = wrapper.find('[data-testid="force-stop-session-btn"]');
+    expect(stopBtn.exists()).toBe(true);
+    await stopBtn.trigger("click");
+    await flushPromises();
+
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "session_force_stop" && i.args?.gameId === "hollow_knight",
+      ),
+    ).toBe(true);
+    expect(wrapper.find('[data-testid="force-stop-session-btn"]').exists()).toBe(false);
+    expect((wrapper.find('[data-testid="launch-game-btn"]').element as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    wrapper.unmount();
+  });
 });

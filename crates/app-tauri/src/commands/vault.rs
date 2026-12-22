@@ -228,6 +228,38 @@ pub fn vault_create_branch(
     Ok(())
 }
 
+pub fn ensure_game_not_running(
+    state: &DesktopAppState,
+    game_id: &str,
+    action_label: &str,
+) -> Result<(), AppErrorPayload> {
+    let active = state
+        .orchestrator
+        .lock()
+        .unwrap()
+        .active_session_pids_for_game(game_id);
+    if let Some((_sid, pids)) = active {
+        let any_alive = pids
+            .into_iter()
+            .any(gamesaver_session_runtime::is_process_alive);
+        if any_alive {
+            return Err(AppErrorPayload::new(
+                "GAME_RUNNING",
+                format!("游戏当前正在运行中，请先退出游戏后再{action_label}，避免存档损坏或被覆盖"),
+                true,
+                None,
+            ));
+        }
+        return Err(AppErrorPayload::new(
+            "SESSION_FINALIZING",
+            format!("游戏守护会话正在收尾中，请等待 2 秒或点击「结束守护」后再{action_label}"),
+            true,
+            None,
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn vault_switch_branch(
     app: AppHandle,
@@ -235,6 +267,7 @@ pub fn vault_switch_branch(
     game_id: String,
     target_branch: String,
 ) -> Result<RestoreReport, AppErrorPayload> {
+    ensure_game_not_running(&state, &game_id, "切换分支")?;
     let _game_lock = state.try_lock_game_op(&game_id, "切换分支")?;
     let game = state.vault.get_game(&game_id)?;
     if !is_local_body_present(&game) {
@@ -265,6 +298,7 @@ pub fn vault_restore_snapshot(
     game_id: String,
     snapshot_id: String,
 ) -> Result<RestoreReport, AppErrorPayload> {
+    ensure_game_not_running(&state, &game_id, "恢复快照")?;
     let _game_lock = state.try_lock_game_op(&game_id, "恢复快照")?;
     let game = state.vault.get_game(&game_id)?;
     if !is_local_body_present(&game) {

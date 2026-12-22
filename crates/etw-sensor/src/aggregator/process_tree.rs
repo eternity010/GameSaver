@@ -1,5 +1,6 @@
 use super::process_filter::{
-    classify_child_process, extract_temp_unpack_root, is_non_blocking_helper_exe, path_is_under,
+    classify_child_process, extract_temp_unpack_root, is_launcher_like_executable,
+    is_non_blocking_helper_exe, is_platform_launcher_exe, is_platform_library_path, path_is_under,
     ChildProcessRole,
 };
 use super::{ActiveSessionState, TelemetryAggregator};
@@ -26,7 +27,12 @@ impl TelemetryAggregator {
                     &sess.extra_runtime_roots,
                     &sess.executable_paths_lower,
                 ) {
-                    ChildProcessRole::Ignore => return,
+                    ChildProcessRole::Ignore => {
+                        if is_platform_launcher_exe(&dos_lower) {
+                            sess.saw_platform_launcher_child = true;
+                        }
+                        return;
+                    }
                     ChildProcessRole::NonBlockingTracked => {
                         if let Some(temp_root) = extract_temp_unpack_root(&dos_lower) {
                             if sess.extra_runtime_roots.len() < 16
@@ -158,6 +164,7 @@ impl TelemetryAggregator {
                 started_at_ms: ts_ms,
                 blocking_pids: HashSet::from([pid]),
                 all_pids: HashSet::from([pid]),
+                saw_platform_launcher_child: false,
                 handoff_deadline_ms: None,
                 last_activity_ms: ts_ms,
                 pending_files: Vec::new(),
@@ -209,9 +216,22 @@ impl TelemetryAggregator {
             sess.blocking_pids.remove(&pid);
             if sess.blocking_pids.is_empty() && sess.handoff_deadline_ms.is_none() {
                 let runtime_ms = ts_ms - sess.started_at_ms;
-                let grace = if runtime_ms < self.config.short_session_threshold_ms {
-                    // 短命进程退出 -> 进入 180s Launcher Handoff 宽限期等待真游戏进程接管
+                let needs_long_handoff = runtime_ms < self.config.short_session_threshold_ms
+                    && (sess.saw_platform_launcher_child
+                        || sess
+                            .executable_paths_lower
+                            .iter()
+                            .any(|p| is_launcher_like_executable(p))
+                        || is_platform_library_path(&sess.install_root_lower));
+                let grace = if needs_long_handoff {
+                    // 平台客户端重启转交（Steam/Epic 等）或启动器短命退出 -> 180s 宽限等待真游戏进程接管
                     self.config.launcher_handoff_window_ms
+                } else if runtime_ms < 2_500 && sess.all_pids.len() <= 1 {
+                    // 非平台本地单机程序极短命退出时仅做 5s 短宽限，既覆盖瞬时壳转交又杜绝 3 分钟假运行卡死
+                    self.config
+                        .normal_exit_flush_ms
+                        .max(5_000)
+                        .min(self.config.launcher_handoff_window_ms)
                 } else {
                     self.config.normal_exit_flush_ms
                 };

@@ -897,3 +897,107 @@ fn portable_sfx_temp_child_and_electron_grandchildren_are_tracked_while_temp_unp
         } if game_id == "dokidoki-massage-12a1f640"
     )));
 }
+
+#[test]
+fn local_non_launcher_short_session_exits_promptly_and_adopts_warm_start_descendants() {
+    use gamesaver_etw_sensor::OsProcessSnapshot;
+
+    let mut agg = TelemetryAggregator::new(
+        "S-1-5-21-1001",
+        NtPathMapper::from_pairs([
+            (r"\Device\HarddiskVolume3", "C:"),
+            (r"\Device\HarddiskVolume7", "E:"),
+        ]),
+        AggregatorConfig::default(),
+    );
+
+    agg.update_watchlist(vec![WatchlistEntry {
+        game_id: "lovelymoment-414d2c10".into(),
+        executable_paths: vec![
+            r"E:\GAMEsaver2games\lovelymoment-414d2c10\人妻LovelyMoment.exe".into(),
+        ],
+        install_root: r"E:\GAMEsaver2games\lovelymoment-414d2c10".into(),
+        default_mode: SessionCaptureMode::GuardAndAdapt,
+        protected_file_prefixes: vec![],
+        protected_registry_prefixes: vec![],
+    }]);
+
+    let t0 = 1_797_954_125_000i64;
+
+    // 1. 平台内 Attach 后立即补采已先于 IPC 派生的 Electron 暖启动子进程（同时忽略外部浏览器）
+    let started = agg.attach_game_session(
+        "lovelymoment-414d2c10",
+        9100,
+        SessionCaptureMode::GuardAndAdapt,
+        t0,
+    );
+    assert_eq!(started.len(), 1);
+    let adopted = agg.adopt_existing_descendants(
+        9100,
+        &[
+            OsProcessSnapshot {
+                pid: 9101,
+                ppid: 9100,
+                image_dos_path: r"E:\GAMEsaver2games\lovelymoment-414d2c10\人妻LovelyMoment.exe"
+                    .into(),
+            },
+            OsProcessSnapshot {
+                pid: 9102,
+                ppid: 9100,
+                image_dos_path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+                    .into(),
+            },
+        ],
+        t0 + 20,
+    );
+    assert_eq!(adopted.len(), 1, "only game child 9101 should be adopted, not msedge.exe");
+    assert!(matches!(
+        &adopted[0],
+        DaemonToAgent::ProcessTreeUpdated { added_pids, .. } if added_pids[0].pid == 9101
+    ));
+
+    // 2. 玩家仅打开 8 秒就退出（< 15s）：本地非启动器单机游戏绝不可卡在 180s 宽限期，2 秒后立即收口！
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t0 + 8_000,
+        pid: 9101,
+        exit_code: 0,
+    });
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t0 + 8_100,
+        pid: 9100,
+        exit_code: 0,
+    });
+    let exited = agg.tick(t0 + 10_200);
+    assert!(
+        exited.iter().any(|m| matches!(
+            m,
+            DaemonToAgent::GameSessionExited { game_id, .. } if game_id == "lovelymoment-414d2c10"
+        )),
+        "8s local single-player session must exit in 2s instead of 180s handoff, got: {exited:?}"
+    );
+    assert_eq!(agg.active_session_count(), 0);
+
+    // 3. 即使本地单机游戏在 1 秒内异常闪退，最多也只宽限 5 秒（绝不卡死 3 分钟）
+    let t1 = t0 + 20_000;
+    let _ = agg.attach_game_session(
+        "lovelymoment-414d2c10",
+        9200,
+        SessionCaptureMode::GuardAndAdapt,
+        t1,
+    );
+    let _ = agg.ingest(RawKernelEvent::ProcessStop {
+        ts_ms: t1 + 1_000,
+        pid: 9200,
+        exit_code: 1,
+    });
+    assert!(agg.tick(t1 + 4_000).is_empty(), "should still wait short 5s grace at +3s");
+    let crash_exited = agg.tick(t1 + 6_200);
+    assert!(
+        crash_exited.iter().any(|m| matches!(
+            m,
+            DaemonToAgent::GameSessionExited { game_id, .. } if game_id == "lovelymoment-414d2c10"
+        )),
+        "1s local crash must exit after 5s bounded grace, not 180s"
+    );
+    assert_eq!(agg.active_session_count(), 0);
+}
