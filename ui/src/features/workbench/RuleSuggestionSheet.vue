@@ -8,36 +8,43 @@ import {
   DialogRoot,
   DialogTitle,
 } from "reka-ui";
-import { Check, Filter, KeyRound, ShieldCheck, Trash2, X } from "lucide-vue-next";
+import {
+  AlertTriangle,
+  Check,
+  Filter,
+  FolderCheck,
+  KeyRound,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-vue-next";
 import { computed, ref } from "vue";
 import { useLibraryStore } from "../../stores/library";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage } from "../../utils/format";
+import SuggestionScoreBreakdown, {
+  type FileEvalView,
+  type RegistryEvalView,
+} from "./SuggestionScoreBreakdown.vue";
 
-interface ScoreFactorView {
-  code: string;
-  delta: number;
-  reason: string;
+interface ProposedScopeView {
+  kind: "file" | "registry";
+  id?: string;
+  root: string;
+  policy?: string;
+  include?: string[];
 }
 
 interface ProposalSummaryView {
   overall_confidence?: number;
   filtered_noise_count?: number;
   shared_root_downgrades?: string[];
-  file_evaluations?: Array<{
-    template_path: string;
-    score: number;
-    verdict: string;
-    factors: ScoreFactorView[];
-  }>;
-  registry_evaluations?: Array<{
-    template_key_path: string;
-    values: string[];
-    score: number;
-    verdict: string;
-    factors: ScoreFactorView[];
-  }>;
+  suggested_rule?: {
+    scopes?: ProposedScopeView[];
+  };
+  file_evaluations?: FileEvalView[];
+  registry_evaluations?: RegistryEvalView[];
 }
 
 const library = useLibraryStore();
@@ -55,6 +62,31 @@ const parsedSummary = computed<ProposalSummaryView | null>(() => {
     return null;
   }
 });
+
+const proposedScopes = computed<ProposedScopeView[]>(() => {
+  const fromRule = parsedSummary.value?.suggested_rule?.scopes;
+  if (fromRule && fromRule.length > 0) return fromRule;
+  const fallback: ProposedScopeView[] = [];
+  const seen = new Set<string>();
+  for (const ev of parsedSummary.value?.file_evaluations ?? []) {
+    if (ev.verdict !== "confirmed_save") continue;
+    const norm = ev.template_path.replace(/\\/g, "/");
+    const slash = norm.lastIndexOf("/");
+    const root = slash > 0 ? norm.slice(0, slash) : norm;
+    if (!seen.has(root)) {
+      seen.add(root);
+      fallback.push({ kind: "file", root, policy: "whole_subtree" });
+    }
+  }
+  return fallback;
+});
+
+function policyLabel(scope: ProposedScopeView): string {
+  if (scope.kind === "registry") return "HKCU 注册表键";
+  if (scope.policy === "explicit_files") return "仅指定文件（防误吞）";
+  if (scope.policy === "include_globs") return "按规则匹配文件";
+  return "整个子目录";
+}
 
 async function handleAccept() {
   if (!vault.game || !activeSuggestion.value) return;
@@ -99,7 +131,7 @@ async function handleDismiss() {
               L3 行为学习规则建议审阅
             </DialogTitle>
             <DialogDescription class="mt-0.5 text-xs text-slate-400">
-              基于 5 维纯确定性打分与共享根目录保护生成的存档路径清单
+              点击「采纳并立即保护」后，下方绿色清单中的存档范围将正式生效
             </DialogDescription>
           </div>
           <DialogClose
@@ -120,6 +152,13 @@ async function handleDismiss() {
               综合置信度 {{ parsedSummary.overall_confidence }}%
             </span>
             <span
+              v-if="proposedScopes.length"
+              class="inline-flex items-center gap-1 rounded-full bg-brand/15 px-2.5 py-1 font-semibold text-blue-300"
+            >
+              <FolderCheck :size="12" />
+              拟保护 {{ proposedScopes.length }} 个存档范围
+            </span>
+            <span
               v-if="parsedSummary?.filtered_noise_count !== undefined"
               data-testid="filtered-noise-badge"
               class="inline-flex items-center gap-1 rounded-full bg-elevated px-2.5 py-1 text-slate-300"
@@ -129,71 +168,56 @@ async function handleDismiss() {
             </span>
           </div>
 
+          <!-- 第一优先：清晰展示真正将被采纳保护的目录与注册表范围 -->
           <div
-            v-if="parsedSummary?.file_evaluations?.length"
-            class="space-y-2.5"
+            v-if="proposedScopes.length"
+            data-testid="proposed-scopes-section"
+            class="space-y-2 rounded-xl border border-guard/35 bg-guard/10 p-3.5"
           >
-            <h4 class="font-semibold text-slate-200">候选文件打分明细</h4>
-            <div
-              v-for="ev in parsedSummary.file_evaluations"
-              :key="ev.template_path"
-              class="rounded-lg border border-slate-800 bg-canvas p-3"
-            >
-              <div class="flex items-center justify-between gap-2">
-                <span class="truncate font-mono text-[11px] text-white">{{ ev.template_path }}</span>
-                <span class="shrink-0 rounded bg-brand/20 px-1.5 py-0.5 font-mono text-[11px] text-blue-300">
-                  {{ ev.score }} 分 · {{ ev.verdict }}
-                </span>
-              </div>
-              <div class="mt-2 flex flex-wrap gap-1.5">
-                <span
-                  v-for="f in ev.factors"
-                  :key="`${ev.template_path}-${f.code}`"
-                  :class="[
-                    'rounded-full px-2 py-0.5 text-[10px]',
-                    f.delta >= 0
-                      ? 'bg-guard/15 text-emerald-300'
-                      : 'bg-danger/15 text-rose-300',
-                  ]"
-                >
-                  {{ f.delta >= 0 ? `+${f.delta}` : f.delta }} {{ f.reason }}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div
-            v-if="parsedSummary?.registry_evaluations?.length"
-            class="space-y-2.5"
-          >
-            <h4 class="flex items-center gap-1.5 font-semibold text-slate-200">
-              <KeyRound :size="13" class="text-warn" />
-              候选 HKCU 注册表键
+            <h4 class="flex items-center gap-1.5 font-semibold text-emerald-200">
+              <FolderCheck :size="14" class="text-guard" />
+              将纳入保护的存档范围（采纳后生效）
             </h4>
             <div
-              v-for="reg in parsedSummary.registry_evaluations"
-              :key="reg.template_key_path"
-              class="rounded-lg border border-slate-800 bg-canvas p-3"
+              v-for="(scope, idx) in proposedScopes"
+              :key="`${scope.kind}-${scope.root}-${idx}`"
+              class="rounded-lg border border-guard/25 bg-canvas/85 p-2.5"
             >
-              <div class="font-mono text-[11px] text-amber-200">{{ reg.template_key_path }}</div>
-              <div class="mt-1.5 flex flex-wrap gap-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="flex min-w-0 items-center gap-1.5 font-mono text-[11px] font-medium text-white">
+                  <KeyRound v-if="scope.kind === 'registry'" :size="12" class="shrink-0 text-warn" />
+                  <FolderCheck v-else :size="12" class="shrink-0 text-guard" />
+                  <span class="break-all">{{ scope.root }}</span>
+                </span>
+                <span class="shrink-0 rounded bg-guard/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                  {{ policyLabel(scope) }}
+                </span>
+              </div>
+              <div v-if="scope.include?.length" class="mt-1.5 flex flex-wrap gap-1">
                 <span
-                  v-for="f in reg.factors"
-                  :key="`${reg.template_key_path}-${f.code}`"
-                  class="rounded-full bg-warn/15 px-2 py-0.5 text-[10px] text-amber-200"
+                  v-for="item in scope.include"
+                  :key="item"
+                  class="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
                 >
-                  {{ f.delta >= 0 ? `+${f.delta}` : f.delta }} {{ f.reason }}
+                  {{ item }}
                 </span>
               </div>
             </div>
+            <p
+              v-if="parsedSummary?.shared_root_downgrades?.length"
+              class="flex items-start gap-1.5 text-[11px] text-amber-200"
+            >
+              <AlertTriangle :size="12" class="mt-0.5 shrink-0" />
+              已触发共享目录保护：对公共根目录仅保留显式白名单文件，避免误吞其他文件。
+            </p>
           </div>
 
-          <div>
-            <h4 class="mb-1.5 font-semibold text-slate-200">将写入的规则 YAML</h4>
-            <pre
-              class="max-h-56 overflow-auto rounded-lg border border-slate-800 bg-canvas p-3 font-mono text-[11px] text-slate-300"
-            >{{ activeSuggestion.proposed_yaml }}</pre>
-          </div>
+          <SuggestionScoreBreakdown
+            :suggestion-key="`${vault.suggestionSheetOpen}-${activeSuggestion.suggestion_id}`"
+            :file-evaluations="parsedSummary?.file_evaluations ?? []"
+            :registry-evaluations="parsedSummary?.registry_evaluations ?? []"
+            :proposed-yaml="activeSuggestion.proposed_yaml"
+          />
         </div>
 
         <div class="flex items-center justify-between border-t border-slate-800 px-5 py-3">

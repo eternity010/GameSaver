@@ -172,6 +172,58 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
   });
 
   it("renders L3 RuleSuggestionSheet Chinese score factors and accepts rule", async () => {
+    const baseWb = makeSampleWorkbench("indie_mystery");
+    baseWb.pendingSuggestions = [
+      {
+        suggestion_id: "sugg-indie-1",
+        game_id: "indie_mystery",
+        session_id: "sess-1",
+        proposed_yaml:
+          "schema_version: 2\ngame_id: indie_mystery\nscopes:\n- kind: file\n  root: <winAppData>/IndieMystery/saves\n",
+        summary_json: JSON.stringify({
+          overall_confidence: 92,
+          filtered_noise_count: 14,
+          suggested_rule: {
+            scopes: [
+              {
+                kind: "file",
+                id: "etw-scope-1",
+                root: "<winAppData>/IndieMystery/saves",
+                policy: "whole_subtree",
+              },
+            ],
+          },
+          file_evaluations: [
+            {
+              template_path: "<winProgramData>/NVIDIA Corporation/Drs/nvAppTimestamps",
+              score: -100,
+              verdict: "noise",
+              factors: [{ code: "system_dir_veto", delta: -100, reason: "位于系统目录，直接过滤" }],
+            },
+            {
+              template_path: "<winAppData>/IndieMystery/saves/achievements.json",
+              score: 50,
+              verdict: "confirmed_save",
+              factors: [{ code: "save_dir_hint", delta: 20, reason: "位于常见存档语义子目录中" }],
+            },
+            {
+              template_path: "<winAppData>/IndieMystery/saves/slot1.sav",
+              score: 94,
+              verdict: "confirmed_save",
+              factors: [
+                { code: "atomic_replace", delta: 28, reason: "检测到游戏原子替换落盘" },
+                { code: "save_ext", delta: 25, reason: "典型存档扩展名 .sav" },
+              ],
+            },
+          ],
+          registry_evaluations: [],
+        }),
+        status: "pending",
+        created_at: 1735002000,
+      },
+    ];
+    mockCtrl.handlers.vault_get_workbench = () => baseWb;
+
     const pinia = createPinia();
     const wrapper = mount(App, {
       attachTo: document.body,
@@ -187,8 +239,26 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
 
     const sheet = document.body.querySelector('[data-testid="rule-suggestion-sheet"]');
     expect(sheet).toBeTruthy();
-    expect(sheet!.textContent).toContain("检测到游戏原子替换落盘");
+
+    // 1. 顶部优先展示真正将被采纳保护的目录与模式
+    const scopesSection = sheet!.querySelector('[data-testid="proposed-scopes-section"]');
+    expect(scopesSection?.textContent).toContain("<winAppData>/IndieMystery/saves");
+    expect(scopesSection?.textContent).toContain("整个子目录");
+
+    // 2. 命中打分明细按高分优先排序（94 分在 50 分前）且噪音默认折叠隐藏
+    const matchedSection = sheet!.querySelector('[data-testid="matched-candidates-section"]');
+    const matchedText = matchedSection?.textContent ?? "";
+    expect(matchedText).toContain("检测到游戏原子替换落盘");
+    expect(matchedText.indexOf("slot1.sav")).toBeLessThan(matchedText.indexOf("achievements.json"));
+    expect(sheet!.querySelector('[data-testid="noise-details-list"]')).toBeNull();
     expect(sheet!.textContent).toContain("已自动过滤 14 处日志 / Shader 缓存噪音");
+
+    // 3. 按需展开可查看被排除的噪音明细
+    sheet!.querySelector<HTMLButtonElement>('[data-testid="toggle-noise-details"]')!.click();
+    await flushPromises();
+    expect(sheet!.querySelector('[data-testid="noise-details-list"]')?.textContent).toContain(
+      "nvAppTimestamps",
+    );
 
     sheet!.querySelector<HTMLButtonElement>('[data-testid="accept-suggestion-btn"]')!.click();
     await flushPromises();
