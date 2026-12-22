@@ -418,7 +418,7 @@ fn format_hashed_id(prefix: &str, label: &str, hash_input: &str) -> String {
     format!("{prefix}-{}", &digest[..10])
 }
 
-fn is_generic_engine_product(name: &str) -> bool {
+pub(crate) fn is_generic_engine_product(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),

@@ -1,4 +1,5 @@
 use crate::error::RuleEngineError;
+use crate::identity::is_generic_engine_product;
 use crate::plugins::parse_unity_company_product;
 use pelite::pe32::{Pe as Pe32, PeFile as PeFile32};
 use pelite::pe64::{Pe as Pe64, PeFile as PeFile64};
@@ -142,7 +143,7 @@ pub fn inspect_single_game_dir(
         .file_stem()
         .and_then(|n| n.to_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_generic_pe_name(s))
+        .filter(|s| !s.is_empty() && !is_generic_engine_product(s))
         .map(ToString::to_string);
 
     let display_name = override_name
@@ -150,7 +151,7 @@ pub fn inspect_single_game_dir(
             pe_metadata
                 .as_ref()
                 .and_then(|p| p.product_name.clone())
-                .filter(|s| !s.is_empty() && !is_generic_pe_name(s))
+                .filter(|s| !s.is_empty() && !is_generic_engine_product(s))
         })
         .or_else(|| {
             // 若外层目录名本身可读且非 UUID/随机哈希（例如用户已命名的中文目录「救生员狂热」），优先沿用；
@@ -377,14 +378,6 @@ fn parse_vdf_kv(content: &str, key: &str) -> Option<String> {
     None
 }
 
-fn is_generic_pe_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "unity" | "unreal engine" | "nwjs" | "electron" | "game" | "bootstrap" | "launcher"
-    )
-}
-
 /// 识别旧版托管库 UUID 目录（如 `a4a0d666-946a-4aa3-82b3-a8e1dffc6c30`）或纯 16 进制长哈希目录名
 fn looks_like_opaque_folder_id(name: &str) -> bool {
     let s = name.trim();
@@ -425,7 +418,7 @@ fn extract_engine_display_name(install_root: &Path) -> Option<String> {
             if meta.len() <= 16 * 1024 * 1024 {
                 if let Ok(bytes) = fs::read(ggm.path()) {
                     if let Some((_, product)) = parse_unity_company_product(&bytes) {
-                        if !product.is_empty() && !is_generic_pe_name(&product) {
+                        if !product.is_empty() && !is_generic_engine_product(&product) {
                             return Some(product);
                         }
                     }
@@ -456,4 +449,46 @@ fn extract_engine_display_name(install_root: &Path) -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{derive_game_identity, IdentityBasis, IdentityProbeInput};
+
+    #[test]
+    fn generic_tyranoproject_pe_falls_back_to_exe_stem_for_both_display_name_and_game_id() {
+        assert!(is_generic_engine_product("tyranoproject"));
+        assert!(looks_like_opaque_folder_id(
+            "ba5669a6-e0fa-4b2e-bc28-b5e9423a4c3a"
+        ));
+
+        let pe = PeMetadata {
+            product_name: Some("tyranoproject".to_string()),
+            company_name: None,
+            file_description: Some("tyranoproject".to_string()),
+            original_filename: Some("tyranoproject.exe".to_string()),
+        };
+        let dir_name = Some("ba5669a6-e0fa-4b2e-bc28-b5e9423a4c3a".to_string());
+        let exe_stem = Some("人妻LovelyMoment".to_string());
+        let display_name = pe
+            .product_name
+            .clone()
+            .filter(|s| !s.is_empty() && !is_generic_engine_product(s))
+            .or_else(|| dir_name.clone().filter(|d| !looks_like_opaque_folder_id(d)))
+            .or(exe_stem)
+            .unwrap();
+        assert_eq!(display_name, "人妻LovelyMoment");
+
+        let fp = derive_game_identity(&IdentityProbeInput {
+            install_root: Path::new(r"E:\GameSaverGames\games\ba5669a6-e0fa-4b2e-bc28-b5e9423a4c3a"),
+            executable_rel: Path::new("人妻LovelyMoment.exe"),
+            display_name: &display_name,
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+            pe_metadata: Some(&pe),
+        });
+        assert_eq!(fp.basis, IdentityBasis::NormalizedTitle);
+        assert!(fp.game_id.starts_with("lovelymoment-"), "got {}", fp.game_id);
+    }
 }
