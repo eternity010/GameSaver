@@ -308,7 +308,7 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     orphanWrapper.unmount();
   });
 
-  it("treats uninstalled managed_body as archived (not attention), flags missing non-managed path as attention, and blocks empty snapshots", async () => {
+  it("includes uninstalled managed_body and missing non-managed path in attention with distinct tags, and blocks empty snapshots", async () => {
     mockCtrl.handlers.library_list_games = () => [
       {
         gameId: "archived_rpg",
@@ -360,9 +360,12 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
 
     const library = useLibraryStore(pinia);
-    // 托管主动卸载不进「需处理」也不进「守护」；非托管路径失联必须计入「需处理 (1)」
+    // 托管主动卸载「未安装」与非托管「路径失效」均归入「需处理 (2)」，且保留各自清晰视觉标签
     expect(library.guardedCount).toBe(0);
-    expect(library.attentionCount).toBe(1);
+    expect(library.attentionCount).toBe(2);
+    library.filter = "attention";
+    await flushPromises();
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["archived_rpg", "missing_steam"]);
     expect(wrapper.find('[data-testid="rail-uninstalled-tag-archived_rpg"]').text()).toContain("未安装");
     expect(wrapper.find('[data-testid="rail-missing-tag-missing_steam"]').text()).toContain("路径失效");
 

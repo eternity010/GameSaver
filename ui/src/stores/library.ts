@@ -56,21 +56,13 @@ export const useLibraryStore = defineStore("library", () => {
     coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
   }
 
-  // 托管单机主动卸载 = 健康的云端归档态（不计入「需处理」）；原地游戏目录失联 = 意外缺失（计入「需处理」）
-  function isArchivedUninstalled(g: GameListItem): boolean {
-    return g.localBodyPresent === false && g.platformSource === "managed_body";
-  }
-
-  function isMissingPathAttention(g: GameListItem): boolean {
-    return g.localBodyPresent === false && g.platformSource !== "managed_body";
-  }
-
+  // 任何本地本体缺失（含托管单机卸载「未安装」与非托管路径失联）、冲突、待审 L3 或无激活规则均归入「需处理」
   function needsAttention(g: GameListItem): boolean {
     return (
       g.hasConflictBranch ||
       g.pendingSuggestionCount > 0 ||
-      isMissingPathAttention(g) ||
-      (!g.hasActiveRule && !isArchivedUninstalled(g))
+      g.localBodyPresent === false ||
+      !g.hasActiveRule
     );
   }
 
