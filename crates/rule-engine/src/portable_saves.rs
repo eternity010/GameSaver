@@ -34,6 +34,16 @@ const SECONDARY_RELATIVE_SAVE_DIRS: &[&str] = &[
     "profile",
 ];
 
+/// Unity `*_Data/<dir>` 下允许按「强存档扩展名 + 严禁媒体/资源」探测的次级数据子目录（如 Easy Save 3 常见的 `game_data/*.es3`）
+const UNITY_DATA_SECONDARY_DIRS: &[&str] = &[
+    "game_data",
+    "gamedata",
+    "userdata",
+    "user_data",
+    "profiles",
+    "profile",
+];
+
 /// Unity `*_Data/StreamingAssets/<dir>` 下允许按强存档特征探测的通用数据子目录（须严格无媒体/资源文件）
 const STREAMING_ASSETS_SECONDARY_DIRS: &[&str] = &["xml", "json", "data", "userdata", "user_data"];
 
@@ -108,7 +118,7 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
         };
     }
 
-    let mut try_add_dir = |rel_slash: String, require_strong_save: bool, forbid_media_assets: bool| {
+    let mut try_add_dir = |rel_slash: String, guard: CandidateGuard| {
         let tpl = format!("<gameRoot>/{rel_slash}");
         let key = tpl.to_ascii_lowercase();
         if seen_roots.contains(&key) {
@@ -121,10 +131,13 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
         if stats.has_poison_binary || stats.non_noise_files == 0 {
             return;
         }
-        if forbid_media_assets && stats.has_media_or_asset {
+        if guard.forbid_media_assets && stats.has_media_or_asset {
             return;
         }
-        if require_strong_save && !stats.has_strong_save_file {
+        if guard.require_strong_save && !stats.has_strong_save_file {
+            return;
+        }
+        if guard.require_unambiguous_save_ext && !stats.has_unambiguous_save_ext {
             return;
         }
         if stats.has_strong_save_file {
@@ -178,17 +191,17 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
 
         // 1. 顶层高确定性相对存档目录
         if PRIMARY_RELATIVE_SAVE_DIRS.contains(&lower.as_str()) {
-            try_add_dir(dir_name.clone(), false, false);
+            try_add_dir(dir_name.clone(), CandidateGuard::PRIMARY);
             continue;
         }
 
         // 2. 顶层次级目录（如 Prison/system/save.dat），必须含强存档特征文件
         if SECONDARY_RELATIVE_SAVE_DIRS.contains(&lower.as_str()) {
-            try_add_dir(dir_name.clone(), true, false);
+            try_add_dir(dir_name.clone(), CandidateGuard::SECONDARY_STRONG);
             continue;
         }
 
-        // 3. Unity `*_Data/<SaveDir>` 与 `*_Data/StreamingAssets/<SaveDir|XML>`
+        // 3. Unity `*_Data/<SaveDir|game_data>` 与 `*_Data/StreamingAssets/<SaveDir|XML>`
         if lower.ends_with("_data") {
             if let Ok(sub_entries) = fs::read_dir(install_root.join(dir_name)) {
                 let mut subs: Vec<String> = sub_entries
@@ -200,7 +213,12 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
                 for sub in subs {
                     let sub_lower = sub.to_ascii_lowercase();
                     if PRIMARY_RELATIVE_SAVE_DIRS.contains(&sub_lower.as_str()) {
-                        try_add_dir(format!("{dir_name}/{sub}"), false, false);
+                        try_add_dir(format!("{dir_name}/{sub}"), CandidateGuard::PRIMARY);
+                    } else if UNITY_DATA_SECONDARY_DIRS.contains(&sub_lower.as_str()) {
+                        try_add_dir(
+                            format!("{dir_name}/{sub}"),
+                            CandidateGuard::STRICT_UNAMBIGUOUS_EXT,
+                        );
                     } else if sub_lower == "streamingassets" {
                         if let Ok(sa_entries) =
                             fs::read_dir(install_root.join(dir_name).join(&sub))
@@ -216,16 +234,14 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
                                 if PRIMARY_RELATIVE_SAVE_DIRS.contains(&sa_lower.as_str()) {
                                     try_add_dir(
                                         format!("{dir_name}/{sub}/{sa_sub}"),
-                                        false,
-                                        false,
+                                        CandidateGuard::PRIMARY,
                                     );
                                 } else if STREAMING_ASSETS_SECONDARY_DIRS
                                     .contains(&sa_lower.as_str())
                                 {
                                     try_add_dir(
                                         format!("{dir_name}/{sub}/{sa_sub}"),
-                                        true,
-                                        true,
+                                        CandidateGuard::SECONDARY_NO_MEDIA,
                                     );
                                 }
                             }
@@ -238,16 +254,19 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
 
         // 4. 常见引擎嵌套相对存档路径
         if lower == "www" {
-            try_add_dir(format!("{dir_name}/save"), false, false);
-            try_add_dir(format!("{dir_name}/saves"), false, false);
+            try_add_dir(format!("{dir_name}/save"), CandidateGuard::PRIMARY);
+            try_add_dir(format!("{dir_name}/saves"), CandidateGuard::PRIMARY);
         } else if lower == "game" {
-            try_add_dir(format!("{dir_name}/saves"), false, false);
-            try_add_dir(format!("{dir_name}/save"), false, false);
+            try_add_dir(format!("{dir_name}/saves"), CandidateGuard::PRIMARY);
+            try_add_dir(format!("{dir_name}/save"), CandidateGuard::PRIMARY);
         } else if lower == "saved" {
-            try_add_dir(format!("{dir_name}/SaveGames"), false, false);
+            try_add_dir(format!("{dir_name}/SaveGames"), CandidateGuard::PRIMARY);
         } else if install_root.join(dir_name).join("Saved").join("SaveGames").is_dir() {
             // Unreal Engine 便携模式：<gameRoot>/<ProjectDir>/Saved/SaveGames
-            try_add_dir(format!("{dir_name}/Saved/SaveGames"), false, false);
+            try_add_dir(
+                format!("{dir_name}/Saved/SaveGames"),
+                CandidateGuard::PRIMARY,
+            );
         }
     }
 
@@ -323,9 +342,40 @@ fn scope_dedup_key(scope: &ScopeRule) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CandidateGuard {
+    require_strong_save: bool,
+    require_unambiguous_save_ext: bool,
+    forbid_media_assets: bool,
+}
+
+impl CandidateGuard {
+    const PRIMARY: Self = Self {
+        require_strong_save: false,
+        require_unambiguous_save_ext: false,
+        forbid_media_assets: false,
+    };
+    const SECONDARY_STRONG: Self = Self {
+        require_strong_save: true,
+        require_unambiguous_save_ext: false,
+        forbid_media_assets: false,
+    };
+    const SECONDARY_NO_MEDIA: Self = Self {
+        require_strong_save: true,
+        require_unambiguous_save_ext: false,
+        forbid_media_assets: true,
+    };
+    const STRICT_UNAMBIGUOUS_EXT: Self = Self {
+        require_strong_save: true,
+        require_unambiguous_save_ext: true,
+        forbid_media_assets: true,
+    };
+}
+
 struct DirInspectStats {
     non_noise_files: usize,
     has_strong_save_file: bool,
+    has_unambiguous_save_ext: bool,
     has_poison_binary: bool,
     has_media_or_asset: bool,
 }
@@ -336,6 +386,7 @@ fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
     }
     let mut non_noise_files = 0usize;
     let mut has_strong_save_file = false;
+    let mut has_unambiguous_save_ext = false;
     let mut has_poison_binary = false;
     let mut has_media_or_asset = false;
     let mut visited = 0usize;
@@ -376,14 +427,16 @@ fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
             continue;
         }
         non_noise_files += 1;
-        if UNAMBIGUOUS_SAVE_EXTS.contains(&ext.as_str())
-            || (matches!(ext.as_str(), "dat" | "json" | "bin" | "s" | "data")
-                && (stem.contains("save")
-                    || stem.contains("slot")
-                    || stem.contains("global")
-                    || stem.contains("system")
-                    || stem.contains("profile")
-                    || stem.contains("user")))
+        if UNAMBIGUOUS_SAVE_EXTS.contains(&ext.as_str()) {
+            has_unambiguous_save_ext = true;
+            has_strong_save_file = true;
+        } else if (matches!(ext.as_str(), "dat" | "json" | "bin" | "s" | "data")
+            && (stem.contains("save")
+                || stem.contains("slot")
+                || stem.contains("global")
+                || stem.contains("system")
+                || stem.contains("profile")
+                || stem.contains("user")))
             || (ext == "xml"
                 && (stem.contains("save") || stem.contains("slot") || stem.contains("profile")))
         {
@@ -394,6 +447,7 @@ fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
     Some(DirInspectStats {
         non_noise_files,
         has_strong_save_file,
+        has_unambiguous_save_ext,
         has_poison_binary,
         has_media_or_asset,
     })
