@@ -501,3 +501,70 @@ async fn split_into_independent_branch_converges_without_reconflict_loop_and_non
     assert!(!globs.contains(&"data/**".to_string()));
     assert!(globs.contains(&"GameSave/**".to_string()));
 }
+
+#[tokio::test]
+async fn pack_index_disk_cache_avoids_redownloading_historical_idx_and_reports_progress() {
+    use gamesaver_sync_engine::SyncStageProgressFn;
+    use std::sync::Mutex;
+
+    let mem = Arc::new(FaultInjectableMemoryStorage::new(false, 16 * 1024 * 1024));
+    let storage: Arc<dyn RemoteStorage> = mem.clone();
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+
+    let game_id = "idx-cache-game";
+    let pc = TestMachine::new(game_id);
+    let sync = SyncCoordinator::new(
+        "remote-baidu-sim",
+        pc.vault.clone(),
+        storage.clone(),
+        repo.codec.clone(),
+        DeviceIdentity {
+            device_id: "pc-main".into(),
+            device_name: "Main PC".into(),
+        },
+    );
+
+    // 1. 首次推送 S1：上传 pack1 + pack1.idx 并自动写入本地不可变索引缓存
+    let _s1 = pc.commit(game_id, b"save-v1", SnapshotKind::Exit, "pc-main");
+    sync.sync_game_auto(game_id, "main").await.unwrap();
+
+    // 2. 第二次推送 S2：带进度回调同步；因 pack1.idx 已命中本地缓存，只读取 1 个 .ref（绝不重拉 pack1.idx！）
+    let _s2 = pc.commit(game_id, b"save-v2", SnapshotKind::Exit, "pc-main");
+    let reads_before_s2 = mem.full_read_count();
+    let stages: Arc<Mutex<Vec<(u8, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let stages_cb = stages.clone();
+    let cb: SyncStageProgressFn = Arc::new(move |pct, msg| {
+        stages_cb.lock().unwrap().push((pct, msg.to_string()));
+    });
+    let rep2 = sync
+        .sync_game_auto_with_progress(game_id, "main", Some(cb))
+        .await
+        .unwrap();
+    assert!(matches!(rep2.outcome, SyncExecutionOutcome::Pushed { uploaded_packs: 1, .. }));
+    let reads_for_s2 = mem.full_read_count() - reads_before_s2;
+    assert_eq!(
+        reads_for_s2, 1,
+        "S2 push should only read the 1 remote .ref and hit local disk cache for pack1.idx, got {reads_for_s2} reads"
+    );
+
+    {
+        let recorded = stages.lock().unwrap();
+        let pcts: Vec<u8> = recorded.iter().map(|(p, _)| *p).collect();
+        assert!(
+            pcts.len() >= 4 && pcts.windows(2).all(|w| w[0] <= w[1]),
+            "sync progress stages must be monotonic and granular, got: {recorded:?}"
+        );
+    }
+
+    // 3. 第三次推送 S3：此时远端已有 2 个历史 .idx，仍应全部命中本地缓存（同样只读 1 个 .ref）
+    let _s3 = pc.commit(game_id, b"save-v3", SnapshotKind::Exit, "pc-main");
+    let reads_before_s3 = mem.full_read_count();
+    sync.sync_game_auto(game_id, "main").await.unwrap();
+    assert_eq!(
+        mem.full_read_count() - reads_before_s3,
+        1,
+        "S3 push must hit local disk cache for both historical .idx files"
+    );
+}

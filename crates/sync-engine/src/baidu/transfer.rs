@@ -9,18 +9,13 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 impl BaiduNetdiskStorage {
-    async fn resolve_dlink(&self, path: &str) -> Result<(String, u64), SyncError> {
-        let (fs_id, _) = self
-            .resolve_fs_id(path)
-            .await?
-            .ok_or_else(|| SyncError::NotFound(path.to_string()))?;
-
+    async fn fetch_dlink_by_fs_id(&self, fs_id: u64) -> Result<Option<(String, u64)>, SyncError> {
         let metas_url = format!(
             "{}/rest/2.0/xpan/multimedia",
             self.cfg.pan_api_base.trim_end_matches('/')
         );
         let fsids_param = format!("[{fs_id}]");
-        let meta = self
+        let meta = match self
             .send_json_with_retry(|token| {
                 self.client
                     .get(&metas_url)
@@ -32,20 +27,43 @@ impl BaiduNetdiskStorage {
                     ])
                     .send()
             })
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(SyncError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
 
-        let item = meta
+        let Some(item) = meta
             .get("list")
             .and_then(|v| v.as_array())
             .and_then(|arr| arr.first())
-            .ok_or_else(|| SyncError::Storage("filemetas 响应缺少文件列表".into()))?;
-        let dlink = item
-            .get("dlink")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| SyncError::Storage("filemetas 未返回 dlink".into()))?
-            .to_string();
+        else {
+            return Ok(None);
+        };
+        let Some(dlink) = item.get("dlink").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
         let expected_size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-        Ok((dlink, expected_size))
+        Ok(Some((dlink.to_string(), expected_size)))
+    }
+
+    async fn resolve_dlink(&self, path: &str) -> Result<(String, u64), SyncError> {
+        let full = self.full_remote_path(path);
+        if let Some((cached_id, _)) = self.fs_cache.get(&full).await {
+            if let Some(hit) = self.fetch_dlink_by_fs_id(cached_id).await? {
+                return Ok(hit);
+            }
+            // 缓存的 fs_id 可能因远端覆写/删除失效，清除后回退一次实时目录查询
+            self.fs_cache.invalidate(&full).await;
+        }
+        let (fs_id, _) = self
+            .resolve_fs_id_uncached(path)
+            .await?
+            .ok_or_else(|| SyncError::NotFound(path.to_string()))?;
+        self.fetch_dlink_by_fs_id(fs_id)
+            .await?
+            .ok_or_else(|| SyncError::Storage("filemetas 未返回有效 dlink".into()))
     }
 
     pub(super) async fn read_internal(
@@ -172,6 +190,7 @@ impl BaiduNetdiskStorage {
             .precreate_remote(&full, total_bytes, &block_list_json)
             .await?;
         if return_type == 2 {
+            self.fs_cache.invalidate(&full).await;
             if let Some(cb) = &on_progress {
                 cb(total_bytes, total_bytes);
             }
@@ -190,6 +209,7 @@ impl BaiduNetdiskStorage {
 
         self.create_remote(&full, total_bytes, &upload_id, &block_list_json)
             .await?;
+        self.fs_cache.invalidate(&full).await;
         if let Some(cb) = &on_progress {
             cb(total_bytes, total_bytes);
         }
@@ -323,6 +343,7 @@ impl BaiduNetdiskStorage {
         }
         self.create_remote(full, total_bytes, &state.upload_id, block_list_json)
             .await?;
+        self.fs_cache.invalidate(full).await;
         if let Some(cb) = &opts.on_progress {
             cb(total_bytes, total_bytes);
         }

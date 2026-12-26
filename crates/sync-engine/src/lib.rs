@@ -23,7 +23,8 @@ pub use dag::{
     BootstrapOptions, BootstrapReport, ConflictComparisonView, ConflictResolutionChoice,
     ConflictResolutionResult, DagRelation, DeviceIdentity, ImportCatalogGameReport,
     MergedRemoteCatalogGame, RemoteBranchRef, RemoteCatalogDeviceDoc, RemoteCatalogGameEntry,
-    RemoteRepoHandle, SyncCoordinator, SyncExecutionOutcome, SyncExecutionReport, SyncStatusReport,
+    RemoteRepoHandle, SyncCoordinator, SyncExecutionOutcome, SyncExecutionReport,
+    SyncStageProgressFn, SyncStatusReport,
 };
 pub use error::SyncError;
 pub use pack::{

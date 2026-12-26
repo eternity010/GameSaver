@@ -12,6 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+blake3.workspace = true
 bytes.workspace = true
 gamesaver-body-archive-ext = { path = "../body-archive-ext" }
 gamesaver-ipc-proto = { path = "../ipc-proto" }

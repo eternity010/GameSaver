@@ -1,5 +1,8 @@
+mod fs_cache;
 mod oauth;
 mod transfer;
+
+use fs_cache::BaiduFsIdCache;
 
 pub use oauth::{
     build_baidu_authorize_url, exchange_baidu_oauth_code, refresh_baidu_oauth_token,
@@ -108,6 +111,7 @@ pub struct BaiduNetdiskStorage {
     token_state: RwLock<LiveTokenState>,
     refresh_lock: Mutex<()>,
     on_token_refreshed: Option<BaiduTokenRefreshCallback>,
+    fs_cache: BaiduFsIdCache,
 }
 
 impl BaiduNetdiskStorage {
@@ -129,6 +133,7 @@ impl BaiduNetdiskStorage {
             token_state,
             refresh_lock: Mutex::new(()),
             on_token_refreshed: None,
+            fs_cache: BaiduFsIdCache::new(),
         })
     }
 
@@ -371,20 +376,27 @@ impl BaiduNetdiskStorage {
                 break;
             };
             let page_len = arr.len();
+            let mut cache_batch = Vec::with_capacity(page_len);
             for item in arr {
                 let full_path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let fs_id = item.get("fs_id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let is_dir = item.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
                 let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                 let md5 = item.get("md5").and_then(|v| v.as_str()).map(ToString::to_string);
                 let mtime = item.get("server_mtime").and_then(|v| v.as_i64());
-                out.push(RemoteEntry {
+                let entry = RemoteEntry {
                     path: self.strip_remote_root(full_path),
                     size,
                     etag: md5,
                     mtime_unix: mtime,
                     is_dir,
-                });
+                };
+                if !is_dir && fs_id != 0 && !full_path.is_empty() {
+                    cache_batch.push((full_path.to_string(), fs_id, entry.clone()));
+                }
+                out.push(entry);
             }
+            self.fs_cache.insert_batch(cache_batch).await;
             if page_len < BAIDU_LIST_PAGE_LIMIT || start.saturating_add(page_len) >= BAIDU_LIST_MAX_OFFSET {
                 break;
             }
@@ -394,6 +406,17 @@ impl BaiduNetdiskStorage {
     }
 
     pub(super) async fn resolve_fs_id(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<(u64, RemoteEntry)>, SyncError> {
+        let full = self.full_remote_path(rel_path);
+        if let Some(hit) = self.fs_cache.get(&full).await {
+            return Ok(Some(hit));
+        }
+        self.resolve_fs_id_uncached(rel_path).await
+    }
+
+    pub(super) async fn resolve_fs_id_uncached(
         &self,
         rel_path: &str,
     ) -> Result<Option<(u64, RemoteEntry)>, SyncError> {
@@ -436,18 +459,29 @@ impl BaiduNetdiskStorage {
                 return Ok(None);
             };
             let page_len = arr.len();
+            let mut found = None;
+            let mut cache_batch = Vec::with_capacity(page_len);
             for item in arr {
-                if item.get("path").and_then(|v| v.as_str()) == Some(full.as_str()) {
-                    let fs_id = item.get("fs_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let entry = RemoteEntry {
-                        path: self.strip_remote_root(&full),
-                        size: item.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
-                        etag: item.get("md5").and_then(|v| v.as_str()).map(ToString::to_string),
-                        mtime_unix: item.get("server_mtime").and_then(|v| v.as_i64()),
-                        is_dir: item.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
-                    };
-                    return Ok(Some((fs_id, entry)));
+                let item_path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let fs_id = item.get("fs_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let is_dir = item.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+                let entry = RemoteEntry {
+                    path: self.strip_remote_root(item_path),
+                    size: item.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                    etag: item.get("md5").and_then(|v| v.as_str()).map(ToString::to_string),
+                    mtime_unix: item.get("server_mtime").and_then(|v| v.as_i64()),
+                    is_dir,
+                };
+                if !is_dir && fs_id != 0 && !item_path.is_empty() {
+                    cache_batch.push((item_path.to_string(), fs_id, entry.clone()));
                 }
+                if item_path == full.as_str() {
+                    found = Some((fs_id, entry));
+                }
+            }
+            self.fs_cache.insert_batch(cache_batch).await;
+            if found.is_some() {
+                return Ok(found);
             }
             if page_len < BAIDU_LIST_PAGE_LIMIT || start.saturating_add(page_len) >= BAIDU_LIST_MAX_OFFSET {
                 return Ok(None);
@@ -533,6 +567,7 @@ impl RemoteStorage for BaiduNetdiskStorage {
 
     async fn delete(&self, path: &str) -> Result<(), SyncError> {
         let full = self.full_remote_path(path);
+        self.fs_cache.invalidate(&full).await;
         let url = format!(
             "{}/rest/2.0/xpan/file",
             self.cfg.pan_api_base.trim_end_matches('/')

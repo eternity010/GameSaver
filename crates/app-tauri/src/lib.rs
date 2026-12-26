@@ -30,6 +30,7 @@ pub fn run() {
             app_state.set_daemon_sender(tx);
             app.manage(app_state);
             daemon_bridge::spawn_daemon_bridge(app.handle().clone(), rx);
+            commands::spawn_remote_connection_warmup(app.handle().clone());
             let _ = commands::start_global_cover_hotkey_listener(app.handle().clone());
             window_state::show_main_window(app.handle(), &root);
             Ok(())

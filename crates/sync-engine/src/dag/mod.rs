@@ -1,6 +1,11 @@
 mod bootstrap;
 mod conflict;
+mod index_cache;
+mod relation;
 mod transfer;
+
+/// 同步阶段实时进度回调：`(percent 0..=100, stage_description)`
+pub type SyncStageProgressFn = Arc<dyn Fn(u8, &str) + Send + Sync>;
 
 use crate::crypto::{AeadCodec, KdfParams, PayloadCodec, PlainCodec, RecoveryKey, RepoMetadata};
 use crate::error::SyncError;

@@ -169,6 +169,7 @@ pub struct DesktopAppState {
     pub daemon_status: Mutex<DaemonStatusView>,
     pub daemon_tx: Mutex<Option<Sender<DaemonBridgeCommand>>>,
     pub active_remotes: Mutex<HashMap<String, ActiveRemoteClient>>,
+    pub published_catalog_hashes: Mutex<HashMap<String, String>>,
     pub body_transfers: BodyTransferRuntime,
     game_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -238,6 +239,7 @@ impl DesktopAppState {
             daemon_status: Mutex::new(DaemonStatusView::default()),
             daemon_tx: Mutex::new(None),
             active_remotes: Mutex::new(HashMap::new()),
+            published_catalog_hashes: Mutex::new(HashMap::new()),
             body_transfers,
             game_op_locks: Mutex::new(HashMap::new()),
         })

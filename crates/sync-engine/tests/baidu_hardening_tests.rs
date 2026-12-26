@@ -214,3 +214,111 @@ async fn baidu_pcs_error_code_token_refresh_persistence_and_pagination_over_1000
     let page2 = baidu.head("packs/p_1150.gsp").await.unwrap();
     assert!(page2.is_some());
 }
+
+#[tokio::test]
+async fn baidu_list_populates_fs_id_cache_and_avoids_duplicate_list_on_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let metas_calls = Arc::new(AtomicUsize::new(0));
+    let lc_bg = list_calls.clone();
+    let mc_bg = metas_calls.clone();
+    let base_bg = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let lc = lc_bg.clone();
+            let mc = mc_bg.clone();
+            let base = base_bg.clone();
+            tokio::spawn(async move {
+                let Some((path, q)) = read_http_req(&mut sock).await else {
+                    return;
+                };
+                if path == "/download/file1" {
+                    let body = b"cached-fs-id-payload";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    return;
+                }
+                let json = if path == "/rest/2.0/xpan/file" {
+                    match q.get("method").map(String::as_str) {
+                        Some("list") => {
+                            lc.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({
+                                "errno": 0,
+                                "list": [{
+                                    "fs_id": 778899u64,
+                                    "path": "/apps/GameSaver/v2/refs/main__dev.ref",
+                                    "size": 20,
+                                    "isdir": 0,
+                                    "server_mtime": 1700000000,
+                                    "md5": "m1"
+                                }]
+                            })
+                        }
+                        Some("precreate") => {
+                            serde_json::json!({ "errno": 0, "return_type": 2 })
+                        }
+                        _ => serde_json::json!({ "errno": 0 }),
+                    }
+                } else if path == "/rest/2.0/xpan/multimedia" {
+                    mc.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({
+                        "errno": 0,
+                        "list": [{
+                            "fs_id": 778899u64,
+                            "size": 20,
+                            "dlink": format!("{base}/download/file1")
+                        }]
+                    })
+                } else {
+                    serde_json::json!({ "errno": -7 })
+                };
+                let body = serde_json::to_vec(&json).unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let baidu = BaiduNetdiskStorage::new(BaiduAdapterConfig {
+        access_token: "tok".into(),
+        remote_root: "/apps/GameSaver/v2".into(),
+        pan_api_base: base.clone(),
+        pcs_api_base: base,
+        ..BaiduAdapterConfig::default()
+    })
+    .unwrap();
+
+    // 1. list 一次并预热 fs_id 缓存
+    let entries = baidu.list("refs").await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    // 2. 紧接着 head + read：必须直接命中缓存，list 计数仍为 1（零重复 list）
+    assert!(baidu.head("refs/main__dev.ref").await.unwrap().is_some());
+    let data = baidu.read("refs/main__dev.ref").await.unwrap();
+    assert_eq!(data.as_ref(), b"cached-fs-id-payload");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(metas_calls.load(Ordering::SeqCst), 1);
+
+    // 3. write 后立即失效缓存 -> 再次 head 会重新向远端 list 查询
+    baidu
+        .write("refs/main__dev.ref", bytes::Bytes::from_static(b"updated"))
+        .await
+        .unwrap();
+    let _ = baidu.head("refs/main__dev.ref").await.unwrap();
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+}

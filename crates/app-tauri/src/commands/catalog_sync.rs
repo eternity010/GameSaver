@@ -7,15 +7,19 @@ use crate::state::DesktopAppState;
 use bytes::Bytes;
 use gamesaver_rule_engine::inspect_single_game_dir;
 use gamesaver_sync_engine::{
-    ImportCatalogGameReport, MergedRemoteCatalogGame, RemoteStorage, SyncCoordinator,
+    ImportCatalogGameReport, MergedRemoteCatalogGame, PayloadCodec, RemoteStorage, SyncCoordinator,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::State;
 
 const MAX_CLOUD_COVER_BYTES: usize = 2 * 1024 * 1024;
 const CLOUD_COVER_EXTS: &[&str] = &["jpg", "png", "webp", "jpeg"];
 
+/// 批量同步本地自定义封面到云端：仅发起 1 次 `list("gamesaver-v2/covers")` 批量比对，
+/// 彻底消除按游戏数量 N 次串行 `head()`（百度网盘 N 次整目录 `list`）的往返开销。
 pub(crate) async fn sync_local_custom_covers_up(
     state: &DesktopAppState,
     storage: &dyn RemoteStorage,
@@ -23,6 +27,7 @@ pub(crate) async fn sync_local_custom_covers_up(
     let Ok(games) = state.vault.list_games() else {
         return;
     };
+    let mut local_covers: Vec<(String, Vec<u8>)> = Vec::new();
     for g in games {
         let Some((ext, bytes, source)) = resolve_cover_bytes(state, &g) else {
             continue;
@@ -33,17 +38,102 @@ pub(crate) async fn sync_local_custom_covers_up(
         if bytes.is_empty() || bytes.len() > MAX_CLOUD_COVER_BYTES {
             continue;
         }
-        let remote_path = format!("gamesaver-v2/covers/{}.{ext}", g.game_id);
-        let unchanged = storage
-            .head(&remote_path)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|e| e.size as usize == bytes.len());
-        if !unchanged {
-            let _ = storage.write(&remote_path, Bytes::from(bytes)).await;
+        local_covers.push((format!("gamesaver-v2/covers/{}.{ext}", g.game_id), bytes));
+    }
+    if local_covers.is_empty() {
+        return;
+    }
+
+    let remote_sizes: HashMap<String, u64> = storage
+        .list("gamesaver-v2/covers")
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| (e.path, e.size))
+        .collect();
+
+    for (remote_path, bytes) in local_covers {
+        if remote_sizes.get(&remote_path).copied() == Some(bytes.len() as u64) {
+            continue;
+        }
+        let _ = storage.write(&remote_path, Bytes::from(bytes)).await;
+    }
+}
+
+/// 计算本地游戏库目录、规则与封面集合的轻量内容指纹，避免每次退出游戏存档同步都重复上传未变化的目录与封面。
+pub(crate) fn compute_local_catalog_fingerprint(state: &DesktopAppState) -> Option<String> {
+    let mut games = state.vault.list_games().ok()?;
+    games.sort_by(|a, b| a.game_id.cmp(&b.game_id));
+    let mut hasher = blake3::Hasher::new();
+    for g in &games {
+        hasher.update(g.game_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(g.display_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(g.executable_rel.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(g.active_branch.as_bytes());
+        hasher.update(b"\0");
+        if let Ok(rule) = state.vault.get_active_rule(&g.game_id) {
+            if let Ok(yaml) = serde_yaml::to_string(&rule) {
+                hasher.update(yaml.as_bytes());
+            }
+        }
+        hasher.update(b"\0");
+        if let Some((ext, bytes, source)) = resolve_cover_bytes(state, g) {
+            if source == "custom" || source == "game_dir" {
+                hasher.update(ext.as_bytes());
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(blake3::hash(&bytes).as_bytes());
+            }
+        }
+        hasher.update(b"\n");
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// 仅当本地游戏目录、规则或封面较上次发布发生变化时才执行云端目录与封面补传。
+pub async fn publish_catalog_and_covers_if_changed(
+    state: &DesktopAppState,
+    remote_id: &str,
+    storage: Arc<dyn RemoteStorage>,
+    codec: Arc<dyn PayloadCodec>,
+    include_covers: bool,
+) -> bool {
+    let fingerprint = compute_local_catalog_fingerprint(state);
+    if let Some(ref fp) = fingerprint {
+        if state
+            .published_catalog_hashes
+            .lock()
+            .unwrap()
+            .get(remote_id)
+            == Some(fp)
+        {
+            return false;
         }
     }
+    let coord = SyncCoordinator::new(
+        remote_id.to_string(),
+        state.vault.clone(),
+        storage.clone(),
+        codec,
+        state.device_identity(),
+    );
+    let published = coord.publish_device_catalog().await.is_ok();
+    if include_covers {
+        sync_local_custom_covers_up(state, storage.as_ref()).await;
+    }
+    if published {
+        if let Some(fp) = fingerprint {
+            state
+                .published_catalog_hashes
+                .lock()
+                .unwrap()
+                .insert(remote_id.to_string(), fp);
+        }
+    }
+    published
 }
 
 pub(crate) async fn try_pull_remote_cover(

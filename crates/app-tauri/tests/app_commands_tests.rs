@@ -598,3 +598,64 @@ fn restore_guard_blocks_during_active_session_and_force_stop_releases_it() {
     assert!(!force_stop_session_inner(None, &state, "guard-test").unwrap());
     assert!(ensure_game_not_running(&state, "guard-test", "恢复快照").is_ok());
 }
+
+#[tokio::test]
+async fn catalog_fingerprint_dedups_repeated_publish_and_batches_cover_sync() {
+    use gamesaver_app_lib::commands::{publish_catalog_and_covers_if_changed, set_cover_file_inner};
+    use gamesaver_sync_engine::{FaultInjectableMemoryStorage, PlainCodec, RemoteStorage};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let state = DesktopAppState::initialize(tmp.path().join("app-data")).unwrap();
+    let game_dir = tmp.path().join("Games/FastSync");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "fast-sync-game".into(),
+            display_name: "FastSync".into(),
+            install_root: game_dir,
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    let storage_mem = Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let storage: Arc<dyn RemoteStorage> = storage_mem.clone();
+    let codec: Arc<dyn gamesaver_sync_engine::PayloadCodec> = Arc::new(PlainCodec);
+
+    // 1. 首次发布：上传设备目录
+    assert!(
+        publish_catalog_and_covers_if_changed(&state, "r-baidu", storage.clone(), codec.clone(), true)
+            .await
+    );
+    let writes_after_first = storage_mem.write_count();
+    assert_eq!(writes_after_first, 1);
+
+    // 2. 未改目录/规则/封面再次调用：直接命中指纹跳过，零网络写入！
+    assert!(
+        !publish_catalog_and_covers_if_changed(&state, "r-baidu", storage.clone(), codec.clone(), true)
+            .await
+    );
+    assert_eq!(storage_mem.write_count(), writes_after_first);
+
+    // 3. 更换自定义封面后指纹变化 -> 重新发布目录并批量补传封面
+    let cover_src = tmp.path().join("cover.png");
+    let png_magic = [
+        0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+    fs::write(&cover_src, png_magic).unwrap();
+    set_cover_file_inner(&state, "fast-sync-game", &cover_src.to_string_lossy()).unwrap();
+
+    assert!(
+        publish_catalog_and_covers_if_changed(&state, "r-baidu", storage.clone(), codec.clone(), true)
+            .await
+    );
+    assert!(storage_mem
+        .all_paths()
+        .iter()
+        .any(|p| p == "gamesaver-v2/covers/fast-sync-game.png"));
+}

@@ -1,6 +1,7 @@
+use super::index_cache::{load_cached_pack_index, store_cached_pack_index};
 use super::{
     now_unix, sanitize_slug, DagRelation, RemoteBranchRef, SyncCoordinator, SyncExecutionOutcome,
-    SyncExecutionReport, SyncStatusReport, REPO_PREFIX,
+    SyncExecutionReport, SyncStageProgressFn, SyncStatusReport, REPO_PREFIX,
 };
 use crate::error::SyncError;
 use crate::pack::{
@@ -43,6 +44,22 @@ impl SyncCoordinator {
         game_id: &str,
         branch_name: &str,
     ) -> Result<SyncExecutionReport, SyncError> {
+        self.sync_game_auto_with_progress(game_id, branch_name, None)
+            .await
+    }
+
+    pub async fn sync_game_auto_with_progress(
+        &self,
+        game_id: &str,
+        branch_name: &str,
+        on_progress: Option<SyncStageProgressFn>,
+    ) -> Result<SyncExecutionReport, SyncError> {
+        let report_stage = |pct: u8, msg: &str| {
+            if let Some(cb) = &on_progress {
+                cb(pct, msg);
+            }
+        };
+        report_stage(25, "正在比对云端分支指针...");
         let status = self.inspect_sync_status(game_id, branch_name).await?;
         let outcome = match status.relation {
             DagRelation::UpToDate => SyncExecutionOutcome::UpToDate,
@@ -52,14 +69,22 @@ impl SyncCoordinator {
                 let local_tip = status
                     .local_tip
                     .ok_or_else(|| SyncError::Storage("Ahead 状态缺少 local_tip".into()))?;
-                self.push_incremental(game_id, branch_name, &local_tip, &missing_remote_snapshots)
-                    .await?
+                self.push_incremental_with_progress(
+                    game_id,
+                    branch_name,
+                    &local_tip,
+                    &missing_remote_snapshots,
+                    on_progress.as_ref(),
+                )
+                .await?
             }
             DagRelation::Behind { target_tip, .. } => {
+                report_stage(50, "发现云端较新存档，正在拉取增量对象...");
                 let mut cas_pin = self.vault.begin_cas_import_pin();
                 let downloaded_objects = self
                     .ensure_snapshot_objects_local(game_id, &target_tip, &mut cas_pin)
                     .await?;
+                report_stage(80, "正在校验并应用云端最新存档...");
                 let is_dirty = self
                     .vault
                     .inspect_workspace_diff(game_id)
@@ -108,6 +133,7 @@ impl SyncCoordinator {
                 remote_tips,
                 ..
             } => {
+                report_stage(50, "检测到多端分叉，正在安全同步双边历史...");
                 // 先确保本地提交也已安全备份上云；若全新设备尚无本地分支指针（遇到远端双机分叉），则先落位本地基准分支
                 let mut cas_pin = self.vault.begin_cas_import_pin();
                 if self.vault.get_branch_tip(game_id, branch_name)?.is_none() {
@@ -160,7 +186,6 @@ impl SyncCoordinator {
         })
     }
 
-
     pub(super) async fn push_incremental(
         &self,
         game_id: &str,
@@ -168,6 +193,30 @@ impl SyncCoordinator {
         local_tip: &str,
         snapshots_to_upload: &[String],
     ) -> Result<SyncExecutionOutcome, SyncError> {
+        self.push_incremental_with_progress(
+            game_id,
+            branch_name,
+            local_tip,
+            snapshots_to_upload,
+            None,
+        )
+        .await
+    }
+
+    async fn push_incremental_with_progress(
+        &self,
+        game_id: &str,
+        branch_name: &str,
+        local_tip: &str,
+        snapshots_to_upload: &[String],
+        on_progress: Option<&SyncStageProgressFn>,
+    ) -> Result<SyncExecutionOutcome, SyncError> {
+        let report_stage = |pct: u8, msg: &str| {
+            if let Some(cb) = on_progress {
+                cb(pct, msg);
+            }
+        };
+        report_stage(40, "正在比对云端增量对象索引...");
         let remote_idx_map = self.load_remote_pack_indices(game_id).await?;
         let remote_existing_hashes: HashSet<&str> =
             remote_idx_map.keys().map(String::as_str).collect();
@@ -193,7 +242,11 @@ impl SyncCoordinator {
         let packs = build_packs(missing_entries, self.storage.capabilities().target_pack_bytes)?;
         let uploaded_packs = packs.len();
 
-        // Step 1: 上传所有新 Packfile 与 .idx
+        // Step 1: 上传所有新 Packfile 与 .idx（并写入本地不可变索引缓存，后续同步零重复下载）
+        if uploaded_packs > 0 {
+            let msg = format!("正在上传增量存档包（{uploaded_objects} 个对象 / {uploaded_packs} 个包）...");
+            report_stage(60, &msg);
+        }
         for pack in packs {
             let pack_path = format!("{REPO_PREFIX}/games/{game_id}/packs/{}.gsp", pack.pack_hash);
             let idx_path = format!("{REPO_PREFIX}/games/{game_id}/packs/{}.idx", pack.pack_hash);
@@ -203,15 +256,22 @@ impl SyncCoordinator {
             let idx_raw = encode_pack_index(&pack.index)?;
             let enc_idx = self.codec.encode(&idx_path, &idx_raw)?;
             self.storage.write(&idx_path, enc_idx).await?;
+            store_cached_pack_index(self.vault.vault_root(), &pack.pack_hash, &idx_raw);
         }
 
-        // Step 2: 按父先于子顺序上传缺失 Manifest
+        // Step 2: 批量检查缺失 Manifest 并按父先于子顺序上传（避免 N 次串行 head）
+        report_stage(80, "正在写入快照清单与分支指针...");
+        let existing_manifests = if remote_idx_map.is_empty() && snapshots_to_upload.len() == 1 {
+            HashSet::new()
+        } else {
+            self.list_remote_manifest_ids(game_id).await?
+        };
         let mut uploaded_manifests = 0usize;
         for sid in snapshots_to_upload {
-            let m_path = format!("{REPO_PREFIX}/games/{game_id}/manifests/{sid}.gsm");
-            if self.storage.head(&m_path).await?.is_some() {
+            if existing_manifests.contains(sid) {
                 continue;
             }
+            let m_path = format!("{REPO_PREFIX}/games/{game_id}/manifests/{sid}.gsm");
             let manifest = self.vault.get_snapshot_manifest(sid)?;
             let raw = manifest.encode_compressed()?;
             let wire = self.codec.encode(&m_path, &raw)?;
@@ -220,6 +280,7 @@ impl SyncCoordinator {
         }
 
         // Step 3: 最后一步才更新本机专属 .ref（中途断网可 100% 幂等续传）
+        report_stage(92, "正在提交云端分支最新指针...");
         self.write_local_device_ref(game_id, branch_name, local_tip)
             .await?;
         self.vault.upsert_sync_ref(
@@ -496,183 +557,27 @@ impl SyncCoordinator {
             if e.is_dir || !e.path.ends_with(".idx") {
                 continue;
             }
-            let wire = self.storage.read(&e.path).await?;
-            let plain = self.codec.decode(&e.path, &wire)?;
-            let idx: PackIndex = decode_pack_index(&plain)?;
+            let stem = e
+                .path
+                .rsplit('/')
+                .next()
+                .and_then(|n| n.strip_suffix(".idx"))
+                .unwrap_or("");
+            let idx: PackIndex = if let Some(cached) =
+                load_cached_pack_index(self.vault.vault_root(), stem)
+            {
+                cached
+            } else {
+                let wire = self.storage.read(&e.path).await?;
+                let plain = self.codec.decode(&e.path, &wire)?;
+                let decoded = decode_pack_index(&plain)?;
+                store_cached_pack_index(self.vault.vault_root(), &decoded.pack_hash, &plain);
+                decoded
+            };
             for item in idx.entries {
                 object_to_pack.insert(item.object_hash.clone(), (idx.pack_hash.clone(), item));
             }
         }
         Ok(object_to_pack)
-    }
-
-    fn is_ancestor_with_refs(
-        &self,
-        ancestor: &str,
-        descendant: &str,
-        remote_refs: &[RemoteBranchRef],
-    ) -> Result<bool, SyncError> {
-        if ancestor == descendant || self.vault.is_ancestor(ancestor, descendant)? {
-            return Ok(true);
-        }
-        // 当发送端中段 autosave 曾被剪枝时，借助 .ref 附带的 recent_ancestors 仍可精确识别祖先关系
-        Ok(remote_refs
-            .iter()
-            .any(|r| r.tip_snapshot_id == descendant && r.recent_ancestors.iter().any(|a| a == ancestor)))
-    }
-
-    fn compute_dag_relation(
-        &self,
-        local_tip: Option<&str>,
-        remote_refs: &[RemoteBranchRef],
-    ) -> Result<DagRelation, SyncError> {
-        let self_remote_ref = remote_refs
-            .iter()
-            .find(|r| r.device_id == self.device.device_id);
-        let other_device_refs: Vec<&RemoteBranchRef> = remote_refs
-            .iter()
-            .filter(|r| r.device_id != self.device.device_id)
-            .collect();
-
-        // 单机模式（远端无其他设备 ref）：本机只可能与自身旧 ref 构成 UpToDate / Behind / Ahead，绝不可自冲突
-        if other_device_refs.is_empty() {
-            return match (local_tip, self_remote_ref) {
-                (None, None) => Ok(DagRelation::UpToDate),
-                (None, Some(sr)) => Ok(DagRelation::Behind {
-                    target_tip: sr.tip_snapshot_id.clone(),
-                    from_device: sr.device_name.clone(),
-                }),
-                (Some(lt), Some(sr)) if sr.tip_snapshot_id == lt => Ok(DagRelation::UpToDate),
-                (Some(lt), Some(sr))
-                    if self.is_ancestor_with_refs(lt, &sr.tip_snapshot_id, remote_refs)? =>
-                {
-                    Ok(DagRelation::Behind {
-                        target_tip: sr.tip_snapshot_id.clone(),
-                        from_device: sr.device_name.clone(),
-                    })
-                }
-                (Some(lt), _) => {
-                    let remote_known: HashSet<String> = self_remote_ref
-                        .map(|r| r.tip_snapshot_id.clone())
-                        .into_iter()
-                        .collect();
-                    let missing = self.collect_unpushed_chain(lt, &remote_known)?;
-                    Ok(DagRelation::Ahead {
-                        missing_remote_snapshots: missing,
-                    })
-                }
-            };
-        }
-
-        // 多机模式：前沿比较只纳入本机 local_tip 与其他设备的 remote refs（剔除本机陈旧 ref 防止伪自冲突）
-        let mut all_tips: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        if let Some(lt) = local_tip {
-            if seen.insert(lt.to_string()) {
-                all_tips.push(lt.to_string());
-            }
-        }
-        for r in &other_device_refs {
-            if seen.insert(r.tip_snapshot_id.clone()) {
-                all_tips.push(r.tip_snapshot_id.clone());
-            }
-        }
-
-        if all_tips.is_empty() {
-            return Ok(DagRelation::UpToDate);
-        }
-
-        // 计算活跃前沿集合 Frontier：剔除任何是集合中其他节点严格祖先的旧指针
-        let mut frontier: Vec<String> = Vec::new();
-        for cand in &all_tips {
-            let mut is_strict_ancestor_of_other = false;
-            for other in &all_tips {
-                if cand != other && self.is_ancestor_with_refs(cand, other, remote_refs)? {
-                    is_strict_ancestor_of_other = true;
-                    break;
-                }
-            }
-            if !is_strict_ancestor_of_other {
-                frontier.push(cand.clone());
-            }
-        }
-
-        if frontier.len() == 1 {
-            let winner = &frontier[0];
-            if local_tip == Some(winner.as_str()) {
-                if self_remote_ref.map(|r| r.tip_snapshot_id == *winner).unwrap_or(false) {
-                    return Ok(DagRelation::UpToDate);
-                }
-                let remote_known: HashSet<String> = remote_refs
-                    .iter()
-                    .map(|r| r.tip_snapshot_id.clone())
-                    .collect();
-                let missing = self.collect_unpushed_chain(winner, &remote_known)?;
-                return Ok(DagRelation::Ahead {
-                    missing_remote_snapshots: missing,
-                });
-            }
-            let from_device = other_device_refs
-                .iter()
-                .find(|r| r.tip_snapshot_id == *winner)
-                .map(|r| r.device_name.clone())
-                .unwrap_or_else(|| "remote".to_string());
-            return Ok(DagRelation::Behind {
-                target_tip: winner.clone(),
-                from_device,
-            });
-        }
-
-        // |Frontier| >= 2 -> 真多机分叉冲突！
-        let local_id = local_tip
-            .map(ToString::to_string)
-            .unwrap_or_else(|| frontier[0].clone());
-        let remote_frontier_refs: Vec<RemoteBranchRef> = other_device_refs
-            .into_iter()
-            .filter(|r| frontier.contains(&r.tip_snapshot_id) && r.tip_snapshot_id != local_id)
-            .cloned()
-            .collect();
-        let common_ancestor = if let Some(first_remote) = remote_frontier_refs.first() {
-            self.vault
-                .find_common_ancestor(&local_id, &first_remote.tip_snapshot_id)?
-        } else {
-            None
-        };
-
-        Ok(DagRelation::Diverged {
-            local_tip: local_id,
-            remote_tips: remote_frontier_refs,
-            common_ancestor,
-        })
-    }
-
-    /// 收集从 `tip` 往上直到遇到已存在于 `stop_set` 的全部本地提交（优先走 SQLite 桥接后的父链）
-    pub(super) fn collect_unpushed_chain(
-        &self,
-        tip_id: &str,
-        stop_set: &HashSet<String>,
-    ) -> Result<Vec<String>, SyncError> {
-        let mut chain = Vec::new();
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::from([tip_id.to_string()]);
-        while let Some(curr) = queue.pop_front() {
-            if !visited.insert(curr.clone()) || stop_set.contains(&curr) {
-                continue;
-            }
-            let (p1, p2) = self.vault.get_snapshot_parents(&curr)?;
-            if let Some(p1) = p1 {
-                if !stop_set.contains(&p1) && self.vault.has_snapshot(&p1)? {
-                    queue.push_back(p1);
-                }
-            }
-            if let Some(p2) = p2 {
-                if !stop_set.contains(&p2) && self.vault.has_snapshot(&p2)? {
-                    queue.push_back(p2);
-                }
-            }
-            chain.push(curr);
-        }
-        chain.reverse();
-        Ok(chain)
     }
 }
