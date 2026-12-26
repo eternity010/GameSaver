@@ -74,13 +74,33 @@ export function isClearableTask(
   return task.status !== "running" && !isRecoverableTask(task);
 }
 
+function taskSortBucket(task: Pick<TaskProgressItem, "kind" | "status" | "stagingBytes">): number {
+  if (task.status === "running") return 0;
+  if (isRecoverableTask(task)) return 1;
+  return 2;
+}
+
+function compareTasksStable(a: TaskProgressItem, b: TaskProgressItem): number {
+  const bucketDiff = taskSortBucket(a) - taskSortBucket(b);
+  if (bucketDiff !== 0) return bucketDiff;
+  // 进行中任务严格按启动时间升序（先进先固定），彻底避免并发进度刷新导致卡片和顶栏进度条来回跳动
+  if (a.status === "running") {
+    const startDiff = a.startedAt - b.startedAt;
+    if (startDiff !== 0) return startDiff;
+    return a.transferId.localeCompare(b.transferId);
+  }
+  const updDiff = b.updatedAt - a.updatedAt;
+  if (updDiff !== 0) return updDiff;
+  return a.transferId.localeCompare(b.transferId);
+}
+
 function sortAndCapTasks(list: TaskProgressItem[]): TaskProgressItem[] {
-  const sorted = [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+  const sorted = [...list].sort(compareTasksStable);
   if (sorted.length <= MAX_TASKS) return sorted;
   const pinned = sorted.filter((t) => t.status === "running" || isRecoverableTask(t));
   const rest = sorted.filter((t) => !(t.status === "running" || isRecoverableTask(t)));
   const keepRest = Math.max(0, MAX_TASKS - pinned.length);
-  return [...pinned, ...rest.slice(0, keepRest)].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...pinned, ...rest.slice(0, keepRest)].sort(compareTasksStable);
 }
 
 function viewToTaskItem(v: BodyTransferRecordView): TaskProgressItem {

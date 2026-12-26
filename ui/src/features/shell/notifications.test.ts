@@ -746,4 +746,122 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     expect(wrapper.text()).toContain("追踪 3 个进程");
     wrapper.unmount();
   });
+
+  it("keeps concurrent running task order and TopBar progress stable across alternating ticks", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-26T11:36:00Z"));
+      const pinia = createPinia();
+      const wrapper = mount(App, {
+        attachTo: document.body,
+        global: { plugins: [pinia] },
+      });
+      await flushPromises();
+
+      // 先启动任务 A，再启动任务 B
+      mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+        transferId: "tx-a",
+        gameId: "coinpussy",
+        gameName: "CoinPussy",
+        direction: "push",
+        kind: "body_upload",
+        phase: "uploading",
+        stage: "正在分卷上传纯净本体 (61%)",
+        doneBytes: 260,
+        totalBytes: 800,
+        percent: 61,
+        status: "running",
+      });
+      vi.advanceTimersByTime(1000);
+      mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+        transferId: "tx-b",
+        gameId: "rpgm-mirai",
+        gameName: "傻乎乎主播蔚来！",
+        direction: "push",
+        kind: "body_upload",
+        phase: "uploading",
+        stage: "正在分卷上传纯净本体 (45%)",
+        doneBytes: 84,
+        totalBytes: 693,
+        percent: 45,
+        status: "running",
+      });
+      await flushPromises();
+
+      await wrapper.find('[data-testid="notification-center-btn"]').trigger("click");
+      await flushPromises();
+
+      const notifications = useNotificationsStore(pinia);
+      const topBtn = wrapper.find('[data-testid="notification-center-btn"]');
+      expect(notifications.tasks.map((t) => t.transferId)).toEqual(["tx-a", "tx-b"]);
+      expect(topBtn.text()).toContain("上传中 61%");
+      expect(topBtn.text()).toContain("+1");
+
+      // 任务 B 推送更新（updatedAt 晚于任务 A）：卡片顺序与顶栏主任务绝不可跳动互换
+      vi.advanceTimersByTime(500);
+      mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+        transferId: "tx-b",
+        gameId: "rpgm-mirai",
+        gameName: "傻乎乎主播蔚来！",
+        direction: "push",
+        kind: "body_upload",
+        phase: "uploading",
+        stage: "正在分卷上传纯净本体 (47%)",
+        doneBytes: 120,
+        totalBytes: 693,
+        percent: 47,
+        status: "running",
+      });
+      await flushPromises();
+
+      expect(notifications.tasks.map((t) => t.transferId)).toEqual(["tx-a", "tx-b"]);
+      const renderedCards = wrapper.findAll('[data-testid^="notif-task-tx-"]');
+      expect(renderedCards.map((c) => c.attributes("data-testid"))).toEqual([
+        "notif-task-tx-a",
+        "notif-task-tx-b",
+      ]);
+      expect(topBtn.text()).toContain("上传中 61%");
+
+      // 任务 A 推送更新后仍稳居首位
+      vi.advanceTimersByTime(500);
+      mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+        transferId: "tx-a",
+        gameId: "coinpussy",
+        gameName: "CoinPussy",
+        direction: "push",
+        kind: "body_upload",
+        phase: "uploading",
+        stage: "正在分卷上传纯净本体 (63%)",
+        doneBytes: 290,
+        totalBytes: 800,
+        percent: 63,
+        status: "running",
+      });
+      await flushPromises();
+      expect(notifications.tasks.map((t) => t.transferId)).toEqual(["tx-a", "tx-b"]);
+      expect(topBtn.text()).toContain("上传中 63%");
+
+      // 任务 A 完成后自动落到进行中的任务 B 下方，顶栏平滑切到任务 B
+      vi.advanceTimersByTime(500);
+      mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+        transferId: "tx-a",
+        gameId: "coinpussy",
+        gameName: "CoinPussy",
+        direction: "push",
+        kind: "body_upload",
+        phase: "done",
+        stage: "纯净本体上传完成",
+        doneBytes: 800,
+        totalBytes: 800,
+        percent: 100,
+        status: "done",
+      });
+      await flushPromises();
+      expect(notifications.tasks.map((t) => t.transferId)).toEqual(["tx-b", "tx-a"]);
+      expect(topBtn.text()).toContain("上传中 47%");
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
