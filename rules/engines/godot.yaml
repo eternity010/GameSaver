@@ -12,6 +12,8 @@ extractors:
     source_glob: "project.godot"
     name_var: app_name
     custom_dir_var: custom_user_dir
+  - type: pe_version_info
+    product_var: app_name
 candidate_scopes:
   - kind: file
     id: godot-custom-dir
@@ -20,6 +22,8 @@ candidate_scopes:
     exclude:
       - "**/logs/**"
       - "**/shader_cache/**"
+      - "**/vulkan/**"
+      - "**/*.cache"
       - "**/*.log"
       - "**/gamelog*.txt"
       - "**/log.txt"
@@ -33,6 +37,8 @@ candidate_scopes:
     exclude:
       - "**/logs/**"
       - "**/shader_cache/**"
+      - "**/vulkan/**"
+      - "**/*.cache"
       - "**/*.log"
       - "**/gamelog*.txt"
       - "**/log.txt"

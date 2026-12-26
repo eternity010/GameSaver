@@ -195,9 +195,10 @@ fn probe_unity_identity(install_root: &Path) -> Option<GameIdentityFingerprint> 
         .flatten()
         .find(|e| {
             e.file_type().is_file()
-                && e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("globalgamemanagers"))
+                && e.file_name().to_str().is_some_and(|n| {
+                    n.eq_ignore_ascii_case("globalgamemanagers")
+                        || n.eq_ignore_ascii_case("maindata")
+                })
                 && e.path()
                     .parent()
                     .and_then(|p| p.file_name())

@@ -584,3 +584,115 @@ fn l1_nested_rune_steam_emu_prefers_populated_save_over_stub_and_log_only_unity(
         ScopeRule::File(f) if f.root.contains("RUNE")
     )));
 }
+
+#[test]
+fn l1_unity4_maindata_and_godot_vulkan_cache_exclusions_work_accurately() {
+    use gamesaver_rule_engine::{
+        derive_game_identity, CompiledFileScopeMatcher, IdentityBasis, IdentityProbeInput,
+        ScopePathMatch,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let engine = RecognitionEngine::with_defaults(resolver).unwrap();
+
+    // 1. Unity 4.x / 5.0 游戏仅含 *_Data/mainData（无 globalgamemanagers / UnityPlayer.dll）
+    let u4_dir = tmp.path().join("Games/Tobihime");
+    fs::create_dir_all(u4_dir.join("tobihime_Data")).unwrap();
+    fs::write(u4_dir.join("tobihime.exe"), vec![0u8; 4096]).unwrap();
+    let mut main_data = vec![0u8; 128];
+    let company = b"DefaultCompany";
+    let product = b"tobihime";
+    main_data.extend_from_slice(&(company.len() as u32).to_le_bytes());
+    main_data.extend_from_slice(company);
+    main_data.extend_from_slice(&[0u8; 2]); // 14 -> 16 对齐
+    main_data.extend_from_slice(&(product.len() as u32).to_le_bytes());
+    main_data.extend_from_slice(product);
+    main_data.extend_from_slice(&[0u8; 16]);
+    fs::write(u4_dir.join("tobihime_Data/mainData"), &main_data).unwrap();
+
+    let u4_save = tmp.path().join("AppData/LocalLow/DefaultCompany/tobihime");
+    fs::create_dir_all(&u4_save).unwrap();
+    fs::write(u4_save.join("tobisave.sav"), b"save-data").unwrap();
+
+    let fp = derive_game_identity(&IdentityProbeInput {
+        install_root: &u4_dir,
+        executable_rel: std::path::Path::new("tobihime.exe"),
+        display_name: "tobihime",
+        platform_source: PlatformSource::Local,
+        platform_app_id: None,
+        pe_metadata: None,
+    });
+    assert_eq!(fp.basis, IdentityBasis::UnityProduct);
+    assert!(fp.game_id.starts_with("tobihime-"));
+
+    let u4_out = engine
+        .probe(&GameProbeInput {
+            game_id: fp.game_id,
+            install_root: u4_dir,
+            executable_rel: "tobihime.exe".into(),
+            display_name: Some("tobihime".into()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert_eq!(u4_out.tier, RecognitionTier::L1EnginePlugin);
+    assert!(u4_out.direct_activate);
+    assert!(u4_out.rule.unwrap().scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winLocalAppDataLow>/DefaultCompany/tobihime"
+    )));
+
+    // 2. Godot 4 规则自动排除 vulkan/ 管线缓存与 shader_cache/，同时保留 savedata.tres / dialogic/saves/
+    let gd_dir = tmp.path().join("Games/CaptiveLili");
+    fs::create_dir_all(&gd_dir).unwrap();
+    fs::write(gd_dir.join("Captive_Lili.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(gd_dir.join("Captive_Lili.pck"), b"GDPC").unwrap();
+    fs::write(
+        gd_dir.join("project.godot"),
+        "[application]\nconfig/name=\"Captive Lili\"\n",
+    )
+    .unwrap();
+    let gd_save = tmp.path().join("AppData/Roaming/Godot/app_userdata/Captive Lili");
+    fs::create_dir_all(gd_save.join("vulkan")).unwrap();
+    fs::create_dir_all(gd_save.join("shader_cache/Blit")).unwrap();
+    fs::create_dir_all(gd_save.join("dialogic/saves")).unwrap();
+    fs::write(gd_save.join("savedata.tres"), b"[gd_resource]").unwrap();
+    fs::write(gd_save.join("dialogic/saves/global_info.txt"), b"ok").unwrap();
+    fs::write(gd_save.join("vulkan/pipelines.nvidia.cache"), b"cache").unwrap();
+    fs::write(gd_save.join("shader_cache/Blit/abc.vulkan.cache"), b"cache").unwrap();
+
+    let gd_out = engine
+        .probe(&GameProbeInput {
+            game_id: "captive-lili".into(),
+            install_root: gd_dir,
+            executable_rel: "Captive_Lili.exe".into(),
+            display_name: Some("Captive Lili".into()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert_eq!(gd_out.tier, RecognitionTier::L1EnginePlugin);
+    let gd_rule = gd_out.rule.unwrap();
+    let ScopeRule::File(gd_file_scope) = &gd_rule.scopes[0] else {
+        panic!("expected godot file scope");
+    };
+    assert_eq!(gd_file_scope.root, "<winAppData>/Godot/app_userdata/Captive Lili");
+    let matcher = CompiledFileScopeMatcher::new(gd_save.clone(), gd_file_scope);
+    assert_eq!(
+        matcher.classify_abs_path(&gd_save.join("savedata.tres")),
+        ScopePathMatch::Included
+    );
+    assert_eq!(
+        matcher.classify_abs_path(&gd_save.join("dialogic/saves/global_info.txt")),
+        ScopePathMatch::Included
+    );
+    assert_eq!(
+        matcher.classify_abs_path(&gd_save.join("vulkan/pipelines.nvidia.cache")),
+        ScopePathMatch::Excluded
+    );
+    assert_eq!(
+        matcher.classify_abs_path(&gd_save.join("shader_cache/Blit/abc.vulkan.cache")),
+        ScopePathMatch::Excluded
+    );
+}

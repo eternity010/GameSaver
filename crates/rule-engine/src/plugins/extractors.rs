@@ -1,5 +1,6 @@
 use super::ExtractorSpec;
 use crate::discovery::extract_pe_version_info;
+use crate::identity::is_generic_engine_product;
 use globset::Glob;
 use regex::Regex;
 use std::collections::HashMap;
@@ -133,25 +134,6 @@ pub(super) fn run_extractors(
                         }
                     }
                 }
-                // 若二进制未提取到，尝试 PE VersionInfo 兜底
-                if !vars.contains_key(company_var) || !vars.contains_key(product_var) {
-                    if let Some(pe) = extract_pe_version_info(exe_abs) {
-                        if let Some(c) = pe
-                            .company_name
-                            .map(|s| sanitize_extracted_segment(&s))
-                            .filter(|s| !s.is_empty())
-                        {
-                            vars.entry(company_var.clone()).or_insert(c);
-                        }
-                        if let Some(p) = pe
-                            .product_name
-                            .map(|s| sanitize_extracted_segment(&s))
-                            .filter(|s| !s.is_empty())
-                        {
-                            vars.entry(product_var.clone()).or_insert(p);
-                        }
-                    }
-                }
             }
             ExtractorSpec::GodotProjectConfig {
                 source_glob,
@@ -203,7 +185,7 @@ pub(super) fn run_extractors(
                     }
                     if let (Some(var), Some(val)) = (product_var, pe.product_name) {
                         let clean = sanitize_extracted_segment(&val);
-                        if !clean.is_empty() {
+                        if !clean.is_empty() && !is_generic_engine_product(&clean) {
                             vars.entry(var.clone()).or_insert(clean);
                         }
                     }

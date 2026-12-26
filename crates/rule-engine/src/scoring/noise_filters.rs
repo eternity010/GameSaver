@@ -2,6 +2,8 @@ use std::path::Path;
 
 pub(super) const NOISE_DIR_SEGMENTS: &[&str] = &[
     "shadercache",
+    "shader_cache",
+    "vulkan",
     "gpucache",
     "code cache",
     "dawncache",
