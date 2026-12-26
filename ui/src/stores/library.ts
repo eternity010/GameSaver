@@ -56,7 +56,7 @@ export const useLibraryStore = defineStore("library", () => {
   const activeView = ref<MainNavView>("library");
   const selectedGameId = ref<string | null>(null);
   const searchQuery = ref("");
-  const filter = ref<LibraryFilter>("all");
+  const filter = ref<LibraryFilter>("playable");
   const sortBy = ref<LibrarySort>(loadOverviewSort());
   const favoriteGameIds = ref<string[]>(loadFavoriteIds());
   const collapsedSections = ref<RailSectionKey[]>(loadCollapsedSections());
@@ -205,7 +205,10 @@ export const useLibraryStore = defineStore("library", () => {
     return sections;
   });
 
-  // 总览封面墙专用排序（与侧栏解耦）：收藏始终置顶，随后按用户持久化选择的维度排序
+  // 总览封面墙专用排序（与侧栏解耦）：
+  // 1. 「未安装」云端归档游戏默认沉底（所有排序模式下均排在已安装游戏之后）
+  // 2. 收藏 ⭐ 在各自区域内置顶
+  // 3. 随后按用户持久化选择的维度排序
   const filteredGames = computed(() => {
     const scoped = searchMatchedGames.value.filter((g) => {
       if (filter.value === "playable") return isPlayable(g);
@@ -214,6 +217,8 @@ export const useLibraryStore = defineStore("library", () => {
       return true;
     });
     return [...scoped].sort((a, b) => {
+      const uninstalledDiff = (isUninstalled(a) ? 1 : 0) - (isUninstalled(b) ? 1 : 0);
+      if (uninstalledDiff !== 0) return uninstalledDiff;
       const favDiff = (isFavorite(a.gameId) ? 0 : 1) - (isFavorite(b.gameId) ? 0 : 1);
       if (favDiff !== 0) return favDiff;
       if (sortBy.value === "name") {
@@ -223,7 +228,7 @@ export const useLibraryStore = defineStore("library", () => {
         return addedTimestamp(b) - addedTimestamp(a) || compareGameNames(a, b);
       }
       if (sortBy.value === "playable") {
-        const rank = (g: GameListItem) => (isPlayable(g) ? 0 : isUninstalled(g) ? 1 : 2);
+        const rank = (g: GameListItem) => (isPlayable(g) ? 0 : needsAttention(g) ? 1 : 2);
         return rank(a) - rank(b) || compareGameNames(a, b);
       }
       // activity：按真实快照/游玩活跃时间倒序，绝不因改名或重装乱跳
@@ -462,6 +467,7 @@ export const useLibraryStore = defineStore("library", () => {
     armedCapture,
     pendingCapturedCover,
     isCloudUninstalled,
+    isUninstalled,
     playableCount,
     uninstalledCount,
     attentionCount,

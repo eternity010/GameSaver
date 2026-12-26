@@ -388,10 +388,33 @@ describe("Steam-Like Unified Game Library, In-Place Install & Cloud Version Life
     expect(library.uninstalledCount).toBe(2);
     expect(library.attentionCount).toBe(1);
 
-    // 验证总览页排序切换（按名称 A-Z）且持久化，侧栏保持独立分组与稳定 A-Z 不乱跳
+    // 1. 进入平台默认位于「可启动」分类，仅展示可启动游戏
+    expect(library.filter).toBe("playable");
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["ready_game"]);
+    expect(wrapper.find('[data-testid="overview-uninstalled-section"]').exists()).toBe(false);
+
+    // 2. 点击「游戏库总览」切换到全部视图：即使未安装游戏活跃时间更新，也默认沉底并独立分组展示
+    await wrapper.find('[data-testid="rail-overview-all-btn"]').trigger("click");
+    await flushPromises();
+    expect(library.filter).toBe("all");
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual([
+      "missing_steam",
+      "ready_game",
+      "cloud_steam_uninstalled",
+      "archived_rpg",
+    ]);
+    expect(wrapper.find('[data-testid="overview-installed-grid"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="overview-uninstalled-section"]').exists()).toBe(true);
+
+    // 3. 切换总览页排序（按名称 A-Z）且持久化：已安装游戏 A-Z 排在前，未安装游戏仍沉底且内部 A-Z 排序
     await wrapper.find('[data-testid="overview-sort-select"]').setValue("name");
     await flushPromises();
-    expect(library.filteredGames[0].gameId).toBe("archived_rpg");
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual([
+      "missing_steam",
+      "ready_game",
+      "archived_rpg",
+      "cloud_steam_uninstalled",
+    ]);
     expect(localStorage.getItem("gamesaver.v2.overviewSort")).toBe("name");
 
     // 侧栏「全部」视图下自动分成 待处理 / 可启动 / 未安装 三个独立可折叠分组
@@ -442,6 +465,38 @@ describe("Steam-Like Unified Game Library, In-Place Install & Cloud Version Life
       (wrapper.find('[data-testid="manual-snapshot-btn"]').element as HTMLButtonElement).disabled,
     ).toBe(true);
     wrapper.unmount();
+
+    // 进入空「可启动」状态（新机仅同步了云端未安装游戏时）提供清晰引导与一键跳转
+    const emptyPinia = createPinia();
+    mockCtrl.handlers.library_list_games = () => [
+      {
+        gameId: "cloud_only_rpg",
+        displayName: "Cloud Only RPG",
+        installRoot: "",
+        executableRel: "Game.exe",
+        platformSource: "managed_body",
+        platformAppId: null,
+        activeBranch: "main",
+        headSnapshotId: "snap-cloud-1",
+        hasActiveRule: true,
+        localBodyPresent: false,
+        pendingSuggestionCount: 0,
+        hasConflictBranch: false,
+        updatedAt: 1735004000,
+      },
+    ];
+    const emptyWrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [emptyPinia] },
+    });
+    await flushPromises();
+    expect(useLibraryStore(emptyPinia).filter).toBe("playable");
+    expect(emptyWrapper.find('[data-testid="overview-empty-filter"]').exists()).toBe(true);
+    await emptyWrapper.find('[data-testid="overview-jump-uninstalled-btn"]').trigger("click");
+    await flushPromises();
+    expect(useLibraryStore(emptyPinia).filter).toBe("uninstalled");
+    expect(emptyWrapper.find('[data-testid="overview-card-cloud_only_rpg"]').exists()).toBe(true);
+    emptyWrapper.unmount();
   });
 
   it("refreshes both library list and active workbench immediately when retrying body install from notification center", async () => {
@@ -537,7 +592,9 @@ describe("Steam-Like Unified Game Library, In-Place Install & Cloud Version Life
     });
     await flushPromises();
 
-    useLibraryStore(pinia).selectGame("indie_mystery");
+    const library = useLibraryStore(pinia);
+    library.filter = "all";
+    library.selectGame("indie_mystery");
     await flushPromises();
     expect(wrapper.find('[data-testid="rail-uninstalled-tag-indie_mystery"]').exists()).toBe(true);
 

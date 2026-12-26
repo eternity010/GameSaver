@@ -73,6 +73,7 @@ function openAllOverview() {
       <div class="flex items-center gap-1">
         <button
           type="button"
+          data-testid="rail-overview-all-btn"
           class="flex min-w-0 flex-1 items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition cursor-pointer"
           :class="
             library.activeView === 'library' && !library.selectedGameId && library.filter === 'all'
