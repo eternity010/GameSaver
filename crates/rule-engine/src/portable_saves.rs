@@ -34,6 +34,9 @@ const SECONDARY_RELATIVE_SAVE_DIRS: &[&str] = &[
     "profile",
 ];
 
+/// Unity `*_Data/StreamingAssets/<dir>` 下允许按强存档特征探测的通用数据子目录（须严格无媒体/资源文件）
+const STREAMING_ASSETS_SECONDARY_DIRS: &[&str] = &["xml", "json", "data", "userdata", "user_data"];
+
 /// 明确属于游戏存档而非资源/日志的扩展名（用于根级文件与次级目录精准判定）
 const UNAMBIGUOUS_SAVE_EXTS: &[&str] = &[
     "sav", "save", "savedata", "rpgsave", "rmmzsave", "es3", "nson", "sl2", "ksd", "kdt", "gsv",
@@ -44,6 +47,13 @@ const UNAMBIGUOUS_SAVE_EXTS: &[&str] = &[
 const POISON_BINARY_EXTS: &[&str] = &[
     "exe", "dll", "so", "dylib", "pak", "pck", "xp3", "unity3d", "assets", "ress", "resource",
     "bundle", "asar", "msi",
+];
+
+/// 静态媒体/引擎资产扩展名：用于阻止 `StreamingAssets/<data|xml|json>` 下的游戏资源目录被误判为存档目录
+const MEDIA_OR_ASSET_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "tga", "dds", "gif", "ogg", "wav", "mp3", "flac", "m4a",
+    "bank", "mp4", "webm", "avi", "mov", "mkv", "ttf", "otf", "woff", "woff2", "ab", "hash", "fbx",
+    "obj", "prefab", "mat", "shader", "lua", "cs",
 ];
 
 const NOISE_EXTS: &[&str] = &["log", "tmp", "temp", "dmp", "mdmp", "lock", "lck", "etl"];
@@ -98,7 +108,7 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
         };
     }
 
-    let mut try_add_dir = |rel_slash: String, require_strong_save: bool| {
+    let mut try_add_dir = |rel_slash: String, require_strong_save: bool, forbid_media_assets: bool| {
         let tpl = format!("<gameRoot>/{rel_slash}");
         let key = tpl.to_ascii_lowercase();
         if seen_roots.contains(&key) {
@@ -109,6 +119,9 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
             return;
         };
         if stats.has_poison_binary || stats.non_noise_files == 0 {
+            return;
+        }
+        if forbid_media_assets && stats.has_media_or_asset {
             return;
         }
         if require_strong_save && !stats.has_strong_save_file {
@@ -165,17 +178,17 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
 
         // 1. 顶层高确定性相对存档目录
         if PRIMARY_RELATIVE_SAVE_DIRS.contains(&lower.as_str()) {
-            try_add_dir(dir_name.clone(), false);
+            try_add_dir(dir_name.clone(), false, false);
             continue;
         }
 
         // 2. 顶层次级目录（如 Prison/system/save.dat），必须含强存档特征文件
         if SECONDARY_RELATIVE_SAVE_DIRS.contains(&lower.as_str()) {
-            try_add_dir(dir_name.clone(), true);
+            try_add_dir(dir_name.clone(), true, false);
             continue;
         }
 
-        // 3. Unity `*_Data/<SaveDir>`
+        // 3. Unity `*_Data/<SaveDir>` 与 `*_Data/StreamingAssets/<SaveDir|XML>`
         if lower.ends_with("_data") {
             if let Ok(sub_entries) = fs::read_dir(install_root.join(dir_name)) {
                 let mut subs: Vec<String> = sub_entries
@@ -187,7 +200,36 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
                 for sub in subs {
                     let sub_lower = sub.to_ascii_lowercase();
                     if PRIMARY_RELATIVE_SAVE_DIRS.contains(&sub_lower.as_str()) {
-                        try_add_dir(format!("{dir_name}/{sub}"), false);
+                        try_add_dir(format!("{dir_name}/{sub}"), false, false);
+                    } else if sub_lower == "streamingassets" {
+                        if let Ok(sa_entries) =
+                            fs::read_dir(install_root.join(dir_name).join(&sub))
+                        {
+                            let mut sa_subs: Vec<String> = sa_entries
+                                .flatten()
+                                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                                .map(|e| e.file_name().to_string_lossy().into_owned())
+                                .collect();
+                            sa_subs.sort_by_key(|a| a.to_ascii_lowercase());
+                            for sa_sub in sa_subs {
+                                let sa_lower = sa_sub.to_ascii_lowercase();
+                                if PRIMARY_RELATIVE_SAVE_DIRS.contains(&sa_lower.as_str()) {
+                                    try_add_dir(
+                                        format!("{dir_name}/{sub}/{sa_sub}"),
+                                        false,
+                                        false,
+                                    );
+                                } else if STREAMING_ASSETS_SECONDARY_DIRS
+                                    .contains(&sa_lower.as_str())
+                                {
+                                    try_add_dir(
+                                        format!("{dir_name}/{sub}/{sa_sub}"),
+                                        true,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -196,16 +238,16 @@ pub fn discover_portable_relative_scopes(install_root: &Path) -> PortableRelativ
 
         // 4. 常见引擎嵌套相对存档路径
         if lower == "www" {
-            try_add_dir(format!("{dir_name}/save"), false);
-            try_add_dir(format!("{dir_name}/saves"), false);
+            try_add_dir(format!("{dir_name}/save"), false, false);
+            try_add_dir(format!("{dir_name}/saves"), false, false);
         } else if lower == "game" {
-            try_add_dir(format!("{dir_name}/saves"), false);
-            try_add_dir(format!("{dir_name}/save"), false);
+            try_add_dir(format!("{dir_name}/saves"), false, false);
+            try_add_dir(format!("{dir_name}/save"), false, false);
         } else if lower == "saved" {
-            try_add_dir(format!("{dir_name}/SaveGames"), false);
+            try_add_dir(format!("{dir_name}/SaveGames"), false, false);
         } else if install_root.join(dir_name).join("Saved").join("SaveGames").is_dir() {
             // Unreal Engine 便携模式：<gameRoot>/<ProjectDir>/Saved/SaveGames
-            try_add_dir(format!("{dir_name}/Saved/SaveGames"), false);
+            try_add_dir(format!("{dir_name}/Saved/SaveGames"), false, false);
         }
     }
 
@@ -285,6 +327,7 @@ struct DirInspectStats {
     non_noise_files: usize,
     has_strong_save_file: bool,
     has_poison_binary: bool,
+    has_media_or_asset: bool,
 }
 
 fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
@@ -294,6 +337,7 @@ fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
     let mut non_noise_files = 0usize;
     let mut has_strong_save_file = false;
     let mut has_poison_binary = false;
+    let mut has_media_or_asset = false;
     let mut visited = 0usize;
 
     for entry in WalkDir::new(dir)
@@ -325,6 +369,9 @@ fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
             has_poison_binary = true;
             break;
         }
+        if MEDIA_OR_ASSET_EXTS.contains(&ext.as_str()) {
+            has_media_or_asset = true;
+        }
         if NOISE_EXTS.contains(&ext.as_str()) {
             continue;
         }
@@ -337,6 +384,8 @@ fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
                     || stem.contains("system")
                     || stem.contains("profile")
                     || stem.contains("user")))
+            || (ext == "xml"
+                && (stem.contains("save") || stem.contains("slot") || stem.contains("profile")))
         {
             has_strong_save_file = true;
         }
@@ -346,5 +395,6 @@ fn inspect_candidate_dir(dir: &Path) -> Option<DirInspectStats> {
         non_noise_files,
         has_strong_save_file,
         has_poison_binary,
+        has_media_or_asset,
     })
 }

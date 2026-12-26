@@ -696,3 +696,67 @@ fn l1_unity4_maindata_and_godot_vulkan_cache_exclusions_work_accurately() {
         ScopePathMatch::Excluded
     );
 }
+
+#[test]
+fn l1_unity_streaming_assets_xml_save_dir_detected_without_false_positives() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let engine = RecognitionEngine::with_defaults(resolver).unwrap();
+
+    // 1. Unity 游戏把 XML 存档直接写在 `*_Data/StreamingAssets/XML/SaveData00.xml`（如 Black Market）
+    let bm_dir = tmp.path().join("Games/BlackMarket");
+    let bm_xml = bm_dir.join("Black Market_Data/StreamingAssets/XML");
+    let bm_aa = bm_dir.join("Black Market_Data/StreamingAssets/aa");
+    let bm_data_assets = bm_dir.join("Black Market_Data/StreamingAssets/data");
+    let bm_static_xml = bm_dir.join("Black Market_Data/StreamingAssets/json");
+    fs::create_dir_all(&bm_xml).unwrap();
+    fs::create_dir_all(&bm_aa).unwrap();
+    fs::create_dir_all(&bm_data_assets).unwrap();
+    fs::create_dir_all(&bm_static_xml).unwrap();
+
+    fs::write(bm_dir.join("Black Market.exe"), b"MZ").unwrap();
+    fs::write(
+        bm_dir.join("Black Market_Data/app.info"),
+        "EmadePlus\nBlack Market\n",
+    )
+    .unwrap();
+    fs::write(bm_xml.join("SaveData00.xml"), b"<SaveDataBase/>").unwrap();
+    fs::write(bm_xml.join("SaveSettings.xml"), b"<SettingsDatabase/>").unwrap();
+    // 静态资产/Addressables/非存档 JSON 绝不能被误判
+    fs::write(bm_aa.join("settings.json"), b"{}").unwrap();
+    fs::write(bm_aa.join("catalog.hash"), b"abc").unwrap();
+    fs::write(bm_data_assets.join("SaveTemplate.json"), b"{}").unwrap();
+    fs::write(bm_data_assets.join("bg.png"), b"PNG").unwrap();
+    fs::write(bm_static_xml.join("dialogue.json"), b"{}").unwrap();
+
+    let out = engine
+        .probe(&GameProbeInput {
+            game_id: "black-market".into(),
+            install_root: bm_dir,
+            executable_rel: "Black Market.exe".into(),
+            display_name: Some("Black Market".into()),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+    assert_eq!(out.tier, RecognitionTier::L1EnginePlugin);
+    let rule = out.rule.unwrap();
+    let file_roots: Vec<&str> = rule
+        .scopes
+        .iter()
+        .filter_map(|s| match s {
+            ScopeRule::File(f) => Some(f.root.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        file_roots.contains(&"<gameRoot>/Black Market_Data/StreamingAssets/XML"),
+        "expected StreamingAssets/XML to be detected, got: {file_roots:?}"
+    );
+    assert!(
+        !file_roots
+            .iter()
+            .any(|r| r.contains("/aa") || r.contains("/data") || r.contains("/json")),
+        "must not false-positive on Addressables or media/non-save dirs: {file_roots:?}"
+    );
+}
