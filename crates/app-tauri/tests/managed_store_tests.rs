@@ -862,3 +862,120 @@ async fn reinstalling_pure_body_preserves_gameroot_saves_and_blocks_traversal_an
         b"DO-NOT-DELETE"
     );
 }
+
+#[tokio::test]
+async fn body_store_disk_cache_hydrates_offline_and_batch_cover_pull_uses_single_list() {
+    use bytes::Bytes;
+    use gamesaver_app_lib::commands::{
+        get_cached_store_catalog_inner, get_cover_inner, pull_missing_remote_covers_batch,
+    };
+    use gamesaver_sync_engine::{FaultInjectableMemoryStorage, RemoteStorage};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let shared_cloud = tmp.path().join("SharedCloudCacheTest");
+    fs::create_dir_all(&shared_cloud).unwrap();
+
+    let state_a = DesktopAppState::initialize(tmp.path().join("state-a")).unwrap();
+    let game_dir = tmp.path().join("Games/CacheGame");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ-cache").unwrap();
+    state_a
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "cache-game".into(),
+            display_name: "Cache Game".into(),
+            install_root: game_dir,
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::Local,
+            platform_app_id: None,
+        })
+        .unwrap();
+
+    let remote_cfg = StoredRemoteConfig::OpenDal(OpenDalDriverConfig::Fs {
+        root: shared_cloud.to_string_lossy().into_owned(),
+    });
+    let bind_remote = |st: &DesktopAppState| {
+        st.vault
+            .upsert_sync_remote(&SyncRemoteRecord {
+                remote_id: "cloud-cache".into(),
+                name: "Cache Remote".into(),
+                driver: "fs".into(),
+                config_encrypted: st.seal_remote_config(&remote_cfg).unwrap(),
+                e2e_enabled: false,
+                enabled: true,
+            })
+            .unwrap();
+    };
+    bind_remote(&state_a);
+    let manifest = package_game_inner(&state_a, "cloud-cache", "cache-game")
+        .await
+        .unwrap();
+
+    // 机器 B：首次拉取前本地磁盘缓存为空；首次拉取后缓存自动落盘，即使删除远端也能 0 网络瞬时回填
+    let state_b = DesktopAppState::initialize(tmp.path().join("state-b")).unwrap();
+    bind_remote(&state_b);
+    assert!(get_cached_store_catalog_inner(&state_b, "cloud-cache").is_empty());
+
+    let fresh = list_store_catalog_inner(&state_b, "cloud-cache")
+        .await
+        .unwrap();
+    assert_eq!(fresh.len(), 1);
+
+    // 删掉远端连接配置验证缓存读取完全离线零网络
+    state_b.vault.delete_sync_remote("cloud-cache").unwrap();
+    let cached = get_cached_store_catalog_inner(&state_b, "cloud-cache");
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].game_id, "cache-game");
+    assert_eq!(cached[0].latest_version_id, manifest.version_id);
+
+    // 验证删除远端版本同时更新本地缓存
+    bind_remote(&state_b);
+    delete_remote_version_inner(&state_b, "cloud-cache", "cache-game", &manifest.version_id)
+        .await
+        .unwrap();
+    assert!(get_cached_store_catalog_inner(&state_b, "cloud-cache").is_empty());
+
+    // 验证批量封面拉取仅发起 1 次 list("gamesaver-v2/covers")、0 次 head()，且二次调用 0 网络开销
+    let fault_storage = Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R',
+    ];
+    let jpg_bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    fault_storage
+        .write("gamesaver-v2/covers/g1.png", Bytes::from_static(png_bytes))
+        .await
+        .unwrap();
+    fault_storage
+        .write("gamesaver-v2/covers/g2.jpg", Bytes::from_static(jpg_bytes))
+        .await
+        .unwrap();
+
+    let pulled = pull_missing_remote_covers_batch(
+        None,
+        &state_b,
+        fault_storage.clone(),
+        vec!["g1".into(), "g2".into(), "g3".into()],
+    )
+    .await;
+    assert_eq!(pulled, 2);
+    assert_eq!(fault_storage.list_count(), 1, "批量拉取应仅 list 一次 covers 目录");
+    assert_eq!(fault_storage.head_count(), 0, "批量拉取不应发起任何串行 head() 探测");
+    assert_eq!(fault_storage.full_read_count(), 2, "仅下载实际存在的 2 张封面");
+    assert!(get_cover_inner(&state_b, "g1").unwrap().is_some());
+    assert!(get_cover_inner(&state_b, "g2").unwrap().is_some());
+    assert!(get_cover_inner(&state_b, "g3").ok().flatten().is_none());
+
+    // 对已落盘封面再次调用：0 次 list、0 次 read
+    let pulled_again = pull_missing_remote_covers_batch(
+        None,
+        &state_b,
+        fault_storage.clone(),
+        vec!["g1".into(), "g2".into()],
+    )
+    .await;
+    assert_eq!(pulled_again, 0);
+    assert_eq!(fault_storage.list_count(), 1);
+    assert_eq!(fault_storage.full_read_count(), 2);
+}

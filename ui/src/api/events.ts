@@ -1,5 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DaemonStatusView } from "./types";
+import type { CoverAssetView, DaemonStatusView } from "./types";
 
 export const APP_EVENTS = {
   DAEMON_STATUS_CHANGED: "daemon://status-changed",
@@ -13,6 +13,7 @@ export const APP_EVENTS = {
   SYNC_COMPLETED: "sync://completed",
   COVER_CAPTURE_READY: "cover://capture-ready",
   COVER_CAPTURE_FAILED: "cover://capture-failed",
+  COVER_UPDATED: "cover://updated",
 } as const;
 
 export interface AppEventPayloads {
@@ -100,6 +101,10 @@ export interface AppEventPayloads {
     gameId: string;
     message: string;
     stillArmed?: boolean;
+  };
+  "cover://updated": {
+    gameId: string;
+    cover: CoverAssetView;
   };
 }
 

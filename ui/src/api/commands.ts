@@ -239,8 +239,10 @@ export const bodyExtPackageGame = (remoteId: string, gameId: string) =>
   invoke<RemoteBodyManifest>("body_ext_package_game", { remoteId, gameId });
 export const bodyExtListRemote = (remoteId: string, gameId: string) =>
   invoke<RemoteBodyManifest[]>("body_ext_list_remote", { remoteId, gameId });
-export const bodyExtListStore = (remoteId: string) =>
-  invoke<StoreBodyCardView[]>("body_ext_list_store", { remoteId });
+export const bodyExtGetCachedStore = (remoteId: string) =>
+  invoke<StoreBodyCardView[]>("body_ext_get_cached_store", { remoteId });
+export const bodyExtListStore = (remoteId: string, forceRefresh = false) =>
+  invoke<StoreBodyCardView[]>("body_ext_list_store", { remoteId, forceRefresh });
 export const bodyExtDeleteVersion = (remoteId: string, gameId: string, versionId: string) =>
   invoke<void>("body_ext_delete_version", { remoteId, gameId, versionId });
 export const bodyExtInstall = (

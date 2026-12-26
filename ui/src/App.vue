@@ -14,6 +14,7 @@ import TopBar from "./features/shell/TopBar.vue";
 import SyncCenterPage from "./features/sync/SyncCenterPage.vue";
 import CoverPickerDialog from "./features/workbench/CoverPickerDialog.vue";
 import GameWorkbench from "./features/workbench/GameWorkbench.vue";
+import { useBodyStore } from "./stores/bodyStore";
 import { useLibraryStore } from "./stores/library";
 import { useNotificationsStore } from "./stores/notifications";
 import { useSessionStore } from "./stores/session";
@@ -22,6 +23,7 @@ import { useSyncStore } from "./stores/sync";
 import { useToastStore } from "./stores/toast";
 import { useVaultStore } from "./stores/vault";
 
+const bodyStore = useBodyStore();
 const library = useLibraryStore();
 const notifications = useNotificationsStore();
 const session = useSessionStore();
@@ -106,6 +108,10 @@ onMounted(async () => {
     await onAppEvent(APP_EVENTS.COVER_CAPTURE_FAILED, (p) => {
       library.handleCoverCaptureFailed(p);
       toast.push(p.message, "warn", 5000);
+    }),
+    await onAppEvent(APP_EVENTS.COVER_UPDATED, (p) => {
+      bodyStore.applyCoverUpdated(p.gameId, p.cover);
+      library.setCachedCover(p.gameId, p.cover);
     }),
   );
 });

@@ -385,4 +385,94 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     expect(wrapper.find('[data-testid="banner-path-missing"]').exists()).toBe(true);
     wrapper.unmount();
   });
+
+  it("hydrates cached cards immediately via SWR, applies live cover://updated events, and paginates > 12 items", async () => {
+    const makeCard = (idx: number) => ({
+      gameId: `cloud-game-${String(idx).padStart(2, "0")}`,
+      displayName: `Cloud Game ${String(idx).padStart(2, "0")}`,
+      executableRel: "Game.exe",
+      latestVersionId: `v-${idx}`,
+      latestArchiveBytes: 100_000_000 + idx * 1000,
+      latestTotalRawBytes: 200_000_000,
+      latestFileCount: 50 + idx,
+      latestCreatedAt: 1735010000 - idx,
+      versionCount: 1,
+      versions: [],
+      inLocalLibrary: false,
+      localBodyPresent: false,
+      localInstallRoot: null,
+      cover: null,
+    });
+
+    const cachedCards = [makeCard(1), makeCard(2)];
+    const fullRemoteCards = Array.from({ length: 15 }, (_, i) => makeCard(i + 1));
+
+    let resolveRemoteList!: (cards: ReturnType<typeof makeCard>[]) => void;
+    mockCtrl.handlers.body_ext_get_cached_store = () => cachedCards;
+    mockCtrl.handlers.body_ext_list_store = () =>
+      new Promise((resolve) => {
+        resolveRemoteList = resolve;
+      });
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    // 切换到本体云库：在远端列表尚未返回前，已通过 SWR 瞬时渲染本地缓存卡片
+    useLibraryStore(pinia).setView("body_ext");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="store-card-cloud-game-01"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="store-card-cloud-game-02"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="store-refresh-btn"]').text()).toContain("同步索引中");
+
+    // 远端 15 款游戏返回后：首页展示前 12 款并显示分页条
+    resolveRemoteList(fullRemoteCards);
+    await flushPromises();
+
+    expect(wrapper.findAll('[data-testid^="store-card-"]').length).toBe(12);
+    expect(wrapper.find('[data-testid="store-card-cloud-game-12"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="store-card-cloud-game-13"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="store-pagination"]').text()).toContain("共 15 款 · 第 1 / 2 页");
+
+    // 后台批量封面拉取推送 cover://updated：对应卡片封面立即无刷更新
+    mockCtrl.emit("cover://updated", {
+      gameId: "cloud-game-01",
+      cover: {
+        dataUrl: "data:image/png;base64,iVBORw0KGgoLiveCover==",
+        source: "custom",
+      },
+    });
+    await flushPromises();
+    const cardImg = wrapper.find('[data-testid="store-card-cloud-game-01"] img');
+    expect(cardImg.exists()).toBe(true);
+    expect(cardImg.attributes("src")).toBe("data:image/png;base64,iVBORw0KGgoLiveCover==");
+
+    // 翻至第 2 页显示剩余 3 款
+    await wrapper.find('[data-testid="store-next-page-btn"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.findAll('[data-testid^="store-card-"]').length).toBe(3);
+    expect(wrapper.find('[data-testid="store-card-cloud-game-15"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="store-pagination"]').text()).toContain("第 2 / 2 页");
+
+    // 搜索自动重置到第 1 页并隐藏分页条
+    await wrapper.find('[data-testid="store-search-input"]').setValue("Cloud Game 01");
+    await flushPromises();
+    expect(wrapper.findAll('[data-testid^="store-card-"]').length).toBe(1);
+    expect(wrapper.find('[data-testid="store-pagination"]').exists()).toBe(false);
+
+    // 点击「刷新商店」显式传 forceRefresh: true 强制重建索引
+    mockCtrl.handlers.body_ext_list_store = () => fullRemoteCards;
+    await wrapper.find('[data-testid="store-refresh-btn"]').trigger("click");
+    await flushPromises();
+    const refreshCalls = mockCtrl.invocations.filter((i) => i.cmd === "body_ext_list_store");
+    expect(refreshCalls[refreshCalls.length - 1]?.args).toEqual({
+      remoteId: "remote-1",
+      forceRefresh: true,
+    });
+    wrapper.unmount();
+  });
 });

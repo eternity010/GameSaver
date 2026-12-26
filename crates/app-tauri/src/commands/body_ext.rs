@@ -1,8 +1,8 @@
 use crate::commands::body_transfers::{
     execute_staged_install_record, execute_staged_upload_record, now_unix_sec,
 };
-use crate::commands::catalog_sync::try_pull_remote_cover;
-use crate::commands::covers::{get_cover_inner, CoverAssetView};
+use crate::commands::catalog_sync::pull_missing_remote_covers_batch;
+use crate::commands::covers::{find_custom_cover_path, get_cover_inner, CoverAssetView};
 use crate::error::AppErrorPayload;
 use crate::state::DesktopAppState;
 use gamesaver_body_archive_ext::{
@@ -11,9 +11,10 @@ use gamesaver_body_archive_ext::{
 };
 use gamesaver_sync_engine::VaultBodyExclusionProvider;
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,9 +158,137 @@ pub async fn body_ext_list_remote(
     Ok(svc.list_remote_versions(&game_id).await?)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedBodyStoreDoc {
+    format_version: u32,
+    updated_at: i64,
+    groups: Vec<RemoteBodyGameGroup>,
+}
+
+fn store_cache_path(state: &DesktopAppState, remote_id: &str) -> PathBuf {
+    let mut slug: String = remote_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    if slug.is_empty() {
+        slug.push_str("default");
+    }
+    let hash = blake3::hash(remote_id.as_bytes()).to_hex();
+    state
+        .data_root
+        .join("staging")
+        .join("body-store-cache")
+        .join(format!("{slug}-{}.json", &hash[..8]))
+}
+
+fn load_cached_store_groups(
+    state: &DesktopAppState,
+    remote_id: &str,
+) -> Vec<RemoteBodyGameGroup> {
+    let path = store_cache_path(state, remote_id);
+    let Ok(raw) = fs::read(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_slice::<CachedBodyStoreDoc>(&raw) else {
+        return Vec::new();
+    };
+    doc.groups
+}
+
+fn save_cached_store_groups(
+    state: &DesktopAppState,
+    remote_id: &str,
+    groups: &[RemoteBodyGameGroup],
+) {
+    let path = store_cache_path(state, remote_id);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let doc = CachedBodyStoreDoc {
+        format_version: 1,
+        updated_at: now_unix_sec(),
+        groups: groups.to_vec(),
+    };
+    let Ok(raw) = serde_json::to_vec(&doc) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, &raw).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::write(&path, &raw);
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn remove_version_from_cached_store(
+    state: &DesktopAppState,
+    remote_id: &str,
+    game_id: &str,
+    version_id: &str,
+) {
+    let mut groups = load_cached_store_groups(state, remote_id);
+    if groups.is_empty() {
+        return;
+    }
+    let Some(idx) = groups.iter().position(|g| g.game_id == game_id) else {
+        return;
+    };
+    let mut group = groups.remove(idx);
+    group.versions.retain(|v| v.version_id != version_id);
+    group
+        .versions
+        .sort_by_key(|v| std::cmp::Reverse(v.created_at));
+    if let Some(latest) = group.versions.first() {
+        group.display_name = latest.display_name.clone();
+        group.executable_rel = latest.executable_rel.clone();
+        group.latest_version_id = latest.version_id.clone();
+        group.latest_archive_bytes = latest.archive_bytes;
+        group.latest_total_raw_bytes = latest.total_raw_bytes;
+        group.latest_file_count = latest.file_count;
+        group.latest_created_at = latest.created_at;
+        groups.push(group);
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.latest_created_at));
+    save_cached_store_groups(state, remote_id, &groups);
+}
+
+pub fn get_cached_store_catalog_inner(
+    state: &DesktopAppState,
+    remote_id: &str,
+) -> Vec<StoreBodyCardView> {
+    let groups = load_cached_store_groups(state, remote_id);
+    enrich_store_cards(state, groups)
+}
+
+#[tauri::command]
+pub fn body_ext_get_cached_store(
+    state: State<'_, DesktopAppState>,
+    remote_id: String,
+) -> Vec<StoreBodyCardView> {
+    get_cached_store_catalog_inner(&state, &remote_id)
+}
+
 pub async fn list_store_catalog_inner(
     state: &DesktopAppState,
     remote_id: &str,
+) -> Result<Vec<StoreBodyCardView>, AppErrorPayload> {
+    list_store_catalog_with_app(None, state, remote_id, false).await
+}
+
+pub async fn list_store_catalog_with_app(
+    app: Option<&AppHandle>,
+    state: &DesktopAppState,
+    remote_id: &str,
+    force_refresh: bool,
 ) -> Result<Vec<StoreBodyCardView>, AppErrorPayload> {
     let (storage, codec) = state.get_or_open_plain_remote(remote_id)?;
     let svc = BodyArchiveService::new(
@@ -167,20 +296,52 @@ pub async fn list_store_catalog_inner(
         codec,
         Arc::new(VaultBodyExclusionProvider::new(state.vault.clone())),
     );
-    let groups = svc.list_all_remote_bodies().await?;
+    let groups = svc.list_all_remote_bodies_fast(force_refresh).await?;
+    save_cached_store_groups(state, remote_id, &groups);
 
-    for g in &groups {
-        try_pull_remote_cover(state, storage.as_ref(), &g.game_id, &g.game_id).await;
+    let missing_cover_ids: Vec<String> = groups
+        .iter()
+        .filter(|g| find_custom_cover_path(state, &g.game_id).is_none())
+        .map(|g| g.game_id.clone())
+        .collect();
+
+    if !missing_cover_ids.is_empty() {
+        if let Some(app_handle) = app {
+            let app_bg = app_handle.clone();
+            let storage_bg = storage.clone();
+            tauri::async_runtime::spawn(async move {
+                let st = app_bg.state::<DesktopAppState>();
+                let _ = pull_missing_remote_covers_batch(
+                    Some(&app_bg),
+                    &st,
+                    storage_bg,
+                    missing_cover_ids,
+                )
+                .await;
+            });
+        } else {
+            let _ =
+                pull_missing_remote_covers_batch(None, state, storage, missing_cover_ids).await;
+        }
     }
+
     Ok(enrich_store_cards(state, groups))
 }
 
 #[tauri::command]
 pub async fn body_ext_list_store(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     remote_id: String,
+    force_refresh: Option<bool>,
 ) -> Result<Vec<StoreBodyCardView>, AppErrorPayload> {
-    list_store_catalog_inner(&state, &remote_id).await
+    list_store_catalog_with_app(
+        Some(&app),
+        &state,
+        &remote_id,
+        force_refresh.unwrap_or(false),
+    )
+    .await
 }
 
 pub async fn delete_remote_version_inner(
@@ -196,6 +357,7 @@ pub async fn delete_remote_version_inner(
         Arc::new(VaultBodyExclusionProvider::new(state.vault.clone())),
     );
     svc.delete_remote_version(game_id, version_id).await?;
+    remove_version_from_cached_store(state, remote_id, game_id, version_id);
     Ok(())
 }
 

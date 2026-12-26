@@ -1,6 +1,7 @@
 pub mod archive;
 mod install;
 pub mod staging;
+mod store_index;
 pub mod types;
 mod upload;
 
@@ -145,42 +146,7 @@ impl BodyArchiveService {
     }
 
     pub async fn list_all_remote_bodies(&self) -> Result<Vec<RemoteBodyGameGroup>, BodyArchiveError> {
-        let entries = match self.storage.list(BODIES_PREFIX).await {
-            Ok(v) => v,
-            Err(SyncError::NotFound(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(BodyArchiveError::Sync(e)),
-        };
-        let mut game_ids = Vec::new();
-        for e in entries {
-            let trimmed = e.path.trim_end_matches('/');
-            if let Some(rest) = trimmed.strip_prefix(&format!("{BODIES_PREFIX}/")) {
-                if let Some(gid) = rest.split('/').next().filter(|s| !s.is_empty()) {
-                    if !game_ids.iter().any(|x| x == gid) {
-                        game_ids.push(gid.to_string());
-                    }
-                }
-            }
-        }
-        let mut groups = Vec::new();
-        for gid in game_ids {
-            let versions = self.list_remote_versions(&gid).await?;
-            let Some(latest) = versions.first() else {
-                continue;
-            };
-            groups.push(RemoteBodyGameGroup {
-                game_id: latest.game_id.clone(),
-                display_name: latest.display_name.clone(),
-                executable_rel: latest.executable_rel.clone(),
-                latest_version_id: latest.version_id.clone(),
-                latest_archive_bytes: latest.archive_bytes,
-                latest_total_raw_bytes: latest.total_raw_bytes,
-                latest_file_count: latest.file_count,
-                latest_created_at: latest.created_at,
-                versions,
-            });
-        }
-        groups.sort_by_key(|g| std::cmp::Reverse(g.latest_created_at));
-        Ok(groups)
+        self.list_all_remote_bodies_fast(false).await
     }
 
     pub async fn delete_remote_version(
@@ -202,6 +168,7 @@ impl BodyArchiveService {
         }
         self.storage.delete(&man_remote).await?;
         let _ = self.storage.delete(&zip_remote).await;
+        self.remove_from_store_index(game_id, version_id).await;
         Ok(())
     }
 

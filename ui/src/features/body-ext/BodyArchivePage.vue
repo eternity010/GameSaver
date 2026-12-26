@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CloudDownload,
   FolderArchive,
   HardDrive,
@@ -10,10 +12,11 @@ import {
   Upload,
 } from "lucide-vue-next";
 import { computed, onMounted, ref, watch } from "vue";
-import { bodyExtListStore, bodyExtPackageGame } from "../../api/commands";
+import { bodyExtPackageGame } from "../../api/commands";
 import type { StoreBodyCardView } from "../../api/types";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import TransferProgressCard from "../../components/TransferProgressCard.vue";
+import { useBodyStore } from "../../stores/bodyStore";
 import { useLibraryStore } from "../../stores/library";
 import { useNotificationsStore } from "../../stores/notifications";
 import { useSettingsStore } from "../../stores/settings";
@@ -22,20 +25,26 @@ import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage, formatBytes } from "../../utils/format";
 import BodyStoreDetailDialog from "./BodyStoreDetailDialog.vue";
 
+const PAGE_SIZE = 12;
+
+const bodyStore = useBodyStore();
 const library = useLibraryStore();
 const notifications = useNotificationsStore();
 const settings = useSettingsStore();
 const sync = useSyncStore();
 const toast = useToastStore();
 
-const cards = ref<StoreBodyCardView[]>([]);
-const loading = ref(false);
 const uploading = ref(false);
 const searchQuery = ref("");
 const uploadGameId = ref("");
 const activeCardId = ref<string | null>(null);
 const detailOpen = ref(false);
-let storeLoadGen = 0;
+const currentPage = ref(1);
+
+const remoteId = computed(() => sync.primaryRemote?.remoteId ?? null);
+const cards = computed(() => bodyStore.cardsForRemote(remoteId.value));
+const loading = computed(() => bodyStore.isLoading(remoteId.value));
+const refreshing = computed(() => bodyStore.isRefreshing(remoteId.value));
 
 const activeCard = computed(
   () => cards.value.find((c) => c.gameId === activeCardId.value) ?? null,
@@ -53,6 +62,12 @@ const filteredCards = computed(() => {
   );
 });
 
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredCards.value.length / PAGE_SIZE)));
+const pagedCards = computed(() => {
+  const start = (currentPage.value - 1) * PAGE_SIZE;
+  return filteredCards.value.slice(start, start + PAGE_SIZE);
+});
+
 const uploadableGames = computed(() => {
   // 单机/统一托管库游戏优先展示在前面
   return [...library.games].sort((a, b) => {
@@ -63,32 +78,17 @@ const uploadableGames = computed(() => {
   });
 });
 
-async function refreshStore() {
-  const gen = ++storeLoadGen;
-  const remote = sync.primaryRemote;
-  if (!remote) {
-    cards.value = [];
-    loading.value = false;
-    return;
-  }
-  const remoteId = remote.remoteId;
-  loading.value = true;
+async function refreshStore(forceRefresh = false) {
+  const currentRemoteId = remoteId.value;
+  if (!currentRemoteId) return;
   try {
-    const nextCards = await bodyExtListStore(remoteId);
-    if (gen !== storeLoadGen) return;
-    cards.value = nextCards;
-    if (activeCardId.value && !cards.value.some((c) => c.gameId === activeCardId.value)) {
+    const nextCards = await bodyStore.loadStore(currentRemoteId, { forceRefresh });
+    if (activeCardId.value && !nextCards.some((c) => c.gameId === activeCardId.value)) {
       detailOpen.value = false;
       activeCardId.value = null;
     }
   } catch (err) {
-    if (gen === storeLoadGen) {
-      toast.push(`加载云端本体商店失败：${extractErrorMessage(err)}`, "error");
-    }
-  } finally {
-    if (gen === storeLoadGen) {
-      loading.value = false;
-    }
+    toast.push(`加载云端本体商店失败：${extractErrorMessage(err)}`, "error");
   }
 }
 
@@ -147,15 +147,24 @@ async function handleDiscardTransfer(transferId: string) {
 }
 
 onMounted(() => {
-  void refreshStore();
+  void refreshStore(false);
 });
 
 watch(
   () => sync.primaryRemote?.remoteId,
   () => {
-    void refreshStore();
+    currentPage.value = 1;
+    void refreshStore(false);
   },
 );
+
+watch(searchQuery, () => {
+  currentPage.value = 1;
+});
+
+watch(totalPages, (maxPage) => {
+  if (currentPage.value > maxPage) currentPage.value = maxPage;
+});
 </script>
 
 <template>
@@ -234,12 +243,12 @@ watch(
         <button
           type="button"
           data-testid="store-refresh-btn"
-          :disabled="!sync.primaryRemote || loading"
+          :disabled="!sync.primaryRemote || refreshing"
           class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 text-slate-200 hover:bg-slate-700 disabled:opacity-45 cursor-pointer"
-          @click="refreshStore"
+          @click="refreshStore(true)"
         >
-          <RefreshCw :size="13" :class="{ 'animate-spin': loading }" />
-          刷新商店
+          <RefreshCw :size="13" :class="{ 'animate-spin': refreshing }" />
+          {{ refreshing && cards.length ? "同步索引中..." : "刷新商店" }}
         </button>
       </div>
 
@@ -282,59 +291,91 @@ watch(
         <p>{{ cards.length ? "没有匹配的云端游戏" : "云端本体商店暂无游戏，可从上方选择一款单机游戏上传纯净本体。" }}</p>
       </div>
 
-      <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        <button
-          v-for="card in filteredCards"
-          :key="card.gameId"
-          type="button"
-          :data-testid="`store-card-${card.gameId}`"
-          class="group flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-surface text-left transition hover:border-brand/60 hover:shadow-lg hover:shadow-black/30 cursor-pointer"
-          @click="openCardDetail(card)"
-        >
-          <div class="relative aspect-[16/9] w-full overflow-hidden bg-slate-900">
-            <GameCoverThumb
-              :game-id="card.gameId"
-              :display-name="card.displayName"
-              :cover-override="card.cover"
-              size="card"
-            />
-            <span
-              :class="[
-                'absolute left-2.5 top-2.5 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold backdrop-blur-xs',
-                card.localBodyPresent
-                  ? 'bg-emerald-950/85 text-guard'
-                  : card.inLocalLibrary
-                    ? 'bg-amber-950/85 text-amber-300'
-                    : 'bg-blue-950/85 text-blue-200',
-              ]"
-            >
-              <CheckCircle2 v-if="card.localBodyPresent" :size="11" />
-              {{ card.localBodyPresent ? "已在游戏库" : card.inLocalLibrary ? "本地已卸载" : "可下载" }}
-            </span>
-            <span
-              class="absolute right-2.5 top-2.5 rounded-md bg-black/70 px-2 py-0.5 font-mono text-[11px] text-slate-100 backdrop-blur-xs"
-            >
-              {{ formatBytes(card.latestArchiveBytes) }}
-            </span>
-          </div>
-
-          <div class="flex flex-1 flex-col justify-between p-4">
-            <div>
-              <h3 class="truncate text-sm font-semibold text-white group-hover:text-blue-200">
-                {{ card.displayName }}
-              </h3>
-              <p class="mt-0.5 truncate font-mono text-[11px] text-slate-500">
-                {{ card.gameId }}
-              </p>
-            </div>
-            <div class="mt-3 flex items-center justify-between border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-400">
-              <span>{{ card.versionCount }} 版本 · {{ card.latestFileCount }} 文件</span>
-              <span class="font-medium text-brand group-hover:translate-x-0.5 transition">
-                版本与安装 →
+      <div v-else class="space-y-4">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <button
+            v-for="card in pagedCards"
+            :key="card.gameId"
+            type="button"
+            :data-testid="`store-card-${card.gameId}`"
+            class="group flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-surface text-left transition hover:border-brand/60 hover:shadow-lg hover:shadow-black/30 cursor-pointer"
+            @click="openCardDetail(card)"
+          >
+            <div class="relative aspect-[16/9] w-full overflow-hidden bg-slate-900">
+              <GameCoverThumb
+                :game-id="card.gameId"
+                :display-name="card.displayName"
+                :cover-override="card.cover"
+                size="card"
+              />
+              <span
+                :class="[
+                  'absolute left-2.5 top-2.5 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold backdrop-blur-xs',
+                  card.localBodyPresent
+                    ? 'bg-emerald-950/85 text-guard'
+                    : card.inLocalLibrary
+                      ? 'bg-amber-950/85 text-amber-300'
+                      : 'bg-blue-950/85 text-blue-200',
+                ]"
+              >
+                <CheckCircle2 v-if="card.localBodyPresent" :size="11" />
+                {{ card.localBodyPresent ? "已在游戏库" : card.inLocalLibrary ? "本地已卸载" : "可下载" }}
+              </span>
+              <span
+                class="absolute right-2.5 top-2.5 rounded-md bg-black/70 px-2 py-0.5 font-mono text-[11px] text-slate-100 backdrop-blur-xs"
+              >
+                {{ formatBytes(card.latestArchiveBytes) }}
               </span>
             </div>
+
+            <div class="flex flex-1 flex-col justify-between p-4">
+              <div>
+                <h3 class="truncate text-sm font-semibold text-white group-hover:text-blue-200">
+                  {{ card.displayName }}
+                </h3>
+                <p class="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+                  {{ card.gameId }}
+                </p>
+              </div>
+              <div class="mt-3 flex items-center justify-between border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-400">
+                <span>{{ card.versionCount }} 版本 · {{ card.latestFileCount }} 文件</span>
+                <span class="font-medium text-brand group-hover:translate-x-0.5 transition">
+                  版本与安装 →
+                </span>
+              </div>
+            </div>
+          </button>
+        </div>
+
+        <div
+          v-if="filteredCards.length > PAGE_SIZE"
+          data-testid="store-pagination"
+          class="flex items-center justify-between rounded-xl border border-slate-800 bg-surface px-4 py-2.5 text-xs text-slate-400"
+        >
+          <span>共 {{ filteredCards.length }} 款 · 第 {{ currentPage }} / {{ totalPages }} 页</span>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="store-prev-page-btn"
+              :disabled="currentPage <= 1"
+              class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-elevated px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+              @click="currentPage--"
+            >
+              <ChevronLeft :size="13" />
+              上一页
+            </button>
+            <button
+              type="button"
+              data-testid="store-next-page-btn"
+              :disabled="currentPage >= totalPages"
+              class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-elevated px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+              @click="currentPage++"
+            >
+              下一页
+              <ChevronRight :size="13" />
+            </button>
           </div>
-        </button>
+        </div>
       </div>
     </div>
 

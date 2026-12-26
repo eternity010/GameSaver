@@ -325,6 +325,7 @@ export const useLibraryStore = defineStore("library", () => {
     selectedGame,
     loadGames,
     loadCover,
+    setCachedCover,
     openCoverPicker,
     closeCoverPicker,
     setCoverFile,

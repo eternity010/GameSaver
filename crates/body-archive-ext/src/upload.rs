@@ -277,6 +277,7 @@ impl BodyArchiveService {
         let man_raw = serde_json::to_vec_pretty(&manifest)?;
         let enc_man = self.codec.encode(&man_remote, &man_raw)?;
         self.storage.write(&man_remote, enc_man).await?;
+        self.upsert_store_index_manifest(&manifest).await;
 
         // 4. 自动清理本地暂存压缩包
         rec.phase = BodyTransferPhase::Cleaning;

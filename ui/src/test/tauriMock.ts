@@ -755,6 +755,7 @@ function createDefaultHandlers(): Record<
         created_at: 1735005000,
       },
     ],
+    body_ext_get_cached_store: () => [],
     body_ext_list_store: () => [
       {
         gameId: "indie_mystery",

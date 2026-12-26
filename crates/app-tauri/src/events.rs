@@ -12,6 +12,7 @@ pub const EVENT_SYNC_CONFLICT_DETECTED: &str = "sync://conflict-detected";
 pub const EVENT_SYNC_COMPLETED: &str = "sync://completed";
 pub const EVENT_COVER_CAPTURE_READY: &str = "cover://capture-ready";
 pub const EVENT_COVER_CAPTURE_FAILED: &str = "cover://capture-failed";
+pub const EVENT_COVER_UPDATED: &str = "cover://updated";
 
 pub const ALL_EVENTS: &[&str] = &[
     EVENT_DAEMON_STATUS_CHANGED,
@@ -25,6 +26,7 @@ pub const ALL_EVENTS: &[&str] = &[
     EVENT_SYNC_COMPLETED,
     EVENT_COVER_CAPTURE_READY,
     EVENT_COVER_CAPTURE_FAILED,
+    EVENT_COVER_UPDATED,
 ];
 
 pub fn emit_event<T: Serialize + Clone>(app: &AppHandle, event_name: &str, payload: T) {

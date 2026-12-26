@@ -616,8 +616,8 @@ async fn multi_volume_upload_failure_resumes_remaining_volumes_and_installs_clea
     let retry_writes = fault_storage.write_count() - writes_before_retry;
     assert_eq!(
         retry_writes,
-        (manifest.volumes.len() - 1) + 1,
-        "重试仅应写入剩余分卷 + manifest，不重复上传第 0 卷"
+        (manifest.volumes.len() - 1) + 2,
+        "重试仅应写入剩余分卷 + manifest + _store_index.json，不重复上传第 0 卷"
     );
     assert_eq!(rec.staging_bytes, 0);
 
@@ -750,4 +750,95 @@ async fn encrypted_body_upload_resume_reuses_wire_and_invalidates_stale_nonce_re
         fs::read(install_dir.join("Enc.exe")).unwrap(),
         b"MZ-ENC-PAYLOAD-1234567890"
     );
+}
+
+#[tokio::test]
+async fn store_index_serves_o1_reads_updates_on_upload_delete_and_rebuilds_on_force() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = Arc::new(DefaultPathResolver::new(MachinePathContext::default()));
+    let vault = Arc::new(
+        Vault::open_with_registry(
+            tmp.path().join("vault"),
+            resolver,
+            Box::new(InMemoryRegistryBackend::new()),
+        )
+        .unwrap(),
+    );
+
+    let fault_storage = Arc::new(FaultInjectableMemoryStorage::new(true, 16 * 1024 * 1024));
+    let storage: Arc<dyn RemoteStorage> = fault_storage.clone();
+    let repo = init_or_open_remote_repo(storage.as_ref(), None, KdfParams::fast_for_test())
+        .await
+        .unwrap();
+    let service = BodyArchiveService::new(
+        storage.clone(),
+        repo.codec,
+        Arc::new(VaultBodyExclusionProvider::new(vault)),
+    );
+
+    let mut version_ids = Vec::new();
+    for idx in 1..=3 {
+        let dir = tmp.path().join(format!("Games/Game{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Game.exe"), format!("MZ-game-{idx}").as_bytes()).unwrap();
+        let m = service
+            .package_and_upload(
+                &format!("game-{idx}"),
+                &format!("Game {idx}"),
+                &dir,
+                "Game.exe",
+            )
+            .await
+            .unwrap();
+        version_ids.push(m.version_id);
+    }
+
+    assert!(
+        fault_storage
+            .all_paths()
+            .iter()
+            .any(|p| p == "gamesaver-v2/bodies/_store_index.json"),
+        "上传本体后应自动维护云端聚合索引 _store_index.json"
+    );
+
+    // 1. 常规读取走 O(1) 聚合索引：0 次 list，仅 1 次 read
+    let lists_before = fault_storage.list_count();
+    let reads_before = fault_storage.full_read_count();
+    let groups = service.list_all_remote_bodies_fast(false).await.unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(fault_storage.list_count(), lists_before);
+    assert_eq!(fault_storage.full_read_count(), reads_before + 1);
+
+    // 2. 删除索引文件模拟旧版远端：自动并发回退扫描并回写索引
+    storage
+        .delete("gamesaver-v2/bodies/_store_index.json")
+        .await
+        .unwrap();
+    let rebuilt = service.list_all_remote_bodies_fast(false).await.unwrap();
+    assert_eq!(rebuilt.len(), 3);
+    assert!(
+        fault_storage
+            .all_paths()
+            .iter()
+            .any(|p| p == "gamesaver-v2/bodies/_store_index.json")
+    );
+
+    // 3. 删除单个游戏版本后聚合索引同步更新，再次读取仍为 O(1)
+    service
+        .delete_remote_version("game-2", &version_ids[1])
+        .await
+        .unwrap();
+    let lists_after_del = fault_storage.list_count();
+    let reads_after_del = fault_storage.full_read_count();
+    let after_del = service.list_all_remote_bodies_fast(false).await.unwrap();
+    assert_eq!(after_del.len(), 2);
+    assert!(!after_del.iter().any(|g| g.game_id == "game-2"));
+    assert_eq!(fault_storage.list_count(), lists_after_del);
+    assert_eq!(fault_storage.full_read_count(), reads_after_del + 1);
+
+    // 4. force_rebuild = true 强制穿透索引重扫并保持结果一致
+    let lists_before_force = fault_storage.list_count();
+    let forced = service.list_all_remote_bodies_fast(true).await.unwrap();
+    assert_eq!(forced.len(), 2);
+    assert!(fault_storage.list_count() > lists_before_force);
 }

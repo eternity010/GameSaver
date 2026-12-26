@@ -409,6 +409,8 @@ pub struct FaultInjectableMemoryStorage {
     write_count: AtomicUsize,
     range_read_count: AtomicUsize,
     full_read_count: AtomicUsize,
+    list_count: AtomicUsize,
+    head_count: AtomicUsize,
 }
 
 impl FaultInjectableMemoryStorage {
@@ -425,6 +427,8 @@ impl FaultInjectableMemoryStorage {
             write_count: AtomicUsize::new(0),
             range_read_count: AtomicUsize::new(0),
             full_read_count: AtomicUsize::new(0),
+            list_count: AtomicUsize::new(0),
+            head_count: AtomicUsize::new(0),
         }
     }
 
@@ -445,6 +449,14 @@ impl FaultInjectableMemoryStorage {
         self.full_read_count.load(Ordering::SeqCst)
     }
 
+    pub fn list_count(&self) -> usize {
+        self.list_count.load(Ordering::SeqCst)
+    }
+
+    pub fn head_count(&self) -> usize {
+        self.head_count.load(Ordering::SeqCst)
+    }
+
     pub fn all_paths(&self) -> Vec<String> {
         self.files.lock().unwrap().keys().cloned().collect()
     }
@@ -461,6 +473,7 @@ impl RemoteStorage for FaultInjectableMemoryStorage {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<RemoteEntry>, SyncError> {
+        self.list_count.fetch_add(1, Ordering::SeqCst);
         let norm = normalize_rel_path(prefix);
         let match_prefix = if norm.is_empty() {
             String::new()
@@ -484,6 +497,7 @@ impl RemoteStorage for FaultInjectableMemoryStorage {
     }
 
     async fn head(&self, path: &str) -> Result<Option<RemoteEntry>, SyncError> {
+        self.head_count.fetch_add(1, Ordering::SeqCst);
         let norm = normalize_rel_path(path);
         let guard = self.files.lock().unwrap();
         Ok(guard.get(&norm).map(|data| RemoteEntry {

@@ -98,6 +98,7 @@ pub fn run() {
             commands::settings_update,
             commands::body_ext_package_game,
             commands::body_ext_list_remote,
+            commands::body_ext_get_cached_store,
             commands::body_ext_list_store,
             commands::body_ext_delete_version,
             commands::body_ext_install,

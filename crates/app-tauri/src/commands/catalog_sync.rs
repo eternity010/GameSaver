@@ -1,8 +1,9 @@
 use crate::commands::covers::{
-    find_custom_cover_path, resolve_cover_bytes, write_cover_bytes_unchecked,
+    find_custom_cover_path, get_cover_inner, resolve_cover_bytes, write_cover_bytes_unchecked,
 };
 use crate::commands::library::infer_root_and_exe_rel;
 use crate::error::AppErrorPayload;
+use crate::events::{emit_event, EVENT_COVER_UPDATED};
 use crate::state::DesktopAppState;
 use bytes::Bytes;
 use gamesaver_rule_engine::inspect_single_game_dir;
@@ -10,10 +11,12 @@ use gamesaver_sync_engine::{
     ImportCatalogGameReport, MergedRemoteCatalogGame, PayloadCodec, RemoteStorage, SyncCoordinator,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 const MAX_CLOUD_COVER_BYTES: usize = 2 * 1024 * 1024;
 const CLOUD_COVER_EXTS: &[&str] = &["jpg", "png", "webp", "jpeg"];
@@ -147,14 +150,107 @@ pub(crate) async fn try_pull_remote_cover(
     }
     for ext in CLOUD_COVER_EXTS {
         let remote_path = format!("gamesaver-v2/covers/{remote_game_id}.{ext}");
-        if let Ok(Some(_)) = storage.head(&remote_path).await {
-            if let Ok(bytes) = storage.read(&remote_path).await {
-                if write_cover_bytes_unchecked(state, local_game_id, &bytes).is_ok() {
-                    return;
-                }
+        let Ok(Some(_)) = storage.head(&remote_path).await else {
+            continue;
+        };
+        let Ok(bytes) = storage.read(&remote_path).await else {
+            continue;
+        };
+        if write_cover_bytes_unchecked(state, local_game_id, &bytes).is_ok() {
+            return;
+        }
+    }
+}
+
+/// 批量并发拉取本地缺失的云端封面：
+/// - 仅发起 1 次 `list("gamesaver-v2/covers")` 获取云端封面目录（取代按游戏 N×4 次串行 `head()`）；
+/// - 仅下载真正缺失且云端存在的封面，使用有限并发拉取并落盘；
+/// - 若提供 `AppHandle`，每拉取成功一张即推送 `cover://updated` 事件实时刷新前端卡片。
+pub async fn pull_missing_remote_covers_batch(
+    app: Option<&AppHandle>,
+    state: &DesktopAppState,
+    storage: Arc<dyn RemoteStorage>,
+    game_ids: Vec<String>,
+) -> usize {
+    let missing: HashSet<String> = game_ids
+        .into_iter()
+        .filter(|gid| find_custom_cover_path(state, gid).is_none())
+        .collect();
+    if missing.is_empty() {
+        return 0;
+    }
+
+    let entries = match storage.list("gamesaver-v2/covers").await {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+
+    // 按 CLOUD_COVER_EXTS 优先级为每个缺失 game_id 选定唯一远端封面路径
+    let mut best_match: HashMap<String, (usize, String)> = HashMap::new();
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        let file_name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+        let Some((stem, ext)) = file_name.rsplit_once('.') else {
+            continue;
+        };
+        if !missing.contains(stem) {
+            continue;
+        }
+        let ext_lower = ext.to_ascii_lowercase();
+        let Some(priority) = CLOUD_COVER_EXTS.iter().position(|e| *e == ext_lower) else {
+            continue;
+        };
+        match best_match.get(stem) {
+            Some((existing_prio, _)) if *existing_prio <= priority => {}
+            _ => {
+                best_match.insert(stem.to_string(), (priority, entry.path));
             }
         }
     }
+
+    if best_match.is_empty() {
+        return 0;
+    }
+
+    let concurrency = storage.capabilities().max_concurrency.clamp(2, 3);
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut join_set = JoinSet::new();
+
+    for (gid, (_, remote_path)) in best_match {
+        let st_remote = storage.clone();
+        let permit_sem = sem.clone();
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok()?;
+            let bytes = st_remote.read(&remote_path).await.ok()?;
+            Some((gid, bytes))
+        });
+    }
+
+    let mut pulled = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        let Ok(Some((gid, bytes))) = res else {
+            continue;
+        };
+        if write_cover_bytes_unchecked(state, &gid, &bytes).is_ok() {
+            pulled += 1;
+            let Some(app_handle) = app else {
+                continue;
+            };
+            if let Ok(Some(cover)) = get_cover_inner(state, &gid) {
+                emit_event(
+                    app_handle,
+                    EVENT_COVER_UPDATED,
+                    serde_json::json!({
+                        "gameId": gid,
+                        "cover": cover,
+                    }),
+                );
+            }
+        }
+    }
+    pulled
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
