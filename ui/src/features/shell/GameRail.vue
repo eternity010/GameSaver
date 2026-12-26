@@ -7,13 +7,21 @@ import { useSessionStore } from "../../stores/session";
 const library = useLibraryStore();
 const session = useSessionStore();
 
-function filterClass(mode: LibraryFilter) {
+function filterClass(mode: Exclude<LibraryFilter, "all">) {
+  const active = library.filter === mode;
   return [
-    "flex-1 rounded px-2 py-1 text-xs font-medium transition-colors cursor-pointer",
-    library.filter === mode
-      ? "bg-elevated text-white"
-      : "text-slate-400 hover:text-slate-200",
+    "flex-1 inline-flex items-center justify-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap",
+    active
+      ? "bg-elevated text-white ring-1 ring-slate-600/80"
+      : mode === "attention" && library.attentionCount > 0
+        ? "text-amber-300 hover:bg-surface/80 hover:text-amber-200"
+        : "text-slate-400 hover:text-slate-200",
   ];
+}
+
+function openAllOverview() {
+  library.filter = "all";
+  library.selectGame(null);
 }
 </script>
 
@@ -27,11 +35,11 @@ function filterClass(mode: LibraryFilter) {
         type="button"
         class="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition cursor-pointer"
         :class="
-          library.activeView === 'library' && !library.selectedGameId
+          library.activeView === 'library' && !library.selectedGameId && library.filter === 'all'
             ? 'bg-elevated text-white'
             : 'text-slate-300 hover:bg-surface'
         "
-        @click="library.selectGame(null)"
+        @click="openAllOverview"
       >
         <span class="flex items-center gap-2">
           <LayoutGrid :size="14" class="text-slate-400" />
@@ -53,18 +61,36 @@ function filterClass(mode: LibraryFilter) {
       </div>
 
       <div class="flex gap-1 rounded-md bg-canvas p-0.5">
-        <button type="button" :class="filterClass('all')" @click="library.filter = 'all'">
-          全部
-        </button>
-        <button type="button" :class="filterClass('guarded')" @click="library.filter = 'guarded'">
-          守护 {{ library.guardedCount }}
+        <button
+          type="button"
+          data-testid="rail-filter-playable"
+          :class="filterClass('playable')"
+          title="筛选本体已就绪且受保护的可启动游戏（再次点击恢复全部）"
+          @click="library.toggleFilter('playable')"
+        >
+          可启动 {{ library.playableCount }}
         </button>
         <button
           type="button"
-          :class="filterClass('attention')"
-          @click="library.filter = 'attention'"
+          data-testid="rail-filter-uninstalled"
+          :class="filterClass('uninstalled')"
+          title="筛选已卸载释放空间的云端归档游戏（再次点击恢复全部）"
+          @click="library.toggleFilter('uninstalled')"
         >
-          需处理 {{ library.attentionCount }}
+          未安装 {{ library.uninstalledCount }}
+        </button>
+        <button
+          type="button"
+          data-testid="rail-filter-attention"
+          :class="filterClass('attention')"
+          title="筛选路径失效、云端冲突、待审规则或未受保护的游戏（再次点击恢复全部）"
+          @click="library.toggleFilter('attention')"
+        >
+          <span
+            v-if="library.attentionCount > 0"
+            class="h-1.5 w-1.5 rounded-full bg-warn"
+          />
+          待处理 {{ library.attentionCount }}
         </button>
       </div>
     </div>

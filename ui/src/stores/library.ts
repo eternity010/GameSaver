@@ -28,7 +28,7 @@ import type {
   ScannedGamePreview,
 } from "../api/types";
 
-export type LibraryFilter = "all" | "guarded" | "attention";
+export type LibraryFilter = "all" | "playable" | "uninstalled" | "attention";
 export type MainNavView = "library" | "sync" | "settings" | "body_ext";
 
 export const useLibraryStore = defineStore("library", () => {
@@ -56,21 +56,38 @@ export const useLibraryStore = defineStore("library", () => {
     coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
   }
 
-  // 任何本地本体缺失（含托管单机卸载「未安装」与非托管路径失联）、冲突、待审 L3 或无激活规则均归入「需处理」
+  // 三态严格互斥且完备划分（可启动 + 未安装 + 待处理 = 全部）：
+  // 1. 待处理：存在云端冲突、待审 L3 建议、非托管路径失联，或已安装但尚无保护规则
   function needsAttention(g: GameListItem): boolean {
     return (
       g.hasConflictBranch ||
       g.pendingSuggestionCount > 0 ||
-      g.localBodyPresent === false ||
-      !g.hasActiveRule
+      (g.localBodyPresent === false && g.platformSource !== "managed_body") ||
+      (g.localBodyPresent !== false && !g.hasActiveRule)
     );
   }
 
+  // 2. 未安装：托管单机已卸载释放空间的健康云端归档态（无冲突/无待审异常）
+  function isUninstalled(g: GameListItem): boolean {
+    return (
+      !needsAttention(g) &&
+      g.localBodyPresent === false &&
+      g.platformSource === "managed_body"
+    );
+  }
+
+  // 3. 可启动：本体就绪、规则已保护且无任何待处理异常，随时可直接启动游玩
+  function isPlayable(g: GameListItem): boolean {
+    return !needsAttention(g) && !isUninstalled(g);
+  }
+
+  const playableCount = computed(() => games.value.filter(isPlayable).length);
+  const uninstalledCount = computed(() => games.value.filter(isUninstalled).length);
   const attentionCount = computed(() => games.value.filter(needsAttention).length);
 
-  const guardedCount = computed(
-    () => games.value.filter((g) => g.hasActiveRule && g.localBodyPresent !== false).length,
-  );
+  function toggleFilter(mode: Exclude<LibraryFilter, "all">) {
+    filter.value = filter.value === mode ? "all" : mode;
+  }
 
   const filteredGames = computed(() => {
     const q = searchQuery.value.trim().toLowerCase();
@@ -78,7 +95,8 @@ export const useLibraryStore = defineStore("library", () => {
       if (q && !g.displayName.toLowerCase().includes(q) && !g.gameId.toLowerCase().includes(q)) {
         return false;
       }
-      if (filter.value === "guarded") return g.hasActiveRule && g.localBodyPresent !== false;
+      if (filter.value === "playable") return isPlayable(g);
+      if (filter.value === "uninstalled") return isUninstalled(g);
       if (filter.value === "attention") return needsAttention(g);
       return true;
     });
@@ -311,8 +329,10 @@ export const useLibraryStore = defineStore("library", () => {
     coverPickerGameId,
     armedCapture,
     pendingCapturedCover,
+    playableCount,
+    uninstalledCount,
     attentionCount,
-    guardedCount,
+    toggleFilter,
     filteredGames,
     selectedGame,
     loadGames,

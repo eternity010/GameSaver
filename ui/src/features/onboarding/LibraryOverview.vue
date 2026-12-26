@@ -14,6 +14,12 @@ import { useSessionStore } from "../../stores/session";
 
 const library = useLibraryStore();
 const session = useSessionStore();
+
+const FILTER_LABELS: Record<string, string> = {
+  playable: "可启动",
+  uninstalled: "未安装",
+  attention: "待处理",
+};
 </script>
 
 <template>
@@ -23,7 +29,18 @@ const session = useSessionStore();
       class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-surface p-5"
     >
       <div>
-        <h1 class="text-xl font-semibold text-white">游戏库总览</h1>
+        <div class="flex items-center gap-2.5">
+          <h1 class="text-xl font-semibold text-white">游戏库总览</h1>
+          <button
+            v-if="library.filter !== 'all'"
+            type="button"
+            data-testid="overview-clear-filter-btn"
+            class="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-slate-200 hover:border-brand hover:text-white cursor-pointer"
+            @click="library.filter = 'all'"
+          >
+            筛选：{{ FILTER_LABELS[library.filter] ?? library.filter }}（{{ library.filteredGames.length }}）· 显示全部
+          </button>
+        </div>
         <p class="mt-1 text-xs text-slate-400">
           零拷贝原地纳管 Steam / Epic / GOG / 本地目录游戏，L0/L1 命中即秒级守护，未知游戏首次游玩无感学习。
         </p>

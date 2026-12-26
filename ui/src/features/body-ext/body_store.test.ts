@@ -308,8 +308,23 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     orphanWrapper.unmount();
   });
 
-  it("includes uninstalled managed_body and missing non-managed path in attention with distinct tags, and blocks empty snapshots", async () => {
+  it("partitions library cleanly into playable / uninstalled / attention and blocks empty snapshots", async () => {
     mockCtrl.handlers.library_list_games = () => [
+      {
+        gameId: "ready_game",
+        displayName: "Ready Game",
+        installRoot: "D:\\GameSaverLibrary\\ready_game",
+        executableRel: "Game.exe",
+        platformSource: "managed_body",
+        platformAppId: null,
+        activeBranch: "main",
+        headSnapshotId: "snap-rdy-1",
+        hasActiveRule: true,
+        localBodyPresent: true,
+        pendingSuggestionCount: 0,
+        hasConflictBranch: false,
+        updatedAt: 1735002999,
+      },
       {
         gameId: "archived_rpg",
         displayName: "Archived RPG",
@@ -360,14 +375,33 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
 
     const library = useLibraryStore(pinia);
-    // 托管主动卸载「未安装」与非托管「路径失效」均归入「需处理 (2)」，且保留各自清晰视觉标签
-    expect(library.guardedCount).toBe(0);
-    expect(library.attentionCount).toBe(2);
-    library.filter = "attention";
+    // 三态严格互斥且完备：可启动(1) + 未安装(1) + 待处理(1) === 全部(3)
+    expect(library.playableCount).toBe(1);
+    expect(library.uninstalledCount).toBe(1);
+    expect(library.attentionCount).toBe(1);
+    expect(library.playableCount + library.uninstalledCount + library.attentionCount).toBe(
+      library.games.length,
+    );
+
+    await wrapper.find('[data-testid="rail-filter-playable"]').trigger("click");
     await flushPromises();
-    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["archived_rpg", "missing_steam"]);
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["ready_game"]);
+
+    await wrapper.find('[data-testid="rail-filter-uninstalled"]').trigger("click");
+    await flushPromises();
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["archived_rpg"]);
     expect(wrapper.find('[data-testid="rail-uninstalled-tag-archived_rpg"]').text()).toContain("未安装");
+
+    await wrapper.find('[data-testid="rail-filter-attention"]').trigger("click");
+    await flushPromises();
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["missing_steam"]);
     expect(wrapper.find('[data-testid="rail-missing-tag-missing_steam"]').text()).toContain("路径失效");
+
+    // 再次点击当前激活筛选标签即取消筛选、恢复展示全部 3 款
+    await wrapper.find('[data-testid="rail-filter-attention"]').trigger("click");
+    await flushPromises();
+    expect(library.filter).toBe("all");
+    expect(library.filteredGames.length).toBe(3);
 
     // 打开已卸载托管游戏：展示云端归档提示与重装入口，禁用手动快照且不展示工作区改动条
     library.selectGame("archived_rpg");
