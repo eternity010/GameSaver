@@ -35,6 +35,7 @@ const BAIDU_PCS_ERR_TOKEN_INVALID: i64 = 110;
 const BAIDU_PCS_ERR_TOKEN_EXPIRED: i64 = 111;
 const BAIDU_ERR_RATE_LIMIT: i64 = 31034;
 const BAIDU_PCS_ERR_NOT_FOUND: i64 = 31066;
+const BAIDU_PCS_ERR_IDC_ROUTING: i64 = -11015;
 
 pub type BaiduTokenRefreshCallback = Arc<dyn Fn(BaiduOAuthToken) + Send + Sync>;
 
@@ -248,18 +249,27 @@ impl BaiduNetdiskStorage {
 
         loop {
             let token = self.current_access_token().await?;
-            let resp = make_req(token.clone())
-                .await
-                .map_err(|e| SyncError::Storage(format!("百度网盘请求失败：{e}")))?;
-            let status = resp.status();
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                if attempt < max_retries {
-                    let delay = self.cfg.rate_limit_retry_ms[attempt];
+            let resp = match make_req(token.clone()).await {
+                Ok(r) => r,
+                Err(_) if attempt < max_retries => {
+                    tokio::time::sleep(Duration::from_millis(self.cfg.rate_limit_retry_ms[attempt])).await;
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     continue;
                 }
-                return Err(SyncError::RateLimited("HTTP 429 Too Many Requests".into()));
+                Err(e) => return Err(SyncError::Storage(format!("百度网盘请求失败：{e}"))),
+            };
+            let status = resp.status();
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                if attempt < max_retries {
+                    tokio::time::sleep(Duration::from_millis(self.cfg.rate_limit_retry_ms[attempt])).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(if status == StatusCode::TOO_MANY_REQUESTS {
+                    SyncError::RateLimited("HTTP 429 Too Many Requests".into())
+                } else {
+                    SyncError::Storage(format!("百度网盘服务端异常 HTTP {status}"))
+                });
             }
             if status == StatusCode::UNAUTHORIZED {
                 if !refreshed_once && self.try_refresh_token(Some(&token)).await.is_ok() {
@@ -285,22 +295,21 @@ impl BaiduNetdiskStorage {
             };
             if code == 0 {
                 if !status.is_success() {
-                    return Err(SyncError::Storage(format!(
-                        "百度网盘返回异常状态 HTTP {status}: {val}"
-                    )));
+                    return Err(SyncError::Storage(format!("百度网盘返回异常状态 HTTP {status}: {val}")));
                 }
                 return Ok(val);
             }
-            if code == BAIDU_ERR_RATE_LIMIT {
+            if matches!(code, BAIDU_ERR_RATE_LIMIT | BAIDU_PCS_ERR_IDC_ROUTING) {
                 if attempt < max_retries {
-                    let delay = self.cfg.rate_limit_retry_ms[attempt];
+                    tokio::time::sleep(Duration::from_millis(self.cfg.rate_limit_retry_ms[attempt])).await;
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     continue;
                 }
-                return Err(SyncError::RateLimited(format!(
-                    "百度网盘接口限流 (code={code})"
-                )));
+                return Err(if code == BAIDU_ERR_RATE_LIMIT {
+                    SyncError::RateLimited(format!("百度网盘接口限流 (code={code})"))
+                } else {
+                    SyncError::Storage(format!("百度网盘节点路由异常 code={code} (HTTP {status}): {val}"))
+                });
             }
             if matches!(
                 code,

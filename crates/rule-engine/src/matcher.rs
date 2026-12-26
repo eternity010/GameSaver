@@ -189,6 +189,8 @@ mod tests {
             "debug_dump.txt",
             "crash_report.txt",
             "steam_autocloud.vdf",
+            r"Log\log.txt",
+            r"NaninovelLogs\NaninovelExecutionLog_2026-11-22_13-32-20.txt",
             r"Unity\fda3e04d\Analytics\ArchivedEvents\123.bin",
         ] {
             assert_eq!(

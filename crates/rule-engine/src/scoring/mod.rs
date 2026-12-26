@@ -202,6 +202,7 @@ pub fn score_learning_session(
                     "UnitySelectMonitor*".to_string(),
                     "unity.cloud_userid*".to_string(),
                     "unity.player_session*".to_string(),
+                    "unity_connect.*".to_string(),
                 ],
                 exclude_subkeys: Vec::new(),
             }));
@@ -276,6 +277,9 @@ pub fn score_learning_session(
 pub fn is_shared_non_expandable_root(template_dir_lower: &str) -> bool {
     let trimmed = template_dir_lower.trim_end_matches('/');
     if SHARED_NON_EXPANDABLE_ROOTS.contains(&trimmed) {
+        return true;
+    }
+    if trimmed.ends_with("/user data") || trimmed.ends_with("/user data/default") {
         return true;
     }
     trimmed.len() <= 2 && trimmed.ends_with(':')

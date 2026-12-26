@@ -322,3 +322,74 @@ async fn baidu_list_populates_fs_id_cache_and_avoids_duplicate_list_on_read() {
     let _ = baidu.head("refs/main__dev.ref").await.unwrap();
     assert_eq!(list_calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn baidu_retries_transient_pcs_idc_11015_and_503_errors_transparently() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pcs_attempts = Arc::new(AtomicUsize::new(0));
+    let pcs_bg = pcs_attempts.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let attempts = pcs_bg.clone();
+            tokio::spawn(async move {
+                let Some((path, q)) = read_http_req(&mut sock).await else {
+                    return;
+                };
+                let (status, json) = if path == "/rest/2.0/xpan/file" {
+                    match q.get("method").map(String::as_str) {
+                        Some("precreate") => (
+                            "200 OK",
+                            serde_json::json!({ "errno": 0, "return_type": 1, "uploadid": "u-idc" }),
+                        ),
+                        Some("create") => ("200 OK", serde_json::json!({ "errno": 0, "fs_id": 99 })),
+                        _ => ("200 OK", serde_json::json!({ "errno": 0 })),
+                    }
+                } else if path == "/rest/2.0/pcs/superfile2" {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            "403 Forbidden",
+                            serde_json::json!({ "error_code": -11015, "error_msg": "dest idc equal src idc" }),
+                        )
+                    } else if n == 1 {
+                        ("503 Service Unavailable", serde_json::json!({ "error_code": 503 }))
+                    } else {
+                        ("200 OK", serde_json::json!({ "md5": "slice-ok" }))
+                    }
+                } else {
+                    ("404 Not Found", serde_json::json!({ "errno": -7 }))
+                };
+
+                let body = serde_json::to_vec(&json).unwrap();
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let baidu = BaiduNetdiskStorage::new(BaiduAdapterConfig {
+        access_token: "tok".into(),
+        remote_root: "/apps/GameSaver/v2".into(),
+        pan_api_base: base.clone(),
+        pcs_api_base: base,
+        rate_limit_retry_ms: vec![10, 10, 10],
+        ..BaiduAdapterConfig::default()
+    })
+    .unwrap();
+
+    baidu
+        .write("bodies/game/v1.zip", bytes::Bytes::from_static(b"payload"))
+        .await
+        .unwrap();
+    assert_eq!(pcs_attempts.load(Ordering::SeqCst), 3);
+}

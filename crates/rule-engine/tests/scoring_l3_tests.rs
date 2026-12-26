@@ -245,6 +245,7 @@ fn nwjs_chromium_shell_windows_spelling_and_ime_noise_produce_zero_false_save_su
 
     let noisy_files = vec![
         nw_user_data.join("Local State"),
+        nw_user_data.join("Module Info Cache"),
         nw_user_data.join("chrome_shutdown_ms.txt"),
         nw_default.join("Preferences"),
         nw_default.join("Secure Preferences"),
@@ -458,4 +459,95 @@ fn dokidoki_massage_electron_session_learns_only_saves_dir_and_filters_chromium_
             .expect("noise file must be evaluated");
         assert_eq!(eval.verdict, CandidateVerdict::Noise, "noise file `{p_str}` leaked");
     }
+}
+
+#[test]
+fn l3_blocks_user_data_whole_subtree_expansion_and_ignores_unity_connect_telemetry() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let game_dir = tmp.path().join("Games/NwAndUnity");
+    let user_data = tmp.path().join("AppData/Local/rmmz-game/User Data");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::create_dir_all(&user_data).unwrap();
+
+    // 即使 Chromium User Data 下意外出现强扩展名文件，也绝不允许把整个 User Data 扩张为 WholeSubtree
+    let stray_sav = user_data.join("custom_slot1.sav");
+    fs::write(&stray_sav, br#"{"slot":1}"#).unwrap();
+
+    let t0 = 1_798_000_000_000i64;
+    let proposal = score_learning_session(
+        &LearningTraceSession {
+            game_id: "guard-user-data".into(),
+            install_root: game_dir,
+            started_at_ms: t0,
+            ended_at_ms: t0 + 90_000,
+            prior_hint_roots: vec![],
+            file_events: vec![NormalizedFileEvent {
+                ts_ms: t0 + 85_000,
+                pid: 400,
+                dos_path: stray_sav.to_string_lossy().into_owned(),
+                op: FileSemanticOp::AtomicReplace,
+                write_bytes: 64,
+                was_read_before_write: true,
+            }],
+            registry_events: vec![
+                // 仅写入 Unity Connect 遥测会话键：必须判定 ConfigOnly，绝不触发存档建议
+                NormalizedRegistryEvent {
+                    ts_ms: t0 + 10_000,
+                    pid: 400,
+                    template_key_path: r"<hkcu>\Software\Boxed Lightning Games\TelemetryOnly".into(),
+                    value_name: "unity_connect.mega_session_id_h1802243016".into(),
+                    value_type: 1,
+                    data_len: 32,
+                    op: RegistrySemanticOp::SetValue,
+                },
+                NormalizedRegistryEvent {
+                    ts_ms: t0 + 11_000,
+                    pid: 400,
+                    template_key_path: r"<hkcu>\Software\Boxed Lightning Games\TelemetryOnly".into(),
+                    value_name: "unity_connect.session_id_h4145606137".into(),
+                    value_type: 1,
+                    data_len: 32,
+                    op: RegistrySemanticOp::SetValue,
+                },
+                // 含真实进度键时：纳入保护并自动排除 unity_connect.*
+                NormalizedRegistryEvent {
+                    ts_ms: t0 + 70_000,
+                    pid: 400,
+                    template_key_path: r"<hkcu>\Software\Boxed Lightning Games\RealProgress".into(),
+                    value_name: "StoryChapter".into(),
+                    value_type: 4,
+                    data_len: 4,
+                    op: RegistrySemanticOp::SetValue,
+                },
+            ],
+        },
+        &resolver,
+    );
+
+    assert!(proposal
+        .shared_root_downgrades
+        .iter()
+        .any(|p| p == "<winLocalAppData>/rmmz-game/User Data"));
+    assert!(proposal.suggested_rule.scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f)
+            if f.root == "<winLocalAppData>/rmmz-game/User Data"
+            && f.policy == FileScopePolicy::ExplicitFiles
+            && f.include == vec!["custom_slot1.sav"]
+    )));
+
+    let telemetry = proposal
+        .registry_evaluations
+        .iter()
+        .find(|r| r.template_key_path.ends_with("TelemetryOnly"))
+        .unwrap();
+    assert_eq!(telemetry.verdict, CandidateVerdict::ConfigOnly);
+
+    assert!(proposal.suggested_rule.scopes.iter().any(|s| matches!(
+        s,
+        ScopeRule::Registry(r)
+            if r.root.ends_with("RealProgress")
+            && r.exclude_values.iter().any(|v| v == "unity_connect.*")
+    )));
 }
