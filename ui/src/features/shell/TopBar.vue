@@ -28,7 +28,7 @@ function navClass(view: MainNavView) {
         <Gamepad2 :size="20" class="text-brand" />
         <span>GameSaver</span>
         <span class="rounded bg-brand/15 px-1.5 py-0.5 text-[10px] font-semibold text-blue-300">
-          v2
+          v2.1
         </span>
       </button>
 
