@@ -62,6 +62,10 @@ pub fn library_list_games(
     state: State<'_, DesktopAppState>,
 ) -> Result<Vec<GameListItem>, AppErrorPayload> {
     let games = state.vault.list_games()?;
+    let latest_snaps = state
+        .vault
+        .latest_snapshot_timestamps()
+        .unwrap_or_default();
     let mut out = Vec::with_capacity(games.len());
     for g in games {
         let local_body_present = is_local_body_present(&g);
@@ -76,6 +80,10 @@ pub fn library_list_games(
             .list_branches(&g.game_id)
             .map(|bs| bs.iter().any(|b| b.is_conflict))
             .unwrap_or(false);
+        let last_activity_at = latest_snaps
+            .get(&g.game_id)
+            .copied()
+            .unwrap_or(g.created_at);
         out.push(GameListItem {
             game_id: g.game_id,
             display_name: g.display_name,
@@ -89,6 +97,8 @@ pub fn library_list_games(
             local_body_present,
             pending_suggestion_count,
             has_conflict_branch,
+            created_at: g.created_at,
+            last_activity_at,
             updated_at: g.updated_at,
         });
     }

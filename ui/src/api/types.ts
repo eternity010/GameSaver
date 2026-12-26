@@ -71,6 +71,8 @@ export interface GameListItem {
   localBodyPresent?: boolean;
   pendingSuggestionCount: number;
   hasConflictBranch: boolean;
+  createdAt?: number;
+  lastActivityAt?: number;
   updatedAt: number;
 }
 

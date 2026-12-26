@@ -21,6 +21,8 @@ pub struct GameListItem {
     pub local_body_present: bool,
     pub pending_suggestion_count: usize,
     pub has_conflict_branch: bool,
+    pub created_at: i64,
+    pub last_activity_at: i64,
     pub updated_at: i64,
 }
 

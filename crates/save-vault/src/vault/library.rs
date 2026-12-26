@@ -70,6 +70,22 @@ impl Vault {
         Ok(rows)
     }
 
+    /// 一次性查询全部游戏最近一次快照的时间戳（用于「最近活跃」排序，避免改名/重装干扰顺序）
+    pub fn latest_snapshot_timestamps(
+        &self,
+    ) -> Result<std::collections::HashMap<String, i64>, VaultError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT game_id, MAX(created_at) FROM snapshots GROUP BY game_id")?;
+        let mut out = std::collections::HashMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (gid, ts) = row?;
+            out.insert(gid, ts);
+        }
+        Ok(out)
+    }
+
     pub fn update_game_install_root(&self, game_id: &str, new_root: &Path) -> Result<(), VaultError> {
         let now = now_unix();
         let conn = self.conn.lock().unwrap();

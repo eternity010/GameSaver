@@ -41,6 +41,7 @@ import { useSettingsStore } from "../../stores/settings";
 describe("Steam-Like Unified Game Library, In-Place Install & Cloud Version Lifecycle", () => {
   beforeEach(() => {
     mockCtrl.reset();
+    localStorage.clear();
     openDialogMock.mockReset().mockResolvedValue(null);
     document.body.innerHTML = "";
     setActivePinia(createPinia());
@@ -387,10 +388,37 @@ describe("Steam-Like Unified Game Library, In-Place Install & Cloud Version Life
     expect(library.uninstalledCount).toBe(2);
     expect(library.attentionCount).toBe(1);
 
-    // 验证总览页排序切换（按名称 A-Z）
+    // 验证总览页排序切换（按名称 A-Z）且持久化，侧栏保持独立分组与稳定 A-Z 不乱跳
     await wrapper.find('[data-testid="overview-sort-select"]').setValue("name");
     await flushPromises();
     expect(library.filteredGames[0].gameId).toBe("archived_rpg");
+    expect(localStorage.getItem("gamesaver.v2.overviewSort")).toBe("name");
+
+    // 侧栏「全部」视图下自动分成 待处理 / 可启动 / 未安装 三个独立可折叠分组
+    expect(wrapper.find('[data-testid="rail-section-attention"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="rail-section-playable"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="rail-section-uninstalled"]').exists()).toBe(true);
+
+    // 收藏置顶 ⭐：立刻升至侧栏「收藏」组与总览页首位，并持久化至 localStorage
+    await wrapper.find('[data-testid="rail-fav-btn-ready_game"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="rail-section-favorites"]').exists()).toBe(true);
+    expect(library.filteredGames[0].gameId).toBe("ready_game");
+    expect(JSON.parse(localStorage.getItem("gamesaver.v2.favoriteGameIds") ?? "[]")).toEqual([
+      "ready_game",
+    ]);
+
+    // 折叠侧栏「未安装」分组并验证持久化
+    await wrapper.find('[data-testid="rail-section-toggle-uninstalled"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="rail-item-archived_rpg"]').exists()).toBe(false);
+    await wrapper.find('[data-testid="rail-section-toggle-uninstalled"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="rail-item-archived_rpg"]').exists()).toBe(true);
+
+    // 取消收藏恢复正常顺序，继续校验筛选标签
+    await wrapper.find('[data-testid="rail-fav-btn-ready_game"]').trigger("click");
+    await flushPromises();
 
     await wrapper.find('[data-testid="rail-filter-uninstalled"]').trigger("click");
     await flushPromises();

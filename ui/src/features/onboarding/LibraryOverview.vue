@@ -9,6 +9,7 @@ import {
   ImagePlus,
   ShieldCheck,
   Sparkles,
+  Star,
 } from "lucide-vue-next";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
 import { useBodyStore } from "../../stores/bodyStore";
@@ -65,9 +66,10 @@ function cloudSizeLabel(gameId: string): string | null {
             data-testid="overview-sort-select"
             class="bg-transparent text-xs text-white focus:outline-none cursor-pointer"
           >
-            <option value="updated" class="bg-surface">最近更新</option>
-            <option value="playable" class="bg-surface">可启动优先</option>
+            <option value="activity" class="bg-surface">最近活跃</option>
             <option value="name" class="bg-surface">名称 A–Z</option>
+            <option value="added" class="bg-surface">最近添加</option>
+            <option value="playable" class="bg-surface">可启动优先</option>
           </select>
         </label>
         <button
@@ -119,15 +121,31 @@ function cloudSizeLabel(gameId: string): string | null {
             >
               {{ game.platformSource }}
             </span>
-            <button
-              type="button"
-              :data-testid="`overview-edit-cover-${game.gameId}`"
-              class="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md bg-slate-950/75 px-2 py-1 text-[10px] font-medium text-slate-200 opacity-0 backdrop-blur-xs transition hover:bg-brand hover:text-white group-hover:opacity-100 cursor-pointer"
-              @click.stop="library.openCoverPicker(game.gameId)"
-            >
-              <ImagePlus :size="11" />
-              换封面
-            </button>
+            <div class="absolute right-2.5 top-2.5 flex items-center gap-1">
+              <button
+                type="button"
+                :data-testid="`overview-fav-btn-${game.gameId}`"
+                :title="library.isFavorite(game.gameId) ? '取消收藏置顶' : '收藏并置顶'"
+                :class="[
+                  'inline-flex items-center justify-center rounded-md bg-slate-950/75 p-1 backdrop-blur-xs transition cursor-pointer',
+                  library.isFavorite(game.gameId)
+                    ? 'text-amber-400 opacity-100'
+                    : 'text-slate-300 opacity-0 hover:text-amber-300 group-hover:opacity-100',
+                ]"
+                @click.stop="library.toggleFavorite(game.gameId)"
+              >
+                <Star :size="12" :class="library.isFavorite(game.gameId) ? 'fill-amber-400' : ''" />
+              </button>
+              <button
+                type="button"
+                :data-testid="`overview-edit-cover-${game.gameId}`"
+                class="inline-flex items-center gap-1 rounded-md bg-slate-950/75 px-2 py-1 text-[10px] font-medium text-slate-200 opacity-0 backdrop-blur-xs transition hover:bg-brand hover:text-white group-hover:opacity-100 cursor-pointer"
+                @click.stop="library.openCoverPicker(game.gameId)"
+              >
+                <ImagePlus :size="11" />
+                换封面
+              </button>
+            </div>
           </div>
 
           <div class="px-4 pt-3">

@@ -591,4 +591,20 @@ fn fresh_install_restore_skips_partial_pre_restore_when_remaining_scope_matches_
         fs::read(appdata_dir.join("profile.dat")).unwrap(),
         b"appdata-profile-v1"
     );
+
+    // 3. 验证 latest_snapshot_timestamps 反映真实快照时间，改名不干扰最近活跃时间
+    let snap_ts_before = vault
+        .latest_snapshot_timestamps()
+        .unwrap()
+        .get("dual-scope")
+        .copied()
+        .unwrap();
+    vault.rename_game("dual-scope", "Dual Scope Renamed").unwrap();
+    let snap_ts_after = vault
+        .latest_snapshot_timestamps()
+        .unwrap()
+        .get("dual-scope")
+        .copied()
+        .unwrap();
+    assert_eq!(snap_ts_before, snap_ts_after);
 }
