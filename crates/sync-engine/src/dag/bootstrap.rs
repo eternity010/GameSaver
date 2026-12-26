@@ -157,7 +157,16 @@ impl SyncCoordinator {
             })?;
             registered_new = true;
         } else if let Some(new_root) = local_install_root {
-            let _ = self.vault.update_game_install_root(&target_game_id, &new_root);
+            let existing_src = existing
+                .as_ref()
+                .map(|g| g.platform_source.as_str())
+                .unwrap_or("local");
+            let _ = self.vault.update_game_managed_install(
+                &target_game_id,
+                &new_root,
+                local_executable_rel.as_deref(),
+                existing_src,
+            );
         }
 
         let mut rule_applied = false;

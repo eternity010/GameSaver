@@ -90,6 +90,7 @@ pub fn run() {
             commands::sync_publish_catalog,
             commands::sync_list_remote_catalog,
             commands::sync_bind_remote_game,
+            commands::sync_hydrate_cloud_library,
             commands::sync_get_conflict_comparison,
             commands::sync_resolve_conflict,
             commands::daemon_get_status,

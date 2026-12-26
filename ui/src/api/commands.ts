@@ -6,6 +6,7 @@ import type {
   BodyTransferRecordView,
   CaptureArmView,
   CapturedScreenFrame,
+  CloudHydrateReport,
   ConflictComparisonView,
   ConflictResolutionChoice,
   ConflictResolutionResult,
@@ -199,6 +200,11 @@ export const syncBindRemoteGame = (
     localTargetPath: opts?.localTargetPath ?? null,
     applyRule: opts?.applyRule ?? true,
     restoreSaves: opts?.restoreSaves ?? true,
+  });
+export const syncHydrateCloudLibrary = (remoteId: string, forceRefreshBodies = false) =>
+  invoke<CloudHydrateReport>("sync_hydrate_cloud_library", {
+    remoteId,
+    forceRefreshBodies,
   });
 export const syncGetConflictComparison = (
   remoteId: string,

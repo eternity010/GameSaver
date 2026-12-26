@@ -46,7 +46,7 @@ describe("Settings: Optional Extensions & System Policies", () => {
     document.body.innerHTML = "";
   });
 
-  it("enables Body Archive Store by default and allows toggling visibility from SettingsPage", async () => {
+  it("keeps clean 3-tab Steam-like navigation and allows toggling cloud body module from SettingsPage", async () => {
     const pinia = createPinia();
     const wrapper = mount(App, {
       attachTo: document.body,
@@ -54,23 +54,29 @@ describe("Settings: Optional Extensions & System Policies", () => {
     });
     await flushPromises();
 
-    // 默认开启「本体云库」
-    expect(wrapper.text()).toContain("本体云库");
+    // 极简 3 导航：游戏库 / 云同步 / 设置（不再有重复的「本体云库」顶部导航）
+    const headerText = wrapper.find("header").text();
+    expect(headerText).toContain("游戏库");
+    expect(headerText).toContain("云同步");
+    expect(headerText).toContain("设置");
+    expect(headerText).not.toContain("本体云库");
 
     useLibraryStore(pinia).setView("settings");
     await flushPromises();
 
     const bodySwitch = wrapper.find('[data-testid="switch-body-ext"]');
     expect(bodySwitch.exists()).toBe(true);
-    // 可手动关闭隐藏
-    await bodySwitch.trigger("click");
-    await flushPromises();
-    expect(wrapper.find("header").text()).not.toContain("本体云库");
+    expect(bodySwitch.attributes("data-state")).toBe("checked");
 
-    // 再次打开恢复显示
+    // 可手动关闭并持久化
     await bodySwitch.trigger("click");
     await flushPromises();
-    expect(wrapper.find("header").text()).toContain("本体云库");
+    expect(bodySwitch.attributes("data-state")).toBe("unchecked");
+
+    // 再次打开恢复开启
+    await bodySwitch.trigger("click");
+    await flushPromises();
+    expect(bodySwitch.attributes("data-state")).toBe("checked");
     wrapper.unmount();
   });
 

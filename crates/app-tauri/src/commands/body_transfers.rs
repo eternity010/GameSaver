@@ -526,13 +526,17 @@ pub fn resolve_install_target(
 ) -> Result<PathBuf, AppErrorPayload> {
     if let Some(lg) = existing_game {
         if let Ok(lib_root) = require_managed_library_root(state) {
-            if gamesaver_rule_engine::path_starts_with_ci(&lg.install_root, &lib_root) {
+            if !lg.install_root.as_os_str().is_empty()
+                && gamesaver_rule_engine::path_starts_with_ci(&lg.install_root, &lib_root)
+            {
                 Ok(lg.install_root.clone())
             } else {
                 Ok(lib_root.join(safe_managed_folder_name(game_id)))
             }
-        } else {
+        } else if !lg.install_root.as_os_str().is_empty() {
             Ok(lg.install_root.clone())
+        } else {
+            Ok(require_managed_library_root(state)?.join(safe_managed_folder_name(game_id)))
         }
     } else {
         Ok(require_managed_library_root(state)?.join(safe_managed_folder_name(game_id)))

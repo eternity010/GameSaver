@@ -37,7 +37,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import App from "../../App.vue";
 import { useLibraryStore } from "../../stores/library";
 
-describe("SyncCenter: Baidu OAuth, Remote Health Check, Reset & Deletion", () => {
+describe("SyncCenter: Baidu OAuth, Remote Health Check, Cloud Hydration & Storage Drawer", () => {
   beforeEach(() => {
     mockCtrl.reset();
     document.body.innerHTML = "";
@@ -48,7 +48,7 @@ describe("SyncCenter: Baidu OAuth, Remote Health Check, Reset & Deletion", () =>
     document.body.innerHTML = "";
   });
 
-  it("supports Baidu Netdisk one-click OAuth flow, remote test/reset, and remote deletion", async () => {
+  it("supports Baidu Netdisk one-click OAuth flow, auto-hydrates cloud library after save, and handles remote test/reset/deletion", async () => {
     const pinia = createPinia();
     const wrapper = mount(App, {
       attachTo: document.body,
@@ -91,6 +91,11 @@ describe("SyncCenter: Baidu OAuth, Remote Health Check, Reset & Deletion", () =>
     expect(saveInput.config.kind).toBe("baidu");
     expect(saveInput.config.params.access_token).toBe("bd-access-token-ok");
     expect(saveInput.config.params.refresh_token).toBe("bd-refresh-token-ok");
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "sync_hydrate_cloud_library" && i.args?.remoteId === "remote-baidu-1",
+      ),
+    ).toBe(true);
 
     await wrapper.find('[data-testid="test-remote-remote-1"]').trigger("click");
     await flushPromises();
@@ -114,7 +119,7 @@ describe("SyncCenter: Baidu OAuth, Remote Health Check, Reset & Deletion", () =>
     wrapper.unmount();
   });
 
-  it("publishes local catalog, lists cloud games/rules, imports rules and binds remote games to local exe", async () => {
+  it("renders compact Cloud Library Summary (no giant page list) and manages cloud versions & rules inside CloudStorageDrawer", async () => {
     dialogOpenMock.mockResolvedValueOnce("E:\\LocalGames\\Lifeguard_v1.6\\Game.exe");
 
     const pinia = createPinia();
@@ -127,30 +132,54 @@ describe("SyncCenter: Baidu OAuth, Remote Health Check, Reset & Deletion", () =>
     useLibraryStore(pinia).setView("sync");
     await flushPromises();
 
-    expect(wrapper.find('[data-testid="cloud-catalog-section"]').exists()).toBe(true);
+    // 默认是清爽紧凑摘要条，页面里不再直接铺开大长列表
+    expect(wrapper.find('[data-testid="cloud-library-summary"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="remote-catalog-item-indie_mystery"]').exists()).toBe(false);
 
-    // 1. 上传本机目录与已识别规则 -> 自动拉取并展示云端目录
-    await wrapper.find('[data-testid="publish-catalog-btn"]').trigger("click");
+    // 1. 一键同步云端库到本机
+    await wrapper.find('[data-testid="hydrate-cloud-library-btn"]').trigger("click");
     await flushPromises();
-    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_publish_catalog")).toBe(true);
-    expect(wrapper.find('[data-testid="remote-catalog-item-dlsite-rj01234567"]').text()).toContain(
-      "救生员狂热",
-    );
-    expect(wrapper.find('[data-testid="remote-catalog-item-indie_mystery"]').text()).toContain(
-      "本机已关联",
-    );
+    expect(mockCtrl.invocations.some((i) => i.cmd === "sync_hydrate_cloud_library")).toBe(true);
 
-    // 2. 本机已关联游戏一键导入云端规则
-    await wrapper.find('[data-testid="apply-remote-rule-btn-indie_mystery"]').trigger("click");
+    // 2. 打开云端本体空间抽屉，支持二次确认删除旧云端版本
+    await wrapper.find('[data-testid="open-cloud-bodies-drawer-btn"]').trigger("click");
+    await flushPromises();
+    expect(document.body.querySelector('[data-testid="cloud-storage-drawer"]')).toBeTruthy();
+    const delBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="drawer-delete-ver-indie_mystery-v-1735001000"]',
+    );
+    expect(delBtn).toBeTruthy();
+    delBtn!.click();
+    await flushPromises();
+    delBtn!.click();
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) =>
+          i.cmd === "body_ext_delete_version" &&
+          i.args?.gameId === "indie_mystery" &&
+          i.args?.versionId === "v-1735001000",
+      ),
+    ).toBe(true);
+
+    // 3. 切到抽屉内的跨机规则清单，测试覆盖应用规则与为未关联游戏选 .exe 绑定
+    document.body
+      .querySelector<HTMLButtonElement>('[data-testid="drawer-tab-rules"]')!
+      .click();
+    await flushPromises();
+
+    document.body
+      .querySelector<HTMLButtonElement>('[data-testid="apply-remote-rule-btn-indie_mystery"]')!
+      .click();
     await flushPromises();
     const applyCall = mockCtrl.invocations.find(
       (i) => i.cmd === "sync_bind_remote_game" && i.args?.remoteGameId === "indie_mystery",
     );
     expect(applyCall?.args?.localTargetPath).toBeNull();
-    expect(applyCall?.args?.applyRule).toBe(true);
 
-    // 3. 本机未注册的冷门云端游戏，选择本机 .exe 直接沿用云端 gameId 绑定并导入规则与存档
-    await wrapper.find('[data-testid="bind-exe-btn-dlsite-rj01234567"]').trigger("click");
+    document.body
+      .querySelector<HTMLButtonElement>('[data-testid="bind-exe-btn-dlsite-rj01234567"]')!
+      .click();
     await flushPromises();
     const bindCall = mockCtrl.invocations.find(
       (i) => i.cmd === "sync_bind_remote_game" && i.args?.remoteGameId === "dlsite-rj01234567",

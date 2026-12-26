@@ -1,138 +1,99 @@
 <script setup lang="ts">
-import { open } from "@tauri-apps/plugin-dialog";
 import {
-  ArrowRight,
   CheckCircle2,
   CloudDownload,
   CloudUpload,
-  FileCode,
-  FolderOpen,
+  FolderArchive,
   Globe2,
+  HardDrive,
   Loader2,
-  ShieldCheck,
+  SlidersHorizontal,
 } from "lucide-vue-next";
 import { computed, ref, watch } from "vue";
-import type { RemoteCatalogItemView } from "../../api/types";
+import { useBodyStore } from "../../stores/bodyStore";
 import { useLibraryStore } from "../../stores/library";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
-import { extractErrorMessage, formatUnixTime } from "../../utils/format";
+import { extractErrorMessage, formatBytes } from "../../utils/format";
+import CloudStorageDrawer from "./CloudStorageDrawer.vue";
 
+const bodyStore = useBodyStore();
 const library = useLibraryStore();
 const sync = useSyncStore();
 const toast = useToastStore();
 
-const bindingGameId = ref<string | null>(null);
-const loadedOnce = ref(false);
+const drawerOpen = ref(false);
+const drawerInitialTab = ref<"bodies" | "rules">("bodies");
 
 const remote = computed(() => sync.primaryRemote);
+const bodyCards = computed(() => bodyStore.cardsForRemote(remote.value?.remoteId));
+const totalCloudBytes = computed(() => bodyStore.totalCloudBytes(remote.value?.remoteId));
+const lastHydrate = computed(() =>
+  remote.value ? bodyStore.lastHydrateByRemote[remote.value.remoteId] ?? null : null,
+);
+const hydrating = computed(() => bodyStore.isHydrating(remote.value?.remoteId));
+const unmatchedCatalogCount = computed(
+  () => sync.remoteCatalog.filter((i) => !i.localMatchedGameId).length,
+);
 
 watch(
   () => remote.value?.remoteId,
-  () => {
-    loadedOnce.value = false;
-    bindingGameId.value = null;
+  (rid) => {
+    drawerOpen.value = false;
+    if (rid) void bodyStore.hydrateFromDiskCache(rid);
   },
+  { immediate: true },
 );
+
+async function handleHydrateCloudLibrary() {
+  const target = remote.value;
+  if (!target) return;
+  try {
+    const [rep] = await Promise.all([
+      bodyStore.hydrateCloudLibrary(target.remoteId, { forceRefreshBodies: true }),
+      sync.loadRemoteCatalog(target.remoteId).catch(() => []),
+    ]);
+    await library.loadGames();
+    const parts: string[] = [];
+    if (rep.newlyRegistered > 0) parts.push(`新加入「未安装」${rep.newlyRegistered} 款`);
+    if (rep.steamAutoMatched > 0) parts.push(`自动匹配本机 Steam ${rep.steamAutoMatched} 款`);
+    if (rep.rulesImported > 0) parts.push(`导入云端规则 ${rep.rulesImported} 条`);
+    toast.push(
+      `已与「${target.name}」同步全库（云端共 ${rep.totalCloudGames} 款${parts.length ? ` · ${parts.join("，")}` : "，已全部对齐"}）`,
+      "success",
+      5000,
+    );
+  } catch (err) {
+    toast.push(`同步云端游戏库失败：${extractErrorMessage(err)}`, "error", 5000);
+  }
+}
 
 async function handlePublish() {
   const target = remote.value;
   if (!target) return;
   try {
     const res = await sync.publishCatalog(target.remoteId);
+    await sync.loadRemoteCatalog(target.remoteId);
     toast.push(
       `已将本机 ${res.publishedGames} 款游戏的目录与已识别存档规则上传至「${target.name}」`,
       "success",
       4500,
     );
-    if (remote.value?.remoteId === target.remoteId) {
-      await sync.loadRemoteCatalog(target.remoteId);
-      if (remote.value?.remoteId === target.remoteId) loadedOnce.value = true;
-    }
   } catch (err) {
-    toast.push(`上传平台目录失败：${extractErrorMessage(err)}`, "error", 5000);
+    toast.push(`上传本机目录失败：${extractErrorMessage(err)}`, "error", 5000);
   }
 }
 
-async function handleLoad() {
+async function openDrawer(tab: "bodies" | "rules") {
   const target = remote.value;
+  drawerInitialTab.value = tab;
+  drawerOpen.value = true;
   if (!target) return;
-  try {
-    const list = await sync.loadRemoteCatalog(target.remoteId);
-    if (remote.value?.remoteId !== target.remoteId) return;
-    loadedOnce.value = true;
-    if (!list.length) {
-      toast.push("云端尚无跨机游戏目录，可在主力机先点击「上传本机目录与规则」", "info");
-    } else {
-      toast.push(`已从「${target.name}」读取 ${list.length} 款云端游戏与规则`, "success");
-    }
-  } catch (err) {
-    if (remote.value?.remoteId === target.remoteId) {
-      toast.push(`拉取云端目录失败：${extractErrorMessage(err)}`, "error", 5000);
-    }
+  if (tab === "rules" && !sync.remoteCatalog.length) {
+    void sync.loadRemoteCatalog(target.remoteId).catch(() => {});
+  } else if (tab === "bodies" && !bodyCards.value.length) {
+    void bodyStore.loadStore(target.remoteId, { forceRefresh: false }).catch(() => {});
   }
-}
-
-async function bindWithTarget(item: RemoteCatalogItemView, localTargetPath: string | null) {
-  const target = remote.value;
-  if (!target) return;
-  bindingGameId.value = item.gameId;
-  try {
-    const rep = await sync.bindRemoteGame(target.remoteId, item.gameId, {
-      localTargetPath,
-      applyRule: true,
-      restoreSaves: true,
-    });
-    await library.loadGames();
-    const parts: string[] = [];
-    if (rep.registeredNew) parts.push("已绑定并注册到本机");
-    if (rep.ruleApplied) parts.push("已导入云端存档规则");
-    if (rep.savesRestored) parts.push("已恢复最新云端存档");
-    toast.push(
-      `${item.displayName}：${parts.length ? parts.join("，") : "已同步最新状态"}`,
-      "success",
-      5000,
-    );
-  } catch (err) {
-    toast.push(`跨机导入失败：${extractErrorMessage(err)}`, "error", 5000);
-  } finally {
-    bindingGameId.value = null;
-  }
-}
-
-async function handlePickExe(item: RemoteCatalogItemView) {
-  try {
-    const picked = await open({
-      directory: false,
-      multiple: false,
-      title: `为「${item.displayName}」选择本机启动程序 (.exe)`,
-      filters: [{ name: "游戏可执行文件", extensions: ["exe"] }],
-    });
-    if (typeof picked === "string" && picked) {
-      await bindWithTarget(item, picked);
-    }
-  } catch (err) {
-    toast.push(`选择文件失败：${extractErrorMessage(err)}`, "error");
-  }
-}
-
-async function handlePickDir(item: RemoteCatalogItemView) {
-  try {
-    const picked = await open({
-      directory: true,
-      multiple: false,
-      title: `为「${item.displayName}」选择本机安装目录`,
-    });
-    if (typeof picked === "string" && picked) {
-      await bindWithTarget(item, picked);
-    }
-  } catch (err) {
-    toast.push(`选择目录失败：${extractErrorMessage(err)}`, "error");
-  }
-}
-
-function openLocalWorkbench(gameId: string) {
-  library.selectGame(gameId);
 }
 </script>
 
@@ -143,20 +104,20 @@ function openLocalWorkbench(gameId: string) {
     class="rounded-xl border border-slate-800 bg-surface p-5 text-xs"
   >
     <div class="flex flex-wrap items-start justify-between gap-3">
-      <div>
+      <div class="min-w-0 flex-1">
         <h2 class="flex items-center gap-1.5 text-sm font-semibold text-white">
           <Globe2 :size="15" class="text-live" />
-          跨机游戏目录与已识别存档规则同步
+          云端游戏库与存储同步
         </h2>
         <p class="mt-1 text-xs text-slate-400">
-          同步各设备的游戏清单与跨机可移植规则（含冷门游戏学习或手配的存档路径）。在新电脑上拉取后绑定本机目录即可直接复用规则与存档，无需重复识别。
+          登录云端后自动将全部云端游戏（含单机本体、封面与存档规则）同步到「游戏库 → 未安装」，点进任意游戏即可原地一键安装。
         </p>
       </div>
 
       <div class="flex shrink-0 flex-wrap items-center gap-2">
         <button
           type="button"
-          :disabled="sync.catalogPublishing || sync.catalogLoading"
+          :disabled="sync.catalogPublishing || hydrating"
           data-testid="publish-catalog-btn"
           class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-canvas px-3 py-1.5 text-xs text-slate-200 hover:bg-elevated disabled:opacity-45 cursor-pointer"
           @click="handlePublish"
@@ -168,116 +129,90 @@ function openLocalWorkbench(gameId: string) {
 
         <button
           type="button"
-          :disabled="sync.catalogLoading || sync.catalogPublishing"
-          data-testid="load-remote-catalog-btn"
+          :disabled="hydrating || sync.catalogPublishing"
+          data-testid="hydrate-cloud-library-btn"
           class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 cursor-pointer"
-          @click="handleLoad"
+          @click="handleHydrateCloudLibrary"
         >
-          <Loader2 v-if="sync.catalogLoading" :size="13" class="animate-spin" />
+          <Loader2 v-if="hydrating" :size="13" class="animate-spin" />
           <CloudDownload v-else :size="13" />
-          {{ sync.catalogLoading ? "拉取中..." : "拉取云端游戏目录" }}
+          {{ hydrating ? "正在同步全库..." : "一键同步云端库到本机" }}
         </button>
       </div>
     </div>
 
+    <!-- 紧凑摘要统计条（彻底取代旧版占满整屏的长列表） -->
     <div
-      v-if="sync.remoteCatalog.length"
-      class="mt-4 space-y-2"
+      data-testid="cloud-library-summary"
+      class="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3"
     >
-      <div
-        v-for="item in sync.remoteCatalog"
-        :key="item.gameId"
-        :data-testid="`remote-catalog-item-${item.gameId}`"
-        class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-canvas px-3.5 py-3"
-      >
-        <div class="min-w-0 flex-1 space-y-1">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-semibold text-white">{{ item.displayName }}</span>
-            <span class="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-              {{ item.gameId }}
-            </span>
-            <span
-              v-if="item.hasRule"
-              class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2 py-0.5 text-[10px] font-medium text-guard"
-            >
-              <ShieldCheck :size="11" />
-              含云端规则{{ item.ruleSource ? ` (${item.ruleSource})` : "" }}
-            </span>
-            <span
-              v-else
-              class="rounded-full bg-elevated px-2 py-0.5 text-[10px] text-slate-400"
-            >
-              无规则
-            </span>
-            <span
-              v-if="item.localMatchedGameId"
-              class="inline-flex items-center gap-1 rounded-full bg-brand/15 px-2 py-0.5 text-[10px] font-medium text-blue-300"
-            >
-              <CheckCircle2 :size="11" />
-              本机已关联
-            </span>
-          </div>
-          <div class="text-[11px] text-slate-500">
-            来源设备：{{ item.fromDeviceName }} · 分支 {{ item.activeBranch }} · 更新于
-            {{ formatUnixTime(item.updatedAt) }}
-          </div>
+      <div class="flex items-center justify-between rounded-lg border border-slate-800 bg-canvas px-3.5 py-2.5">
+        <div class="flex items-center gap-2 text-slate-400">
+          <FolderArchive :size="14" class="text-live" />
+          <span>云端本体包</span>
         </div>
+        <div class="text-right">
+          <span class="font-semibold text-white">{{ bodyCards.length }} 款</span>
+          <span v-if="totalCloudBytes > 0" class="ml-1.5 font-mono text-[11px] text-slate-400">
+            {{ formatBytes(totalCloudBytes) }}
+          </span>
+        </div>
+      </div>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
-          <template v-if="item.localMatchedGameId">
-            <button
-              v-if="item.hasRule"
-              type="button"
-              :disabled="bindingGameId === item.gameId"
-              :data-testid="`apply-remote-rule-btn-${item.gameId}`"
-              class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-45 cursor-pointer"
-              @click="bindWithTarget(item, null)"
-            >
-              <Loader2 v-if="bindingGameId === item.gameId" :size="12" class="animate-spin" />
-              {{ item.localHasRule ? "覆盖应用云端规则" : "一键导入云端规则" }}
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-surface px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-elevated cursor-pointer"
-              @click="openLocalWorkbench(item.localMatchedGameId)"
-            >
-              打开工作台
-              <ArrowRight :size="11" />
-            </button>
-          </template>
+      <div class="flex items-center justify-between rounded-lg border border-slate-800 bg-canvas px-3.5 py-2.5">
+        <div class="flex items-center gap-2 text-slate-400">
+          <HardDrive :size="14" class="text-guard" />
+          <span>本机游戏库</span>
+        </div>
+        <div class="text-right text-[11px] text-slate-300">
+          <strong class="text-white">{{ library.playableCount }}</strong> 可启动 ·
+          <strong class="text-slate-200">{{ library.uninstalledCount }}</strong> 未安装
+        </div>
+      </div>
 
-          <template v-else>
-            <button
-              type="button"
-              :disabled="bindingGameId === item.gameId"
-              :data-testid="`bind-exe-btn-${item.gameId}`"
-              class="inline-flex items-center gap-1 rounded-lg bg-guard px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-45 cursor-pointer"
-              @click="handlePickExe(item)"
-            >
-              <Loader2 v-if="bindingGameId === item.gameId" :size="12" class="animate-spin" />
-              <FileCode v-else :size="12" />
-              选本机 .exe 绑定导入
-            </button>
-            <button
-              type="button"
-              :disabled="bindingGameId === item.gameId"
-              :data-testid="`bind-dir-btn-${item.gameId}`"
-              class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-45 cursor-pointer"
-              @click="handlePickDir(item)"
-            >
-              <FolderOpen :size="12" class="text-amber-300" />
-              选目录绑定
-            </button>
-          </template>
+      <div class="flex items-center justify-between rounded-lg border border-slate-800 bg-canvas px-3.5 py-2.5">
+        <div class="flex items-center gap-2 text-slate-400">
+          <CheckCircle2 :size="14" class="text-brand" />
+          <span>跨机对齐状态</span>
+        </div>
+        <div class="text-right text-[11px]">
+          <span v-if="unmatchedCatalogCount > 0" class="font-medium text-amber-300">
+            {{ unmatchedCatalogCount }} 款待绑定
+          </span>
+          <span v-else-if="lastHydrate" class="text-guard">
+            已同步 ({{ lastHydrate.totalCloudGames }} 款)
+          </span>
+          <span v-else class="text-slate-400">就绪</span>
         </div>
       </div>
     </div>
 
-    <div
-      v-else-if="loadedOnce"
-      class="mt-3 rounded-lg border border-dashed border-slate-800 bg-canvas px-4 py-3 text-[11px] text-slate-500"
-    >
-      云端「{{ remote.name }}」尚无设备目录文件（`gamesaver-v2/catalog/`）。点击「上传本机目录与规则」或执行一次存档同步后将自动生成。
+    <div class="mt-3 flex flex-wrap items-center justify-end gap-2">
+      <button
+        type="button"
+        data-testid="open-cloud-bodies-drawer-btn"
+        class="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-canvas px-2.5 py-1 text-[11px] text-slate-300 hover:bg-elevated hover:text-white cursor-pointer"
+        @click="openDrawer('bodies')"
+      >
+        <FolderArchive :size="12" class="text-live" />
+        管理云端本体空间 ({{ bodyCards.length }})
+      </button>
+      <button
+        type="button"
+        data-testid="open-cloud-rules-drawer-btn"
+        class="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-canvas px-2.5 py-1 text-[11px] text-slate-300 hover:bg-elevated hover:text-white cursor-pointer"
+        @click="openDrawer('rules')"
+      >
+        <SlidersHorizontal :size="12" class="text-slate-400" />
+        高级：查看跨机规则明细
+      </button>
     </div>
+
+    <CloudStorageDrawer
+      v-if="remote"
+      v-model:open="drawerOpen"
+      :remote-id="remote.remoteId"
+      :initial-tab="drawerInitialTab"
+    />
   </div>
 </template>

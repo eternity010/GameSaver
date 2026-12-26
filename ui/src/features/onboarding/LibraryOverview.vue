@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  ArrowUpDown,
   Cloud,
+  CloudDownload,
   FolderSearch,
   GitBranch,
   ImagePlus,
@@ -9,17 +11,27 @@ import {
   Sparkles,
 } from "lucide-vue-next";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
+import { useBodyStore } from "../../stores/bodyStore";
 import { useLibraryStore } from "../../stores/library";
 import { useSessionStore } from "../../stores/session";
+import { useSyncStore } from "../../stores/sync";
+import { formatBytes } from "../../utils/format";
 
+const bodyStore = useBodyStore();
 const library = useLibraryStore();
 const session = useSessionStore();
+const sync = useSyncStore();
 
 const FILTER_LABELS: Record<string, string> = {
   playable: "可启动",
   uninstalled: "未安装",
   attention: "待处理",
 };
+
+function cloudSizeLabel(gameId: string): string | null {
+  const card = bodyStore.cardForGame(sync.primaryRemote?.remoteId, gameId);
+  return card ? formatBytes(card.latestArchiveBytes) : null;
+}
 </script>
 
 <template>
@@ -45,14 +57,28 @@ const FILTER_LABELS: Record<string, string> = {
           零拷贝原地纳管 Steam / Epic / GOG / 本地目录游戏，L0/L1 命中即秒级守护，未知游戏首次游玩无感学习。
         </p>
       </div>
-      <button
-        type="button"
-        class="flex items-center gap-2 rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 cursor-pointer"
-        @click="library.scanDialogOpen = true"
-      >
-        <FolderSearch :size="16" />
-        扫描 / 添加游戏
-      </button>
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-canvas px-2.5 py-2 text-xs text-slate-300">
+          <ArrowUpDown :size="13" class="text-slate-400" />
+          <select
+            v-model="library.sortBy"
+            data-testid="overview-sort-select"
+            class="bg-transparent text-xs text-white focus:outline-none cursor-pointer"
+          >
+            <option value="updated" class="bg-surface">最近更新</option>
+            <option value="playable" class="bg-surface">可启动优先</option>
+            <option value="name" class="bg-surface">名称 A–Z</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          class="flex items-center gap-2 rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 cursor-pointer"
+          @click="library.scanDialogOpen = true"
+        >
+          <FolderSearch :size="16" />
+          扫描 / 添加游戏
+        </button>
+      </div>
     </div>
 
     <div
@@ -108,7 +134,9 @@ const FILTER_LABELS: Record<string, string> = {
             <h3 class="truncate text-sm font-semibold text-white group-hover:text-blue-200">
               {{ game.displayName }}
             </h3>
-            <p class="mt-0.5 truncate text-[11px] text-slate-500">{{ game.installRoot }}</p>
+            <p class="mt-0.5 truncate text-[11px] text-slate-500">
+              {{ game.installRoot || "云端归档（本地未安装）" }}
+            </p>
           </div>
         </div>
 
@@ -139,11 +167,12 @@ const FILTER_LABELS: Record<string, string> = {
             待确认规则
           </span>
           <span
-            v-else-if="game.localBodyPresent === false && game.platformSource === 'managed_body'"
-            class="flex items-center gap-1 text-slate-400"
+            v-else-if="library.isCloudUninstalled(game)"
+            class="flex items-center gap-1 text-slate-300"
           >
-            <Cloud :size="13" />
-            未安装 · 云端归档
+            <CloudDownload v-if="cloudSizeLabel(game.gameId)" :size="13" class="text-brand" />
+            <Cloud v-else :size="13" class="text-slate-400" />
+            {{ cloudSizeLabel(game.gameId) ? `未安装 · ${cloudSizeLabel(game.gameId)}` : "未安装 · 云端归档" }}
           </span>
           <span
             v-else-if="game.localBodyPresent === false"

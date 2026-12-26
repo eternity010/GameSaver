@@ -10,7 +10,7 @@ import {
   AlertDialogTitle,
 } from "reka-ui";
 import {
-  FolderArchive,
+  CloudDownload,
   FolderInput,
   FolderSync,
   HardDrive,
@@ -19,28 +19,24 @@ import {
   Trash2,
 } from "lucide-vue-next";
 import { computed, ref, watch } from "vue";
-import { bodyExtPackageGame } from "../../api/commands";
-import TransferProgressCard from "../../components/TransferProgressCard.vue";
+import { useInPlaceInstall } from "../../composables/useInPlaceInstall";
 import { useLibraryStore } from "../../stores/library";
-import { useNotificationsStore } from "../../stores/notifications";
 import { useSettingsStore } from "../../stores/settings";
-import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes } from "../../utils/format";
+import GameCloudBodySection from "./GameCloudBodySection.vue";
 
 const library = useLibraryStore();
-const notifications = useNotificationsStore();
 const vault = useVaultStore();
 const settings = useSettingsStore();
-const sync = useSyncStore();
 const toast = useToastStore();
+const { installing, installCloudBody } = useInPlaceInstall();
 
 const newDisplayName = ref("");
 const savingName = ref(false);
 const newInstallRoot = ref("");
 const savingRoot = ref(false);
-const packaging = ref(false);
 const migrating = ref(false);
 const uninstalling = ref(false);
 const uninstallConfirmOpen = ref(false);
@@ -50,12 +46,6 @@ const isOfficialPlatform = computed(() =>
 );
 const isManagedBody = computed(() => vault.game?.platform_source === "managed_body");
 const isLocalStandalone = computed(() => vault.game?.platform_source === "local");
-const uploadTask = computed(() =>
-  vault.game ? notifications.latestVisibleTaskForGame(vault.game.game_id, "body_upload") : null,
-);
-const isUploadingBody = computed(
-  () => packaging.value || uploadTask.value?.status === "running",
-);
 
 const storageModeLabel = computed(() => {
   if (isManagedBody.value) return "统一单机托管库（副本集中管理）";
@@ -138,56 +128,6 @@ async function handleUninstallManaged() {
     uninstalling.value = false;
   }
 }
-
-async function handleQuickPackageBody() {
-  if (!vault.game) return;
-  const remote = sync.primaryRemote;
-  if (!remote) {
-    toast.push("请先在「云同步」配置并解锁远端存储", "warn");
-    return;
-  }
-  const gameId = vault.game.game_id;
-  const remoteId = remote.remoteId;
-  packaging.value = true;
-  try {
-    const manifest = await bodyExtPackageGame(remoteId, gameId);
-    toast.push(
-      `纯净本体已上传至云端商店（${manifest.file_count} 文件，归档 ${formatBytes(manifest.archive_bytes)}，已自动排除存档）`,
-      "success",
-    );
-  } catch (err) {
-    toast.push(`打包上传失败：${extractErrorMessage(err)}`, "error");
-  } finally {
-    packaging.value = false;
-  }
-}
-
-async function handleCancelTransfer(transferId: string) {
-  try {
-    await notifications.cancelTransfer(transferId);
-    toast.push("已请求取消上传并保留可用暂存检查点", "info");
-  } catch (err) {
-    toast.push(`取消失败：${extractErrorMessage(err)}`, "error");
-  }
-}
-
-async function handleRetryTransfer(transferId: string) {
-  try {
-    const res = await notifications.retryTransfer(transferId);
-    toast.push(`${res.gameName}：${res.stage}`, "success");
-  } catch (err) {
-    toast.push(`续传失败：${extractErrorMessage(err)}`, "error");
-  }
-}
-
-async function handleDiscardTransfer(transferId: string) {
-  try {
-    const res = await notifications.discardTransfer(transferId);
-    toast.push(`已清理暂存归档（释放 ${formatBytes(res.reclaimedBytes)}）`, "info");
-  } catch (err) {
-    toast.push(`清理失败：${extractErrorMessage(err)}`, "error");
-  }
-}
 </script>
 
 <template>
@@ -214,7 +154,9 @@ async function handleDiscardTransfer(transferId: string) {
             >
               {{ storageModeLabel }}
             </span>
-            <span class="font-mono text-[11px] text-slate-500">{{ vault.game.install_root }}</span>
+            <span class="font-mono text-[11px] text-slate-500">
+              {{ vault.game.install_root || "未绑定本地路径（云端归档）" }}
+            </span>
           </div>
         </div>
 
@@ -245,14 +187,17 @@ async function handleDiscardTransfer(transferId: string) {
           <button
             v-else-if="isManagedBody && !vault.localBodyPresent"
             type="button"
-            data-testid="env-reinstall-store-btn"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
-            @click="library.setView('body_ext')"
+            :disabled="installing"
+            data-testid="env-reinstall-body-btn"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+            @click="installCloudBody(vault.game.game_id)"
           >
-            前往本体云库下载安装
+            <CloudDownload :size="13" />
+            {{ installing ? "正在下载安装..." : "原地一键下载安装" }}
           </button>
         </div>
       </div>
+
       <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-4">
         <span class="flex items-center gap-1 text-xs text-slate-400">
           <Pencil :size="12" />
@@ -306,48 +251,8 @@ async function handleDiscardTransfer(transferId: string) {
       </div>
     </div>
 
-    <!-- 本体云库打包上传入口 -->
-    <div
-      v-if="settings.settings.bodyArchiveExtensionEnabled"
-      class="rounded-xl border border-slate-800 bg-surface p-5"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h4 class="flex items-center gap-1.5 text-sm font-semibold text-white">
-            <FolderArchive :size="15" class="text-live" />
-            上传纯净本体到「本体云库」
-          </h4>
-          <p class="mt-1 text-xs text-slate-400">
-            自动通过 Vault 排除所有受保护存档目录，并同步上传游戏封面与规则，供其他设备在本体云库一键安装。
-          </p>
-        </div>
-        <button
-          type="button"
-          :disabled="isUploadingBody || !vault.localBodyPresent"
-          class="rounded-lg border border-slate-700 bg-elevated px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
-          @click="handleQuickPackageBody"
-        >
-          {{
-            isUploadingBody
-              ? uploadTask
-                ? `正在上传 (${uploadTask.percent}%)...`
-                : "正在排除存档并上传..."
-              : "上传纯净本体包"
-          }}
-        </button>
-      </div>
-      <TransferProgressCard
-        v-if="uploadTask"
-        :task="uploadTask"
-        :busy="Boolean(notifications.busyTransferIds[uploadTask.transferId])"
-        :cancelling="Boolean(notifications.cancellingTransferIds[uploadTask.transferId])"
-        test-id="body-upload-progress"
-        class="mt-3"
-        @cancel="handleCancelTransfer"
-        @retry="handleRetryTransfer"
-        @discard="handleDiscardTransfer"
-      />
-    </div>
+    <!-- 单游戏云端纯净本体与版本管理 -->
+    <GameCloudBodySection />
 
     <!-- 卸载本地托管本体确认框 -->
     <AlertDialogRoot v-model:open="uninstallConfirmOpen">

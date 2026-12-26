@@ -2,7 +2,6 @@
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { onMounted, onUnmounted } from "vue";
 import { APP_EVENTS, onAppEvent } from "./api/events";
-import BodyArchivePage from "./features/body-ext/BodyArchivePage.vue";
 import AddOrScanDialog from "./features/onboarding/AddOrScanDialog.vue";
 import GlobalDropOverlay from "./features/onboarding/GlobalDropOverlay.vue";
 import LibraryOverview from "./features/onboarding/LibraryOverview.vue";
@@ -42,6 +41,26 @@ onMounted(async () => {
     settings.load().catch(() => {}),
     notifications.hydrateBodyTransfers().catch(() => {}),
   ]);
+
+  // 已连接可用云端远端时：秒级回填本地本体缓存，并在后台静默水合云端新增游戏至「游戏库 → 未安装」
+  const primaryRemote = sync.primaryRemote;
+  if (primaryRemote && (!primaryRemote.e2eEnabled || primaryRemote.e2eUnlocked)) {
+    void bodyStore.hydrateFromDiskCache(primaryRemote.remoteId);
+    void bodyStore
+      .hydrateCloudLibrary(primaryRemote.remoteId, { forceRefreshBodies: false })
+      .then(async (rep) => {
+        if (rep.newlyRegistered > 0 || rep.steamAutoMatched > 0 || rep.rulesImported > 0) {
+          await library.loadGames();
+          if (rep.newlyRegistered > 0) {
+            toast.flash(
+              `已从云端自动同步 ${rep.newlyRegistered} 款游戏到「游戏库 → 未安装」`,
+              "info",
+            );
+          }
+        }
+      })
+      .catch(() => {});
+  }
 
   unlisteners.push(
     await onAppEvent(APP_EVENTS.DAEMON_STATUS_CHANGED, (p) => session.applyDaemonStatus(p)),
@@ -137,11 +156,6 @@ onUnmounted(() => {
           <LibraryOverview v-else />
         </template>
         <SyncCenterPage v-else-if="library.activeView === 'sync'" />
-        <BodyArchivePage
-          v-else-if="
-            library.activeView === 'body_ext' && settings.settings.bodyArchiveExtensionEnabled
-          "
-        />
         <SettingsPage v-else />
       </main>
     </div>

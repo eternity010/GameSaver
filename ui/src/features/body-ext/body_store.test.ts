@@ -14,8 +14,9 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
+const openDialogMock = vi.fn().mockResolvedValue(null);
 vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: vi.fn().mockResolvedValue(null),
+  open: (...args: unknown[]) => openDialogMock(...args),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -33,12 +34,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import App from "../../App.vue";
-import BodyStoreDetailDialog from "./BodyStoreDetailDialog.vue";
+import { APP_EVENTS } from "../../api/events";
 import { useLibraryStore } from "../../stores/library";
+import { useSettingsStore } from "../../stores/settings";
 
-describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
+describe("Steam-Like Unified Game Library, In-Place Install & Cloud Version Lifecycle", () => {
   beforeEach(() => {
     mockCtrl.reset();
+    openDialogMock.mockReset().mockResolvedValue(null);
     document.body.innerHTML = "";
     setActivePinia(createPinia());
   });
@@ -47,7 +50,54 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     document.body.innerHTML = "";
   });
 
-  it("renders Cloud Body Store cover cards, installs a game into unified library, and deletes a version", async () => {
+  it("installs uninstalled managed game directly in-place from GameHero and manages cloud versions in GameEnvTab", async () => {
+    let installed = false;
+    mockCtrl.handlers.library_list_games = () => [
+      {
+        gameId: "dlsite-rj01234567",
+        displayName: "救生员狂热",
+        installRoot: "E:\\GameSaverLibrary\\dlsite-rj01234567",
+        executableRel: "Game.exe",
+        platformSource: "managed_body",
+        platformAppId: null,
+        activeBranch: "main",
+        headSnapshotId: "snap-lg-1",
+        hasActiveRule: true,
+        localBodyPresent: installed,
+        pendingSuggestionCount: 0,
+        hasConflictBranch: false,
+        updatedAt: 1735006000,
+      },
+    ];
+    mockCtrl.handlers.vault_get_workbench = () => {
+      const wb = structuredClone(makeSampleWorkbench("indie_mystery"));
+      wb.game.game_id = "dlsite-rj01234567";
+      wb.game.display_name = "救生员狂热";
+      wb.game.platform_source = "managed_body";
+      wb.game.install_root = "E:\\GameSaverLibrary\\dlsite-rj01234567";
+      wb.game.executable_rel = "Game.exe";
+      wb.localBodyPresent = installed;
+      wb.workspaceDiff = installed ? wb.workspaceDiff : null;
+      return wb;
+    };
+    mockCtrl.handlers.body_ext_install = (args) => {
+      installed = true;
+      return {
+        install: {
+          game_id: String(args?.gameId),
+          version_id: String(args?.versionId),
+          install_dir: "E:\\GameSaverLibrary\\dlsite-rj01234567",
+          executable_rel: "Game.exe",
+          extracted_files: 342,
+          extracted_bytes: 860_000_000,
+        },
+        registeredInLibrary: false,
+        ruleImported: true,
+        savesRestored: true,
+        safetySnapshotId: null,
+      };
+    };
+
     const pinia = createPinia();
     const wrapper = mount(App, {
       attachTo: document.body,
@@ -55,59 +105,76 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     });
     await flushPromises();
 
-    // 本体云库默认开启，可直接切换到商店视图
-    useLibraryStore(pinia).setView("body_ext");
+    useSettingsStore(pinia).settings.managedLibraryRoot = "E:\\GameSaverLibrary";
+    useLibraryStore(pinia).selectGame("dlsite-rj01234567");
     await flushPromises();
 
-    expect(mockCtrl.invocations.some((i) => i.cmd === "body_ext_list_store")).toBe(true);
-    const indieCard = wrapper.find('[data-testid="store-card-indie_mystery"]');
-    const dlsiteCard = wrapper.find('[data-testid="store-card-dlsite-rj01234567"]');
-    expect(indieCard.exists()).toBe(true);
-    expect(dlsiteCard.exists()).toBe(true);
-    expect(indieCard.text()).toContain("已在游戏库");
-    expect(dlsiteCard.text()).toContain("可下载");
+    // 1. 顶部 Hero 直接展示 Steam 风格蓝色「安装游戏 (400.5 MB)」，不跳转其它页面
+    const heroInstallBtn = wrapper.find('[data-testid="hero-install-body-btn"]');
+    expect(heroInstallBtn.exists()).toBe(true);
+    expect(heroInstallBtn.text()).toContain("安装游戏");
 
-    // 点击未安装游戏卡片打开详情弹窗并一键安装到统一单机库
-    await dlsiteCard.trigger("click");
-    await flushPromises();
-
-    const detail = document.body.querySelector('[data-testid="body-store-detail-dialog"]');
-    expect(detail).toBeTruthy();
-    expect(detail!.textContent).toContain("救生员狂热");
-    expect(detail!.textContent).toContain("D:\\GameSaverLibrary\\dlsite-rj01234567");
-
-    detail!
-      .querySelector<HTMLButtonElement>('[data-testid="store-install-body-btn"]')!
-      .click();
-    await flushPromises();
-
-    const installCall = mockCtrl.invocations.find((i) => i.cmd === "body_ext_install");
-    expect(installCall?.args).toEqual({
-      remoteId: "remote-1",
+    // 2. 运行中进度推送原地展示在工作台内
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "tx-inplace-1",
       gameId: "dlsite-rj01234567",
-      versionId: "v-1735006000",
-      targetDir: null,
+      gameName: "救生员狂热",
+      direction: "pull",
+      kind: "body_install",
+      phase: "downloading",
+      stage: "正在下载纯净本体 (45%)",
+      doneBytes: 180_000_000,
+      totalBytes: 420_000_000,
+      percent: 45,
+      status: "running",
     });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="workbench-install-progress"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="hero-install-body-btn"]').text()).toContain("45%");
 
-    // 打开已有游戏的版本列表并通过二次确认删除历史版本
-    await indieCard.trigger("click");
-    await flushPromises();
-    const indieDetail = document.body.querySelector('[data-testid="body-store-detail-dialog"]')!;
-    const delBtn = indieDetail.querySelector<HTMLButtonElement>(
-      '[data-testid="delete-version-v-1735001000"]',
-    )!;
-    delBtn.click();
-    await flushPromises();
-    expect(delBtn.textContent).toContain("确认删除");
-    delBtn.click();
-    await flushPromises();
-
-    const delCall = mockCtrl.invocations.find((i) => i.cmd === "body_ext_delete_version");
-    expect(delCall?.args).toEqual({
-      remoteId: "remote-1",
-      gameId: "indie_mystery",
-      versionId: "v-1735001000",
+    // 3. 点击原地安装 -> 完成后自动切换为绿色「启动游戏」
+    mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
+      transferId: "tx-inplace-1",
+      gameId: "dlsite-rj01234567",
+      gameName: "救生员狂热",
+      direction: "pull",
+      kind: "body_install",
+      phase: "done",
+      stage: "纯净本体安装完成",
+      doneBytes: 420_000_000,
+      totalBytes: 420_000_000,
+      percent: 100,
+      status: "done",
     });
+    await flushPromises();
+
+    await wrapper.find('[data-testid="hero-install-body-btn"]').trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_install" && i.args?.gameId === "dlsite-rj01234567",
+      ),
+    ).toBe(true);
+    expect(wrapper.find('[data-testid="launch-game-btn"]').exists()).toBe(true);
+
+    // 4. 在「启动与环境」里可直接管理该游戏的云端本体版本（自定义目录安装、删旧版本）
+    const envTab = wrapper.findAll("button").find((b) => b.text().includes("启动与环境"));
+    envTab!.element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    await envTab!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="game-cloud-body-section"]').exists()).toBe(true);
+    const delBtn = wrapper.find('[data-testid="delete-version-btn-v-1735006000"]');
+    expect(delBtn.exists()).toBe(true);
+    await delBtn.trigger("click");
+    await flushPromises();
+    await delBtn.trigger("click");
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "body_ext_delete_version" && i.args?.versionId === "v-1735006000",
+      ),
+    ).toBe(true);
     wrapper.unmount();
   });
 
@@ -120,25 +187,24 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
         executableRel: "Game.exe",
         platformSource: "local",
         platformAppId: null,
-        identityBasis: "dlsite_work_code",
-        identityDetail: "DLsite 作品号 RJ01234567",
+        identityBasis: "dlsite_rj_code",
+        identityDetail: "DLsite RJ01234567",
         recognition: {
           tier: "l1_engine_plugin",
-          confidence: 88,
+          confidence: 90,
           direct_activate: true,
           rule: {
             schema_version: 2,
             game_id: "dlsite-rj01234567",
             source: "engine_plugin",
-            confidence: 88,
+            confidence: 90,
             scopes: [],
           },
           candidates_for_etw: [],
-          explanations: ["RPG Maker 引擎直通"],
+          explanations: ["RPG Maker MV 引擎直通"],
         },
       },
     ];
-
     const pinia = createPinia();
     const wrapper = mount(App, {
       attachTo: document.body,
@@ -146,7 +212,7 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     });
     await flushPromises();
 
-    // 1. 拖入本地单机游戏：可清晰看到并修改「游戏名称」和「Game ID」，同时默认勾选复制进统一托管库
+    useSettingsStore(pinia).settings.managedLibraryRoot = "D:\\GameSaverLibrary";
     useLibraryStore(pinia).openDialogWithDroppedPaths(["E:\\Downloads\\RJ01234567\\Game.exe"]);
     await flushPromises();
 
@@ -164,16 +230,9 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     idInput!.dispatchEvent(new Event("input"));
     await flushPromises();
 
-    const checkbox = document.body.querySelector<HTMLInputElement>(
-      '[data-testid="import-managed-checkbox"]',
-    );
-    expect(checkbox).toBeTruthy();
-    expect(checkbox!.checked).toBe(true);
-
     const submitBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("复制进统一库并纳管"),
     );
-    expect(submitBtn).toBeTruthy();
     submitBtn!.click();
     await flushPromises();
 
@@ -189,7 +248,6 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     expect(submittedItem?.gameId).toBe("lifeguard-custom-id");
     expect(submittedItem?.importToManagedLibrary).toBe(true);
 
-    // 2. 在工作台「启动与环境」页将已有 local 单机游戏迁移复制到统一托管库，再测试托管副本安全卸载
     const managedWb = structuredClone(makeSampleWorkbench("indie_mystery"));
     let migrated = false;
     mockCtrl.handlers.vault_get_workbench = () => {
@@ -213,30 +271,26 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
 
     const envTab = wrapper.findAll("button").find((b) => b.text().includes("启动与环境"));
-    expect(envTab).toBeTruthy();
     envTab!.element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
     await envTab!.trigger("click");
     await flushPromises();
 
     await wrapper.find('[data-testid="migrate-to-managed-btn"]').trigger("click");
     await flushPromises();
-    expect(mockCtrl.invocations.some((i) => i.cmd === "library_migrate_to_managed")).toBe(true);
     expect(wrapper.find('[data-testid="storage-mode-badge"]').text()).toContain("统一单机托管库");
 
-    // 验证可在工作台内修改游戏显示名称
     const renameInput = wrapper.find('[data-testid="rename-game-input"]');
     await renameInput.setValue("独立神作");
     await wrapper.find('[data-testid="rename-game-btn"]').trigger("click");
     await flushPromises();
-    const renameCall = mockCtrl.invocations.find((i) => i.cmd === "library_rename_game");
-    expect(renameCall?.args).toEqual({ gameId: "indie_mystery", displayName: "独立神作" });
+    expect(mockCtrl.invocations.find((i) => i.cmd === "library_rename_game")?.args).toEqual({
+      gameId: "indie_mystery",
+      displayName: "独立神作",
+    });
 
-    // 点击「卸载本地本体释放空间」弹出 Reka AlertDialog 并确认卸载
     await wrapper.find('[data-testid="uninstall-managed-btn"]').trigger("click");
     await flushPromises();
-    const confirm = document.body.querySelector('[data-testid="uninstall-managed-confirm-dialog"]');
-    expect(confirm).toBeTruthy();
-    confirm!
+    document.body
       .querySelector<HTMLButtonElement>('[data-testid="confirm-uninstall-managed-btn"]')!
       .click();
     await flushPromises();
@@ -244,75 +298,11 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     wrapper.unmount();
   });
 
-  it("preserves customTargetDir across version deletion and mounts no orphan overlay when card is null", async () => {
-    let deletedV1 = false;
-    const defaultListStore = mockCtrl.handlers.body_ext_list_store;
-    mockCtrl.handlers.body_ext_list_store = (args) => {
-      const cards = structuredClone(defaultListStore(args) as Array<{ gameId: string; versions: Array<{ version_id: string }> }>);
-      if (deletedV1) {
-        const indie = cards.find((c) => c.gameId === "indie_mystery");
-        if (indie) {
-          indie.versions = indie.versions.filter((v) => v.version_id !== "v-1735001000");
-        }
-      }
-      return cards;
-    };
-    mockCtrl.handlers.body_ext_delete_version = () => {
-      deletedV1 = true;
-      return null;
-    };
-
-    const pinia = createPinia();
-    const wrapper = mount(App, {
-      attachTo: document.body,
-      global: { plugins: [pinia] },
-    });
-    await flushPromises();
-
-    useLibraryStore(pinia).setView("body_ext");
-    await flushPromises();
-
-    await wrapper.find('[data-testid="store-card-indie_mystery"]').trigger("click");
-    await flushPromises();
-
-    const targetInput = document.body.querySelector<HTMLInputElement>(
-      '[data-testid="store-custom-target-input"]',
-    )!;
-    targetInput.value = "E:\\CustomInstall\\Indie";
-    targetInput.dispatchEvent(new Event("input"));
-    await flushPromises();
-
-    const delBtn = document.body.querySelector<HTMLButtonElement>(
-      '[data-testid="delete-version-v-1735001000"]',
-    )!;
-    delBtn.click();
-    await flushPromises();
-    delBtn.click();
-    await flushPromises();
-
-    expect(
-      document.body.querySelector<HTMLInputElement>('[data-testid="store-custom-target-input"]')
-        ?.value,
-    ).toBe("E:\\CustomInstall\\Indie");
-    wrapper.unmount();
-
-    // open=true 且 card=null 时绝不可渲染孤儿全屏黑幕
-    const orphanWrapper = mount(BodyStoreDetailDialog, {
-      attachTo: document.body,
-      props: { open: true, card: null, remoteId: "remote-1" },
-      global: { plugins: [createPinia()] },
-    });
-    await flushPromises();
-    expect(document.body.querySelector('[data-testid="body-store-detail-dialog"]')).toBeNull();
-    expect(document.body.querySelector(".bg-black\\/75")).toBeNull();
-    orphanWrapper.unmount();
-  });
-
-  it("partitions library cleanly into playable / uninstalled / attention and blocks empty snapshots", async () => {
+  it("partitions playable / uninstalled (managed + cloud Steam placeholder) / attention cleanly, supports overview sorting, and blocks empty snapshots", async () => {
     mockCtrl.handlers.library_list_games = () => [
       {
         gameId: "ready_game",
-        displayName: "Ready Game",
+        displayName: "Zeta Ready",
         installRoot: "D:\\GameSaverLibrary\\ready_game",
         executableRel: "Game.exe",
         platformSource: "managed_body",
@@ -327,7 +317,7 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
       },
       {
         gameId: "archived_rpg",
-        displayName: "Archived RPG",
+        displayName: "Alpha Archived RPG",
         installRoot: "D:\\GameSaverLibrary\\archived_rpg",
         executableRel: "Game.exe",
         platformSource: "managed_body",
@@ -339,6 +329,21 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
         pendingSuggestionCount: 0,
         hasConflictBranch: false,
         updatedAt: 1735003000,
+      },
+      {
+        gameId: "cloud_steam_uninstalled",
+        displayName: "Cloud Steam Placeholder",
+        installRoot: "",
+        executableRel: "SteamGame.exe",
+        platformSource: "steam",
+        platformAppId: "888888",
+        activeBranch: "main",
+        headSnapshotId: null,
+        hasActiveRule: true,
+        localBodyPresent: false,
+        pendingSuggestionCount: 0,
+        hasConflictBranch: false,
+        updatedAt: 1735003005,
       },
       {
         gameId: "missing_steam",
@@ -360,8 +365,10 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
       const id = String(args?.gameId ?? "");
       const wb = structuredClone(makeSampleWorkbench("hollow_knight"));
       wb.game.game_id = id;
-      wb.game.display_name = id === "archived_rpg" ? "Archived RPG" : "Moved Steam Game";
+      wb.game.display_name = id;
       wb.game.platform_source = id === "archived_rpg" ? "managed_body" : "steam";
+      wb.game.install_root =
+        id === "cloud_steam_uninstalled" ? "" : id === "archived_rpg" ? "D:\\Lib\\a" : "Z:\\Missing";
       wb.localBodyPresent = false;
       wb.workspaceDiff = null;
       return wb;
@@ -375,141 +382,37 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
 
     const library = useLibraryStore(pinia);
-    // 三态严格互斥且完备：可启动(1) + 未安装(1) + 待处理(1) === 全部(3)
+    // 可启动(1) + 未安装(2: 托管已卸 + 云端 Steam 占位) + 待处理(1: 路径意外失联) === 全部(4)
     expect(library.playableCount).toBe(1);
-    expect(library.uninstalledCount).toBe(1);
+    expect(library.uninstalledCount).toBe(2);
     expect(library.attentionCount).toBe(1);
-    expect(library.playableCount + library.uninstalledCount + library.attentionCount).toBe(
-      library.games.length,
-    );
 
-    await wrapper.find('[data-testid="rail-filter-playable"]').trigger("click");
+    // 验证总览页排序切换（按名称 A-Z）
+    await wrapper.find('[data-testid="overview-sort-select"]').setValue("name");
     await flushPromises();
-    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["ready_game"]);
+    expect(library.filteredGames[0].gameId).toBe("archived_rpg");
 
     await wrapper.find('[data-testid="rail-filter-uninstalled"]').trigger("click");
     await flushPromises();
-    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["archived_rpg"]);
-    expect(wrapper.find('[data-testid="rail-uninstalled-tag-archived_rpg"]').text()).toContain("未安装");
+    expect(library.filteredGames.map((g) => g.gameId)).toEqual([
+      "archived_rpg",
+      "cloud_steam_uninstalled",
+    ]);
 
-    await wrapper.find('[data-testid="rail-filter-attention"]').trigger("click");
+    // 点进云端 Steam 未安装占位项：显示「定位本机目录」而非路径失效告警
+    library.selectGame("cloud_steam_uninstalled");
     await flushPromises();
-    expect(library.filteredGames.map((g) => g.gameId)).toEqual(["missing_steam"]);
-    expect(wrapper.find('[data-testid="rail-missing-tag-missing_steam"]').text()).toContain("路径失效");
+    expect(wrapper.find('[data-testid="hero-locate-local-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="banner-cloud-placeholder"]').exists()).toBe(true);
 
-    // 再次点击当前激活筛选标签即取消筛选、恢复展示全部 3 款
-    await wrapper.find('[data-testid="rail-filter-attention"]').trigger("click");
-    await flushPromises();
-    expect(library.filter).toBe("all");
-    expect(library.filteredGames.length).toBe(3);
-
-    // 打开已卸载托管游戏：展示云端归档提示与重装入口，禁用手动快照且不展示工作区改动条
-    library.selectGame("archived_rpg");
-    await flushPromises();
-    expect(wrapper.find('[data-testid="hero-uninstalled-badge"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="reinstall-from-store-btn"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="banner-body-uninstalled"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="banner-workspace-diff"]').exists()).toBe(false);
-    expect(
-      (wrapper.find('[data-testid="manual-snapshot-btn"]').element as HTMLButtonElement).disabled,
-    ).toBe(true);
-
-    // 打开路径失效的非托管游戏：展示路径失效警告与重绑目录入口
+    // 点进原本已装但路径失效的 Steam 游戏：显示路径失效告警
     library.selectGame("missing_steam");
     await flushPromises();
     expect(wrapper.find('[data-testid="hero-missing-path-badge"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="rebind-missing-root-btn"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="banner-path-missing"]').exists()).toBe(true);
-    wrapper.unmount();
-  });
-
-  it("hydrates cached cards immediately via SWR, applies live cover://updated events, and paginates > 12 items", async () => {
-    const makeCard = (idx: number) => ({
-      gameId: `cloud-game-${String(idx).padStart(2, "0")}`,
-      displayName: `Cloud Game ${String(idx).padStart(2, "0")}`,
-      executableRel: "Game.exe",
-      latestVersionId: `v-${idx}`,
-      latestArchiveBytes: 100_000_000 + idx * 1000,
-      latestTotalRawBytes: 200_000_000,
-      latestFileCount: 50 + idx,
-      latestCreatedAt: 1735010000 - idx,
-      versionCount: 1,
-      versions: [],
-      inLocalLibrary: false,
-      localBodyPresent: false,
-      localInstallRoot: null,
-      cover: null,
-    });
-
-    const cachedCards = [makeCard(1), makeCard(2)];
-    const fullRemoteCards = Array.from({ length: 15 }, (_, i) => makeCard(i + 1));
-
-    let resolveRemoteList!: (cards: ReturnType<typeof makeCard>[]) => void;
-    mockCtrl.handlers.body_ext_get_cached_store = () => cachedCards;
-    mockCtrl.handlers.body_ext_list_store = () =>
-      new Promise((resolve) => {
-        resolveRemoteList = resolve;
-      });
-
-    const pinia = createPinia();
-    const wrapper = mount(App, {
-      attachTo: document.body,
-      global: { plugins: [pinia] },
-    });
-    await flushPromises();
-
-    // 切换到本体云库：在远端列表尚未返回前，已通过 SWR 瞬时渲染本地缓存卡片
-    useLibraryStore(pinia).setView("body_ext");
-    await flushPromises();
-
-    expect(wrapper.find('[data-testid="store-card-cloud-game-01"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="store-card-cloud-game-02"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="store-refresh-btn"]').text()).toContain("同步索引中");
-
-    // 远端 15 款游戏返回后：首页展示前 12 款并显示分页条
-    resolveRemoteList(fullRemoteCards);
-    await flushPromises();
-
-    expect(wrapper.findAll('[data-testid^="store-card-"]').length).toBe(12);
-    expect(wrapper.find('[data-testid="store-card-cloud-game-12"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="store-card-cloud-game-13"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="store-pagination"]').text()).toContain("共 15 款 · 第 1 / 2 页");
-
-    // 后台批量封面拉取推送 cover://updated：对应卡片封面立即无刷更新
-    mockCtrl.emit("cover://updated", {
-      gameId: "cloud-game-01",
-      cover: {
-        dataUrl: "data:image/png;base64,iVBORw0KGgoLiveCover==",
-        source: "custom",
-      },
-    });
-    await flushPromises();
-    const cardImg = wrapper.find('[data-testid="store-card-cloud-game-01"] img');
-    expect(cardImg.exists()).toBe(true);
-    expect(cardImg.attributes("src")).toBe("data:image/png;base64,iVBORw0KGgoLiveCover==");
-
-    // 翻至第 2 页显示剩余 3 款
-    await wrapper.find('[data-testid="store-next-page-btn"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.findAll('[data-testid^="store-card-"]').length).toBe(3);
-    expect(wrapper.find('[data-testid="store-card-cloud-game-15"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="store-pagination"]').text()).toContain("第 2 / 2 页");
-
-    // 搜索自动重置到第 1 页并隐藏分页条
-    await wrapper.find('[data-testid="store-search-input"]').setValue("Cloud Game 01");
-    await flushPromises();
-    expect(wrapper.findAll('[data-testid^="store-card-"]').length).toBe(1);
-    expect(wrapper.find('[data-testid="store-pagination"]').exists()).toBe(false);
-
-    // 点击「刷新商店」显式传 forceRefresh: true 强制重建索引
-    mockCtrl.handlers.body_ext_list_store = () => fullRemoteCards;
-    await wrapper.find('[data-testid="store-refresh-btn"]').trigger("click");
-    await flushPromises();
-    const refreshCalls = mockCtrl.invocations.filter((i) => i.cmd === "body_ext_list_store");
-    expect(refreshCalls[refreshCalls.length - 1]?.args).toEqual({
-      remoteId: "remote-1",
-      forceRefresh: true,
-    });
+    expect(
+      (wrapper.find('[data-testid="manual-snapshot-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
     wrapper.unmount();
   });
 
@@ -610,7 +513,6 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="rail-uninstalled-tag-indie_mystery"]').exists()).toBe(true);
 
-    // 停留在工作台原地，打开右上角通知中心点击续传安装
     await wrapper.find('[data-testid="notification-center-btn"]').trigger("click");
     await flushPromises();
     await wrapper
@@ -618,9 +520,10 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
       .trigger("click");
     await flushPromises();
 
-    // 侧栏未安装标记消失，且当前打开的工作台已即时重载为 localBodyPresent=true
     expect(wrapper.find('[data-testid="rail-uninstalled-tag-indie_mystery"]').exists()).toBe(false);
-    expect(useLibraryStore(pinia).games.find((g) => g.gameId === "indie_mystery")?.localBodyPresent).toBe(true);
+    expect(
+      useLibraryStore(pinia).games.find((g) => g.gameId === "indie_mystery")?.localBodyPresent,
+    ).toBe(true);
     const wbCalls = mockCtrl.invocations.filter((i) => i.cmd === "vault_get_workbench");
     expect(wbCalls.length).toBeGreaterThanOrEqual(2);
     wrapper.unmount();

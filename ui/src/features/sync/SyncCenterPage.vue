@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { KeyRound, Plus } from "lucide-vue-next";
 import { ref, watch } from "vue";
+import { useBodyStore } from "../../stores/bodyStore";
+import { useLibraryStore } from "../../stores/library";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { extractErrorMessage } from "../../utils/format";
@@ -8,6 +10,8 @@ import BaiduOAuthFields, { type BaiduAuthState } from "./BaiduOAuthFields.vue";
 import CloudCatalogSection from "./CloudCatalogSection.vue";
 import RemoteListSection from "./RemoteListSection.vue";
 
+const bodyStore = useBodyStore();
+const library = useLibraryStore();
 const sync = useSyncStore();
 const toast = useToastStore();
 
@@ -100,7 +104,7 @@ async function handleSaveRemote() {
   }
   saving.value = true;
   try {
-    await sync.saveRemote({
+    const saved = await sync.saveRemote({
       name: name.value.trim(),
       driver: driver.value,
       config: buildConfig(),
@@ -108,6 +112,22 @@ async function handleSaveRemote() {
       enabled: true,
     });
     toast.push("远端配置已通过 Windows DPAPI 安全保存", "success");
+    // 新机器首次接入明文云端后，自动拉取云端全库到「游戏库 → 未安装」
+    if (saved && (!saved.e2eEnabled || saved.e2eUnlocked)) {
+      void bodyStore
+        .hydrateCloudLibrary(saved.remoteId, { forceRefreshBodies: true })
+        .then(async (rep) => {
+          await library.loadGames();
+          if (rep.totalCloudGames > 0) {
+            toast.push(
+              `已自动同步云端 ${rep.totalCloudGames} 款游戏（新入库 ${rep.newlyRegistered} 款），可在「游戏库 → 未安装」一键安装`,
+              "success",
+              5500,
+            );
+          }
+        })
+        .catch(() => {});
+    }
     name.value = "";
     password.value = "";
     secretAccessKey.value = "";

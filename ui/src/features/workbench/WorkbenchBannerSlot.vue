@@ -3,27 +3,36 @@ import {
   AlertTriangle,
   Camera,
   CloudDownload,
+  FolderOpen,
   FolderPlus,
   FolderSync,
   GitCompareArrows,
+  Loader2,
   Radio,
   Sparkles,
 } from "lucide-vue-next";
 import { computed, ref } from "vue";
+import TransferProgressCard from "../../components/TransferProgressCard.vue";
+import { useInPlaceInstall } from "../../composables/useInPlaceInstall";
+import { useBodyStore } from "../../stores/bodyStore";
 import { useLibraryStore } from "../../stores/library";
+import { useNotificationsStore } from "../../stores/notifications";
 import { useSessionStore } from "../../stores/session";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
-import { extractErrorMessage } from "../../utils/format";
+import { extractErrorMessage, formatBytes } from "../../utils/format";
 
 const emit = defineEmits<{ (e: "open-env-tab"): void }>();
 
+const bodyStore = useBodyStore();
 const library = useLibraryStore();
+const notifications = useNotificationsStore();
 const vault = useVaultStore();
 const session = useSessionStore();
 const sync = useSyncStore();
 const toast = useToastStore();
+const { installing, locating, installCloudBody, locateLocalExecutable } = useInPlaceInstall();
 
 const busy = ref(false);
 
@@ -35,11 +44,28 @@ const activeSession = computed(() =>
   vault.game ? session.activeSessions[vault.game.game_id] ?? null : null,
 );
 const isLearningActive = computed(() => activeSession.value?.mode === "FullLearning");
-const isManagedUninstalled = computed(
-  () => Boolean(vault.game) && !vault.localBodyPresent && vault.game?.platform_source === "managed_body",
+const installTask = computed(() =>
+  vault.game ? notifications.latestVisibleTaskForGame(vault.game.game_id, "body_install") : null,
+);
+const showInstallProgress = computed(
+  () => Boolean(installTask.value && installTask.value.status !== "done"),
+);
+const cloudBodyCard = computed(() =>
+  bodyStore.cardForGame(sync.primaryRemote?.remoteId, vault.game?.game_id),
+);
+const isCloudUninstalled = computed(
+  () =>
+    Boolean(vault.game) &&
+    !vault.localBodyPresent &&
+    (vault.game?.platform_source === "managed_body" || !vault.game?.install_root.trim()),
+);
+const canInstallFromCloud = computed(
+  () =>
+    isCloudUninstalled.value &&
+    (vault.game?.platform_source === "managed_body" || Boolean(cloudBodyCard.value)),
 );
 const isMissingInstallPath = computed(
-  () => Boolean(vault.game) && !vault.localBodyPresent && vault.game?.platform_source !== "managed_body",
+  () => Boolean(vault.game) && !vault.localBodyPresent && !isCloudUninstalled.value,
 );
 const hasWorkspaceDiff = computed(
   () => vault.localBodyPresent && Boolean(vault.workspaceDiff?.has_changes),
@@ -48,7 +74,14 @@ const changedRegistryCount = computed(
   () => vault.workspaceDiff?.diff.changed_registries.length ?? 0,
 );
 const needsRuleGuidance = computed(
-  () => Boolean(vault.game && !vault.activeRule && !topSuggestion.value && !isLearningActive.value),
+  () =>
+    Boolean(
+      vault.game &&
+        vault.localBodyPresent &&
+        !vault.activeRule &&
+        !topSuggestion.value &&
+        !isLearningActive.value,
+    ),
 );
 
 async function openConflict() {
@@ -79,12 +112,57 @@ async function quickCommitDiff() {
     busy.value = false;
   }
 }
+
+async function handleCancelInstall(transferId: string) {
+  try {
+    await notifications.cancelTransfer(transferId);
+    toast.flash("已发送取消指令，正在停止下载并保留可用检查点", "info");
+  } catch (err) {
+    toast.push(`取消失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleRetryInstall(transferId: string) {
+  const gameId = vault.game?.game_id ?? null;
+  try {
+    const res = await notifications.retryTransfer(transferId);
+    await library.loadGames();
+    if (gameId) {
+      void library.loadCover(gameId, true);
+      if (vault.loadedGameId === gameId) await vault.loadWorkbench(gameId);
+    }
+    toast.push(`${res.gameName}：${res.stage}`, "success");
+  } catch (err) {
+    toast.push(`续传安装失败：${extractErrorMessage(err)}`, "error");
+  }
+}
+
+async function handleDiscardInstall(transferId: string) {
+  try {
+    const res = await notifications.discardTransfer(transferId);
+    toast.flash(`已清理安装暂存（释放 ${formatBytes(res.reclaimedBytes)}）`, "info");
+  } catch (err) {
+    toast.push(`清理失败：${extractErrorMessage(err)}`, "error");
+  }
+}
 </script>
 
 <template>
+  <!-- 原地安装进度条：在游戏详情页直接看到 Steam 式下载/校验/解压/恢复进度 -->
+  <TransferProgressCard
+    v-if="showInstallProgress && installTask"
+    :task="installTask"
+    :busy="Boolean(notifications.busyTransferIds[installTask.transferId])"
+    :cancelling="Boolean(notifications.cancellingTransferIds[installTask.transferId])"
+    test-id="workbench-install-progress"
+    @cancel="handleCancelInstall"
+    @retry="handleRetryInstall"
+    @discard="handleDiscardInstall"
+  />
+
   <!-- 优先级槽位：同一时刻至多展示 1 条行动提示，杜绝提示条堆叠 -->
   <div
-    v-if="conflictBranch"
+    v-else-if="conflictBranch"
     data-testid="banner-conflict"
     class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-xs"
   >
@@ -143,23 +221,55 @@ async function quickCommitDiff() {
   </div>
 
   <div
-    v-else-if="isManagedUninstalled"
+    v-else-if="canInstallFromCloud && vault.game"
     data-testid="banner-body-uninstalled"
     class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-surface px-4 py-3 text-xs"
   >
     <div class="flex items-center gap-2.5 text-slate-300">
       <CloudDownload :size="16" class="shrink-0 text-brand" />
       <span>
-        本地游戏本体已卸载释放空间，历史存档快照与规则均已安全保留；需要游玩时可随时从「本体云库」一键重装并自动恢复存档。
+        本地游戏本体未安装，历史存档快照与云端规则均已安全保留；点击右侧按钮即可直接原地下载安装并自动恢复最新存档。
       </span>
     </div>
     <button
       type="button"
-      class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 font-semibold text-white hover:bg-blue-500 cursor-pointer"
-      @click="library.setView('body_ext')"
+      :disabled="installing"
+      data-testid="banner-install-body-btn"
+      class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-55 cursor-pointer"
+      @click="installCloudBody(vault.game.game_id)"
     >
-      <CloudDownload :size="14" />
-      前往本体云库重装
+      <Loader2 v-if="installing" :size="13" class="animate-spin" />
+      <CloudDownload v-else :size="14" />
+      {{
+        installing
+          ? "准备安装中..."
+          : cloudBodyCard
+            ? `立即安装 (${formatBytes(cloudBodyCard.latestArchiveBytes)})`
+            : "立即安装"
+      }}
+    </button>
+  </div>
+
+  <div
+    v-else-if="isCloudUninstalled && vault.game"
+    data-testid="banner-cloud-placeholder"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-surface px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-slate-300">
+      <FolderOpen :size="16" class="shrink-0 text-brand" />
+      <span>
+        该游戏已从云端同步存档规则（无云端本体包，如 Steam 游戏）；在本机安装游戏后定位其启动程序即可无缝接续云端存档。
+      </span>
+    </div>
+    <button
+      type="button"
+      :disabled="locating"
+      data-testid="banner-locate-local-btn"
+      class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-55 cursor-pointer"
+      @click="locateLocalExecutable(vault.game.game_id, vault.game.display_name)"
+    >
+      <FolderOpen :size="14" />
+      定位本机 .exe
     </button>
   </div>
 

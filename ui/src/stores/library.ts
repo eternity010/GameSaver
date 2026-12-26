@@ -29,7 +29,8 @@ import type {
 } from "../api/types";
 
 export type LibraryFilter = "all" | "playable" | "uninstalled" | "attention";
-export type MainNavView = "library" | "sync" | "settings" | "body_ext";
+export type LibrarySort = "updated" | "name" | "playable";
+export type MainNavView = "library" | "sync" | "settings";
 
 export const useLibraryStore = defineStore("library", () => {
   const games = ref<GameListItem[]>([]);
@@ -37,6 +38,7 @@ export const useLibraryStore = defineStore("library", () => {
   const selectedGameId = ref<string | null>(null);
   const searchQuery = ref("");
   const filter = ref<LibraryFilter>("all");
+  const sortBy = ref<LibrarySort>("updated");
   const loading = ref(false);
   const scanDialogOpen = ref(false);
   const pendingDroppedPaths = ref<string[]>([]);
@@ -56,24 +58,28 @@ export const useLibraryStore = defineStore("library", () => {
     coversByGameId.value = { ...coversByGameId.value, [gameId]: view };
   }
 
+  // 区分「云端归档/尚未在本机安装的占位项」vs「原本已安装但磁盘目录意外失联」
+  function isCloudUninstalled(g: GameListItem): boolean {
+    return (
+      g.localBodyPresent === false &&
+      (g.platformSource === "managed_body" || !g.installRoot.trim())
+    );
+  }
+
   // 三态严格互斥且完备划分（可启动 + 未安装 + 待处理 = 全部）：
-  // 1. 待处理：存在云端冲突、待审 L3 建议、非托管路径失联，或已安装但尚无保护规则
+  // 1. 待处理：存在云端冲突、待审 L3 建议、原本已装的非托管路径失联，或已安装但尚无保护规则
   function needsAttention(g: GameListItem): boolean {
     return (
       g.hasConflictBranch ||
       g.pendingSuggestionCount > 0 ||
-      (g.localBodyPresent === false && g.platformSource !== "managed_body") ||
+      (g.localBodyPresent === false && !isCloudUninstalled(g)) ||
       (g.localBodyPresent !== false && !g.hasActiveRule)
     );
   }
 
-  // 2. 未安装：托管单机已卸载释放空间的健康云端归档态（无冲突/无待审异常）
+  // 2. 未安装：云端归档占位（含已卸载的托管单机，以及新机同步下来的未装 Steam/外部游戏）
   function isUninstalled(g: GameListItem): boolean {
-    return (
-      !needsAttention(g) &&
-      g.localBodyPresent === false &&
-      g.platformSource === "managed_body"
-    );
+    return !needsAttention(g) && isCloudUninstalled(g);
   }
 
   // 3. 可启动：本体就绪、规则已保护且无任何待处理异常，随时可直接启动游玩
@@ -91,7 +97,7 @@ export const useLibraryStore = defineStore("library", () => {
 
   const filteredGames = computed(() => {
     const q = searchQuery.value.trim().toLowerCase();
-    return games.value.filter((g) => {
+    const list = games.value.filter((g) => {
       if (q && !g.displayName.toLowerCase().includes(q) && !g.gameId.toLowerCase().includes(q)) {
         return false;
       }
@@ -99,6 +105,18 @@ export const useLibraryStore = defineStore("library", () => {
       if (filter.value === "uninstalled") return isUninstalled(g);
       if (filter.value === "attention") return needsAttention(g);
       return true;
+    });
+    return [...list].sort((a, b) => {
+      if (sortBy.value === "name") {
+        return a.displayName.localeCompare(b.displayName);
+      }
+      if (sortBy.value === "playable") {
+        const rank = (g: GameListItem) => (isPlayable(g) ? 0 : isUninstalled(g) ? 1 : 2);
+        const diff = rank(a) - rank(b);
+        if (diff !== 0) return diff;
+        return b.updatedAt - a.updatedAt;
+      }
+      return b.updatedAt - a.updatedAt;
     });
   });
 
@@ -322,6 +340,7 @@ export const useLibraryStore = defineStore("library", () => {
     selectedGameId,
     searchQuery,
     filter,
+    sortBy,
     loading,
     scanDialogOpen,
     pendingDroppedPaths,
@@ -329,6 +348,7 @@ export const useLibraryStore = defineStore("library", () => {
     coverPickerGameId,
     armedCapture,
     pendingCapturedCover,
+    isCloudUninstalled,
     playableCount,
     uninstalledCount,
     attentionCount,

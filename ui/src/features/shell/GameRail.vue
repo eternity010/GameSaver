@@ -1,11 +1,39 @@
 <script setup lang="ts">
-import { AlertTriangle, Cloud, LayoutGrid, Search, ShieldCheck, Sparkles } from "lucide-vue-next";
+import { AlertTriangle, Cloud, LayoutGrid, RefreshCw, Search, ShieldCheck, Sparkles } from "lucide-vue-next";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
+import { useBodyStore } from "../../stores/bodyStore";
 import { useLibraryStore, type LibraryFilter } from "../../stores/library";
 import { useSessionStore } from "../../stores/session";
+import { useSyncStore } from "../../stores/sync";
+import { useToastStore } from "../../stores/toast";
+import { extractErrorMessage } from "../../utils/format";
 
+const bodyStore = useBodyStore();
 const library = useLibraryStore();
 const session = useSessionStore();
+const sync = useSyncStore();
+const toast = useToastStore();
+
+async function handleSyncCloudLibrary() {
+  const remote = sync.primaryRemote;
+  if (!remote || bodyStore.isHydrating(remote.remoteId)) return;
+  try {
+    const rep = await bodyStore.hydrateCloudLibrary(remote.remoteId, {
+      forceRefreshBodies: true,
+    });
+    await library.loadGames();
+    if (rep.newlyRegistered > 0 || rep.steamAutoMatched > 0) {
+      toast.push(
+        `云端库已同步：新增 ${rep.newlyRegistered} 款未安装，自动匹配 ${rep.steamAutoMatched} 款 Steam`,
+        "success",
+      );
+    } else {
+      toast.flash(`云端库已是最新（共 ${rep.totalCloudGames} 款）`, "info");
+    }
+  } catch (err) {
+    toast.push(`同步云端库失败：${extractErrorMessage(err)}`, "error");
+  }
+}
 
 function filterClass(mode: Exclude<LibraryFilter, "all">) {
   const active = library.filter === mode;
@@ -31,24 +59,40 @@ function openAllOverview() {
     aria-label="游戏库侧栏"
   >
     <div class="space-y-2.5 border-b border-slate-800/70 p-3">
-      <button
-        type="button"
-        class="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition cursor-pointer"
-        :class="
-          library.activeView === 'library' && !library.selectedGameId && library.filter === 'all'
-            ? 'bg-elevated text-white'
-            : 'text-slate-300 hover:bg-surface'
-        "
-        @click="openAllOverview"
-      >
-        <span class="flex items-center gap-2">
-          <LayoutGrid :size="14" class="text-slate-400" />
-          游戏库总览
-        </span>
-        <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300">
-          {{ library.games.length }}
-        </span>
-      </button>
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          class="flex min-w-0 flex-1 items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition cursor-pointer"
+          :class="
+            library.activeView === 'library' && !library.selectedGameId && library.filter === 'all'
+              ? 'bg-elevated text-white'
+              : 'text-slate-300 hover:bg-surface'
+          "
+          @click="openAllOverview"
+        >
+          <span class="flex items-center gap-2">
+            <LayoutGrid :size="14" class="text-slate-400" />
+            游戏库总览
+          </span>
+          <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300">
+            {{ library.games.length }}
+          </span>
+        </button>
+        <button
+          v-if="sync.primaryRemote"
+          type="button"
+          data-testid="rail-sync-cloud-btn"
+          :disabled="bodyStore.isHydrating(sync.primaryRemote.remoteId)"
+          title="从云端刷新全部游戏与本体索引"
+          class="rounded-md p-1.5 text-slate-400 transition hover:bg-surface hover:text-white disabled:opacity-45 cursor-pointer"
+          @click="handleSyncCloudLibrary"
+        >
+          <RefreshCw
+            :size="13"
+            :class="{ 'animate-spin text-live': bodyStore.isHydrating(sync.primaryRemote.remoteId) }"
+          />
+        </button>
+      </div>
 
       <div class="relative">
         <Search :size="14" class="pointer-events-none absolute left-2.5 top-2 text-slate-500" />
@@ -132,9 +176,7 @@ function openAllOverview() {
             <div
               :class="[
                 'truncate font-medium',
-                item.localBodyPresent === false && item.platformSource === 'managed_body'
-                  ? 'text-slate-400'
-                  : '',
+                library.isCloudUninstalled(item) ? 'text-slate-400' : '',
               ]"
             >
               {{ item.displayName }}
@@ -151,7 +193,7 @@ function openAllOverview() {
                 · 运行中
               </span>
               <span
-                v-else-if="item.localBodyPresent === false && item.platformSource === 'managed_body'"
+                v-else-if="library.isCloudUninstalled(item)"
                 :data-testid="`rail-uninstalled-tag-${item.gameId}`"
                 class="text-slate-400"
               >
@@ -192,10 +234,10 @@ function openAllOverview() {
             title="有待确认的 L3 学习规则"
           />
           <Cloud
-            v-else-if="item.localBodyPresent === false && item.platformSource === 'managed_body'"
+            v-else-if="library.isCloudUninstalled(item)"
             :size="14"
             class="text-slate-400"
-            title="本地本体已卸载（存档与云端本体完整保留）"
+            title="云端归档（本地未安装，点击进入后可一键安装或定位目录）"
           />
           <AlertTriangle
             v-else-if="item.localBodyPresent === false"

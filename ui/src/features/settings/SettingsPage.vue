@@ -72,7 +72,10 @@ async function toggleAutoSyncOnExit(val: boolean) {
 async function toggleBodyExt(val: boolean) {
   try {
     await settingsStore.update({ bodyArchiveExtensionEnabled: val });
-    toast.flash(val ? "已启用「本体云库」单机游戏商店" : "已隐藏「本体云库」导航入口", "info");
+    toast.flash(
+      val ? "已启用云端纯净本体与原地一键安装" : "已关闭云端纯净本体管理模块",
+      "info",
+    );
   } catch (err) {
     toast.push(`更新失败：${extractErrorMessage(err)}`, "error");
   }
@@ -300,10 +303,10 @@ async function runScrubAndGc() {
           <div>
             <h2 class="flex items-center gap-1.5 text-sm font-semibold text-white">
               <FolderArchive :size="15" class="text-brand" />
-              单机统一托管库 & 本体云库商店
+              单机统一托管库 & 云端纯净本体
             </h2>
             <p class="mt-0.5 text-slate-400">
-              Steam / Epic / GOG 官方平台保持原地零拷贝；非官方免安装单机游戏可统一复制到托管目录管理并支持云端商店一键安装。
+              Steam / Epic / GOG 官方平台保持原地零拷贝；非官方免安装单机游戏可统一复制到托管目录管理，并在游戏库内原地一键下载安装。
             </p>
           </div>
           <SwitchRoot

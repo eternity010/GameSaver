@@ -411,7 +411,10 @@ function createDefaultHandlers(): Record<
     },
   };
 
-  return {
+  const handlers: Record<
+    string,
+    (args?: Record<string, unknown>) => unknown | Promise<unknown>
+  > = {
     library_list_games: () => [...SAMPLE_GAMES],
     library_probe_paths: () => [
       {
@@ -689,6 +692,27 @@ function createDefaultHandlers(): Record<
       savesRestored: true,
       syncOutcome: null,
     }),
+    sync_hydrate_cloud_library: (args) => {
+      const remoteId = String(args?.remoteId ?? "remote-1");
+      const cards = (handlers.body_ext_list_store?.({ remoteId }) ?? []) as Array<{
+        versions?: Array<{ archive_bytes: number }>;
+      }>;
+      const totalBytes = cards.reduce(
+        (sum, c) => sum + (c.versions ?? []).reduce((s, v) => s + v.archive_bytes, 0),
+        0,
+      );
+      return {
+        remoteId,
+        totalCloudGames: cards.length,
+        newlyRegistered: 0,
+        steamAutoMatched: 0,
+        rulesImported: 0,
+        coversQueued: 0,
+        bodyGamesCount: cards.length,
+        totalCloudBodyBytes: totalBytes,
+        storeCards: cards,
+      };
+    },
     sync_save_remote: (args) => {
       const input = args?.input as { name: string; driver: string; e2eEnabled: boolean; enabled: boolean };
       return {
@@ -917,4 +941,5 @@ function createDefaultHandlers(): Record<
       reclaimedBytes: 40 * 1024 * 1024,
     }),
   };
+  return handlers;
 }

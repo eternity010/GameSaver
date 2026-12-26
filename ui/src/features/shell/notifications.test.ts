@@ -104,12 +104,10 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     expect(topBtn.exists()).toBe(true);
     expect(topBtn.text()).toContain("上传中 65%");
 
-    // 3. 切到本体云库页面，进度条依然持续可见
-    library.setView("body_ext");
+    // 3. 切到云同步页面后，TopBar 通知胶囊依然持续展示进度
+    library.setView("sync");
     await flushPromises();
-    const storeBar = wrapper.find('[data-testid="store-upload-progress"]');
-    expect(storeBar.exists()).toBe(true);
-    expect(storeBar.text()).toContain("65%");
+    expect(topBtn.text()).toContain("上传中 65%");
 
     // 4. 完成事件到达后，TopBar 恢复常态，通知中心面板保留已完成记录
     mockCtrl.emit(APP_EVENTS.SYNC_TRANSFER_PROGRESS, {
@@ -128,7 +126,6 @@ describe("NotificationCenter, Live Transfer Progress & Registry Diff Banner", ()
     });
     await flushPromises();
 
-    expect(wrapper.find('[data-testid="store-upload-progress"]').exists()).toBe(false);
     expect(topBtn.text()).not.toContain("上传中");
 
     await topBtn.trigger("click");

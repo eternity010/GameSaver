@@ -420,6 +420,18 @@ export interface ImportCatalogGameReport {
   syncOutcome: SyncExecutionOutcome | null;
 }
 
+export interface CloudHydrateReport {
+  remoteId: string;
+  totalCloudGames: number;
+  newlyRegistered: number;
+  steamAutoMatched: number;
+  rulesImported: number;
+  coversQueued: number;
+  bodyGamesCount: number;
+  totalCloudBodyBytes: number;
+  storeCards: StoreBodyCardView[];
+}
+
 export interface ConflictComparisonView {
   game_id: string;
   local_branch: string;

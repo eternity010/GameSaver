@@ -334,6 +334,9 @@ impl SessionOrchestrator {
         let games = self.vault.list_games()?;
         let mut entries = Vec::with_capacity(games.len());
         for g in games {
+            if g.install_root.as_os_str().is_empty() {
+                continue;
+            }
             let exe_abs = g.install_root.join(&g.executable_rel);
             let active_rule = self.vault.get_active_rule(&g.game_id).ok();
             let (default_mode, protected_file_prefixes, protected_registry_prefixes) =

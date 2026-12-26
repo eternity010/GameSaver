@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { Cloud, FolderArchive, Gamepad2, Plus, Settings } from "lucide-vue-next";
+import { Cloud, Gamepad2, Plus, Settings } from "lucide-vue-next";
 import { useLibraryStore, type MainNavView } from "../../stores/library";
-import { useSettingsStore } from "../../stores/settings";
 import NotificationCenter from "./NotificationCenter.vue";
 
 const library = useLibraryStore();
-const settings = useSettingsStore();
 
 function navClass(view: MainNavView) {
   return [
@@ -35,24 +33,30 @@ function navClass(view: MainNavView) {
       </button>
 
       <nav class="flex items-center gap-1" aria-label="主导航">
-        <button type="button" :class="navClass('library')" @click="library.setView('library')">
+        <button
+          type="button"
+          data-testid="nav-library"
+          :class="navClass('library')"
+          @click="library.setView('library')"
+        >
           <Gamepad2 :size="15" />
           <span>游戏库</span>
         </button>
-        <button type="button" :class="navClass('sync')" @click="library.setView('sync')">
+        <button
+          type="button"
+          data-testid="nav-sync"
+          :class="navClass('sync')"
+          @click="library.setView('sync')"
+        >
           <Cloud :size="15" />
           <span>云同步</span>
         </button>
         <button
-          v-if="settings.settings.bodyArchiveExtensionEnabled"
           type="button"
-          :class="navClass('body_ext')"
-          @click="library.setView('body_ext')"
+          data-testid="nav-settings"
+          :class="navClass('settings')"
+          @click="library.setView('settings')"
         >
-          <FolderArchive :size="15" />
-          <span>本体云库</span>
-        </button>
-        <button type="button" :class="navClass('settings')" @click="library.setView('settings')">
           <Settings :size="15" />
           <span>设置</span>
         </button>

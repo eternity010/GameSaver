@@ -1,46 +1,62 @@
 <script setup lang="ts">
 import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "reka-ui";
-import {
-  Camera, CheckCircle2, CloudDownload, CloudUpload, FileCode2, FolderSync, GitBranch,
-  ImagePlus, Loader2, Play, Radio, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square,
+  Camera, CheckCircle2, CloudDownload, FolderOpen, FolderSync, GitBranch,
+  ImagePlus, Loader2, Play, Radio, ShieldAlert, ShieldCheck, Sparkles, Square,
 } from "lucide-vue-next";
 import { computed, ref } from "vue";
 import GameCoverThumb from "../../components/GameCoverThumb.vue";
+import { useInPlaceInstall } from "../../composables/useInPlaceInstall";
+import { useBodyStore } from "../../stores/bodyStore";
 import { useLibraryStore } from "../../stores/library";
+import { useNotificationsStore } from "../../stores/notifications";
 import { useSessionStore } from "../../stores/session";
 import { formatSyncOutcome, useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
-import { extractErrorMessage } from "../../utils/format";
+import { extractErrorMessage, formatBytes } from "../../utils/format";
+import GameHeroGearMenu from "./GameHeroGearMenu.vue";
 
 const emit = defineEmits<{
   (e: "export-ludusavi"): void;
   (e: "open-env-tab"): void;
 }>();
 
+const bodyStore = useBodyStore();
 const library = useLibraryStore();
+const notifications = useNotificationsStore();
 const vault = useVaultStore();
 const session = useSessionStore();
 const sync = useSyncStore();
 const toast = useToastStore();
+const { installing, locating, installCloudBody, locateLocalExecutable } = useInPlaceInstall();
 
 const launching = ref(false);
 const forceStopping = ref(false);
 const snapshotting = ref(false);
 
 const game = computed(() => vault.game);
-const isManagedUninstalled = computed(
-  () => !vault.localBodyPresent && game.value?.platform_source === "managed_body",
+const cloudBodyCard = computed(() =>
+  bodyStore.cardForGame(sync.primaryRemote?.remoteId, game.value?.game_id),
+);
+const installTask = computed(() =>
+  game.value ? notifications.latestVisibleTaskForGame(game.value.game_id, "body_install") : null,
+);
+const isInstallingBody = computed(
+  () => installing.value || installTask.value?.status === "running",
+);
+const isCloudUninstalled = computed(
+  () =>
+    Boolean(game.value) &&
+    !vault.localBodyPresent &&
+    (game.value?.platform_source === "managed_body" || !game.value?.install_root.trim()),
+);
+const canInstallFromCloud = computed(
+  () =>
+    isCloudUninstalled.value &&
+    (game.value?.platform_source === "managed_body" || Boolean(cloudBodyCard.value)),
 );
 const isMissingInstallPath = computed(
-  () => !vault.localBodyPresent && game.value?.platform_source !== "managed_body",
+  () => Boolean(game.value) && !vault.localBodyPresent && !isCloudUninstalled.value,
 );
 const heroCover = computed(() =>
   game.value ? library.coversByGameId[game.value.game_id] ?? null : null,
@@ -218,12 +234,12 @@ async function handleQuickSync() {
           守护运行中 · 热备 {{ activeSession.autosave_count }} 次
         </span>
         <span
-          v-else-if="isManagedUninstalled"
+          v-else-if="isCloudUninstalled"
           data-testid="hero-uninstalled-badge"
           class="inline-flex items-center gap-1 rounded-full bg-slate-700/60 px-2.5 py-0.5 text-[11px] font-medium text-slate-300"
         >
           <CloudDownload :size="12" />
-          本地本体已卸载 · 云端归档
+          {{ canInstallFromCloud ? "未安装 · 云端可下载" : "未安装 · 仅云存档" }}
         </span>
         <span
           v-else-if="isMissingInstallPath"
@@ -264,21 +280,48 @@ async function handleQuickSync() {
       </div>
 
       <p class="truncate font-mono text-xs text-slate-400/80">
-        {{ game.install_root }} \ {{ game.executable_rel }}
+        {{
+          game.install_root
+            ? `${game.install_root} \\ ${game.executable_rel}`
+            : cloudBodyCard
+              ? `云端纯净本体就绪 · ${formatBytes(cloudBodyCard.latestArchiveBytes)}（${cloudBodyCard.latestFileCount} 个文件）`
+              : "尚未绑定本机目录（云端跨机归档）"
+        }}
       </p>
         </div>
       </div>
 
       <div class="flex shrink-0 items-center gap-2">
       <button
-        v-if="isManagedUninstalled"
+        v-if="canInstallFromCloud"
         type="button"
-        data-testid="reinstall-from-store-btn"
-        class="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 cursor-pointer"
-        @click="library.setView('body_ext')"
+        :disabled="isInstallingBody"
+        data-testid="hero-install-body-btn"
+        class="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:opacity-55 cursor-pointer"
+        @click="installCloudBody(game.game_id)"
       >
-        <CloudDownload :size="14" />
-        前往本体云库重装
+        <Loader2 v-if="isInstallingBody" :size="14" class="animate-spin" />
+        <CloudDownload v-else :size="14" />
+        {{
+          isInstallingBody
+            ? installTask
+              ? `安装中 (${installTask.percent}%)`
+              : "准备安装中..."
+            : cloudBodyCard
+              ? `安装游戏 (${formatBytes(cloudBodyCard.latestArchiveBytes)})`
+              : "安装游戏"
+        }}
+      </button>
+      <button
+        v-else-if="isCloudUninstalled"
+        type="button"
+        :disabled="locating"
+        data-testid="hero-locate-local-btn"
+        class="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:opacity-55 cursor-pointer"
+        @click="locateLocalExecutable(game.game_id, game.display_name)"
+      >
+        <FolderOpen :size="14" />
+        {{ locating ? "正在定位..." : "定位本机目录" }}
       </button>
       <button
         v-else-if="isMissingInstallPath"
@@ -333,57 +376,13 @@ async function handleQuickSync() {
         立即手动快照
       </button>
 
-      <!-- Reka UI Portal 下拉菜单：彻底杜绝 v1 overflow:hidden 裁切问题 -->
-      <DropdownMenuRoot>
-        <DropdownMenuTrigger as-child>
-          <button
-            type="button"
-            data-testid="hero-gear-btn"
-            aria-label="更多操作"
-            class="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-elevated text-slate-300 hover:bg-slate-700 hover:text-white cursor-pointer"
-          >
-            <Settings2 :size="15" />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuPortal>
-          <DropdownMenuContent
-            align="end"
-            :side-offset="6"
-            data-testid="hero-gear-menu"
-            class="z-50 min-w-48 rounded-lg border border-slate-700 bg-elevated p-1.5 text-xs text-slate-200 shadow-2xl"
-          >
-            <DropdownMenuItem
-              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
-              @select="library.openCoverPicker(game.game_id)"
-            >
-              <ImagePlus :size="14" class="text-amber-300" />
-              设置 / 更换游戏封面
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
-              @select="handleQuickSync"
-            >
-              <CloudUpload :size="14" class="text-live" />
-              同步当前分支到云端
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
-              @select="emit('export-ludusavi')"
-            >
-              <FileCode2 :size="14" class="text-blue-400" />
-              导出 Ludusavi YAML 规则
-            </DropdownMenuItem>
-            <DropdownMenuSeparator class="my-1 h-px bg-slate-700/80" />
-            <DropdownMenuItem
-              class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
-              @select="emit('open-env-tab')"
-            >
-              <ShieldAlert :size="14" class="text-warn" />
-              重绑安装目录 / 扩展管理
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenuPortal>
-      </DropdownMenuRoot>
+      <GameHeroGearMenu
+        :game-id="game.game_id"
+        @edit-cover="library.openCoverPicker(game.game_id)"
+        @quick-sync="handleQuickSync"
+        @export-ludusavi="emit('export-ludusavi')"
+        @open-env-tab="emit('open-env-tab')"
+      />
       </div>
     </div>
   </section>

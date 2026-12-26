@@ -45,7 +45,7 @@ pub struct StoreBodyInstallResult {
     pub safety_snapshot_id: Option<String>,
 }
 
-fn enrich_store_cards(
+pub(crate) fn enrich_store_cards(
     state: &DesktopAppState,
     groups: Vec<RemoteBodyGameGroup>,
 ) -> Vec<StoreBodyCardView> {
@@ -202,7 +202,7 @@ fn load_cached_store_groups(
     doc.groups
 }
 
-fn save_cached_store_groups(
+pub(crate) fn save_cached_store_groups(
     state: &DesktopAppState,
     remote_id: &str,
     groups: &[RemoteBodyGameGroup],
