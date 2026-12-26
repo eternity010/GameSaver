@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-body-archive-ext"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-cli"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "clap",
  "gamesaver-rule-engine",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-daemon"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-etw-sensor"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "crossbeam-channel",
  "ferrisetw",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-ipc-proto"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "postcard",
  "serde",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-rule-engine"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "blake3",
  "gamesaver-ipc-proto",
@@ -1660,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-save-vault"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -1681,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-session-runtime"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "gamesaver-daemon",
  "gamesaver-etw-sensor",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "gamesaver-sync-engine"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "argon2",
  "async-trait",
