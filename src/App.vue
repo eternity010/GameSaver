@@ -1452,13 +1452,14 @@ async function finishAddGame(completedGame?: Game) {
         <button class="steam-brand" type="button" title="回到游戏库" @click="activePage = 'library'">
           <span class="steam-brand-icon" aria-hidden="true">
             <svg viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
-              <path d="M86 71h57v36l20-13 20 13V76c18 5 31 20 36 40l12 44c5 20-6 36-23 36-11 0-19-5-28-14l-17-16c-4-4-8-6-14-6h-42c-6 0-10 2-14 6l-17 16c-9 9-17 14-28 14-17 0-28-16-23-36l12-44c7-28 24-45 49-45Z" fill="#8FC2FF"/>
-              <path d="M75 99h14v15h15v14H89v15H75v-15H60v-14h15Z" fill="#111E36"/>
-              <circle cx="170" cy="128" r="9.5" fill="#111E36"/>
-              <circle cx="196" cy="120" r="9.5" fill="#111E36"/>
+              <path d="M86 71h57v36l20-13 20 13V76c18 5 31 20 36 40l12 44c5 20-6 36-23 36-11 0-19-5-28-14l-17-16c-4-4-8-6-14-6h-42c-6 0-10 2-14 6l-17 16c-9 9-17 14-28 14-17 0-28-16-23-36l12-44c7-28 24-45 49-45Z" fill="#FBBF24"/>
+              <path d="M75 99h14v15h15v14H89v15H75v-15H60v-14h15Z" fill="#23160A"/>
+              <circle cx="170" cy="128" r="9.5" fill="#23160A"/>
+              <circle cx="196" cy="120" r="9.5" fill="#23160A"/>
             </svg>
           </span>
           <span class="steam-brand-name">GameSaver</span>
+          <span class="legacy-v1-badge">v1 旧版</span>
         </button>
 
         <nav class="steam-primary-nav" aria-label="主导航">
@@ -1910,4 +1911,15 @@ async function finishAddGame(completedGame?: Game) {
 
 <style scoped>
 .library-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.legacy-v1-badge {
+  margin-left: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.48);
+}
 </style>

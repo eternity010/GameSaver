@@ -47,7 +47,7 @@ fn acquire_windows_instance() -> Result<bool, String> {
         return Ok(false);
     }
 
-    let mutex_name = OsStr::new("Local\\GameSaverNext.SingleInstance")
+    let mutex_name = OsStr::new("Local\\GameSaverLegacy.SingleInstance")
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
