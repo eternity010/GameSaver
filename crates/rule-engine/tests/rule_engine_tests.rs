@@ -470,7 +470,7 @@ fn l1_extractors_cover_kirikiri_godot_rune_and_nwjs() {
         .unwrap();
     assert!(rn.rule.unwrap().scopes.iter().any(|s| matches!(
         s,
-        ScopeRule::File(f) if f.root == "<winPublicDocuments>/Steam/RUNE/554433/remote"
+        ScopeRule::File(f) if f.root == "<winPublicDocuments>/Steam/RUNE/554433"
     )));
 
     // NW.js package.json json_pointer extractor
@@ -493,5 +493,94 @@ fn l1_extractors_cover_kirikiri_godot_rune_and_nwjs() {
     assert!(nw.rule.unwrap().scopes.iter().any(|s| matches!(
         s,
         ScopeRule::File(f) if f.root == "<winLocalAppData>/nw-chronicle/User Data/Default"
+    )));
+}
+
+#[test]
+fn l1_nested_rune_steam_emu_prefers_populated_save_over_stub_and_log_only_unity() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = test_resolver(&tmp);
+    let engine = RecognitionEngine::with_defaults(resolver).unwrap();
+
+    // 模拟真实 Unity + RUNE 游戏（如 Demonic Mahjong）：
+    // - steam_emu.ini 位于深层 *_Data/Plugins/x86_64/steam_emu.ini
+    // - 同目录残留未生效的 steam_settings/steam_appid.txt（Goldberg 存根，无 GSE 存档）
+    // - LocalLow 目录仅含 Player.log 与 Log/log.txt（无真实存档）
+    // - 真实存档与 filemappings.ini 位于 Public/Documents/Steam/RUNE/2456740
+    let game_dir = tmp.path().join("Games/DemonicMahjong");
+    let plugins_x64 = game_dir.join("Demonic Mahjong_Data/Plugins/x86_64");
+    fs::create_dir_all(plugins_x64.join("steam_settings")).unwrap();
+    fs::write(game_dir.join("Demonic Mahjong.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(
+        game_dir.join("Demonic Mahjong_Data/globalgamemanagers"),
+        b"companyName=Boxed Lightning Games\nproductName=Demonic Mahjong\n",
+    )
+    .unwrap();
+    fs::write(
+        plugins_x64.join("steam_emu.ini"),
+        "[Settings]\nAppId=2456740\nUserName=Player\n",
+    )
+    .unwrap();
+    fs::write(plugins_x64.join("steam_settings/steam_appid.txt"), b"2456740\n").unwrap();
+
+    let rune_root = tmp.path().join("Public/Documents/Steam/RUNE/2456740");
+    fs::create_dir_all(rune_root.join("remote")).unwrap();
+    fs::write(rune_root.join("filemappings.ini"), "[Mapping]\nslot0.json=Slot0.json\n").unwrap();
+    fs::write(rune_root.join("remote/slot0.json"), br#"{"stage":3}"#).unwrap();
+
+    let locallow_root = tmp
+        .path()
+        .join("AppData/LocalLow/Boxed Lightning Games/Demonic Mahjong");
+    fs::create_dir_all(locallow_root.join("Log")).unwrap();
+    fs::write(locallow_root.join("Player.log"), b"unity log").unwrap();
+    fs::write(locallow_root.join("Log/log.txt"), b"game log").unwrap();
+
+    let probe_input = GameProbeInput {
+        game_id: "demonic-mahjong".into(),
+        install_root: game_dir,
+        executable_rel: "Demonic Mahjong.exe".into(),
+        display_name: Some("Demonic Mahjong".into()),
+        platform_source: PlatformSource::Local,
+        platform_app_id: None,
+    };
+
+    // 1. 仅 RUNE 含真实存档、LocalLow 仅含日志：直接命中 RUNE 完整目录且不掺入纯日志 LocalLow
+    let out1 = engine.probe(&probe_input).unwrap();
+    assert_eq!(out1.tier, RecognitionTier::L1EnginePlugin);
+    assert!(out1.direct_activate);
+    let scopes1 = out1.rule.unwrap().scopes;
+    assert!(scopes1.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winPublicDocuments>/Steam/RUNE/2456740"
+    )));
+    assert!(!scopes1.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root.contains("winLocalAppDataLow")
+    )));
+
+    // 2. 混合场景：若 LocalLow 同时存在真实非噪声存档文件，自动双边合并保护
+    fs::write(locallow_root.join("profile.sav"), b"local-save").unwrap();
+    let out2 = engine.probe(&probe_input).unwrap();
+    let scopes2 = out2.rule.unwrap().scopes;
+    assert!(scopes2.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winPublicDocuments>/Steam/RUNE/2456740"
+    )));
+    assert!(scopes2.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winLocalAppDataLow>/Boxed Lightning Games/Demonic Mahjong"
+    )));
+
+    // 3. 若 RUNE 目录不存在（仅用于 DRM 绕过），自动跳过空壳模拟层并命中真实存在的 Unity LocalLow
+    fs::remove_dir_all(&rune_root).unwrap();
+    let out3 = engine.probe(&probe_input).unwrap();
+    let scopes3 = out3.rule.unwrap().scopes;
+    assert!(scopes3.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root == "<winLocalAppDataLow>/Boxed Lightning Games/Demonic Mahjong"
+    )));
+    assert!(!scopes3.iter().any(|s| matches!(
+        s,
+        ScopeRule::File(f) if f.root.contains("RUNE")
     )));
 }

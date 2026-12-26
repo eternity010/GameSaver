@@ -4,15 +4,15 @@ priority: 92
 direct_activate_if_exists: true
 detect:
   any_glob:
-    - "steam_settings/steam_appid.txt"
-    - "steam_settings/force_account_name.txt"
-    - "steam_settings/local_save.txt"
+    - "**/steam_settings/steam_appid.txt"
+    - "**/steam_settings/force_account_name.txt"
+    - "**/steam_settings/local_save.txt"
 extractors:
   - type: text_trim
-    source_glob: "steam_settings/steam_appid.txt"
+    source_glob: "**/steam_settings/steam_appid.txt"
     output: app_id
   - type: text_trim
-    source_glob: "steam_settings/local_save.txt"
+    source_glob: "**/steam_settings/local_save.txt"
     output: local_save_rel
 candidate_scopes:
   - kind: file

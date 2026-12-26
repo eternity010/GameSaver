@@ -22,6 +22,7 @@ candidate_scopes:
       - "**/il2cpp/**"
       - "**/Crashpad/**"
       - "**/Analytics/**"
+      - "**/Log/**"
       - "**/Logs/**"
       - "**/Player.log"
       - "**/Player-prev.log"
@@ -51,4 +52,5 @@ candidate_scopes:
       - "UnitySelectMonitor*"
       - "unity.cloud_userid*"
       - "unity.player_session*"
+      - "unity_connect.*"
       - "UnityGraphicsQuality*"
