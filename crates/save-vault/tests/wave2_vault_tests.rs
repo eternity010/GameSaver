@@ -483,3 +483,112 @@ fn restore_reconciles_tyrano_save_hash_for_migrated_or_cross_machine_snapshots()
         "local Tyrano hash must be preserved to prevent save_file_violation, got: {restored_text}"
     );
 }
+
+#[test]
+fn fresh_install_restore_skips_partial_pre_restore_when_remaining_scope_matches_target_but_protects_dirty_edits() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = make_resolver(&tmp);
+    let vault = Vault::open(tmp.path().join("vault"), resolver).unwrap();
+
+    let game_dir = tmp.path().join("Games/DualScopeGame");
+    let appdata_dir = tmp.path().join("AppData/Roaming/Studio/DualScopeGame");
+    fs::create_dir_all(game_dir.join("save")).unwrap();
+    fs::create_dir_all(&appdata_dir).unwrap();
+    fs::write(game_dir.join("Game.exe"), b"MZ").unwrap();
+    fs::write(game_dir.join("save/slot1.sav"), b"in-game-root-save-v1").unwrap();
+    fs::write(appdata_dir.join("profile.dat"), b"appdata-profile-v1").unwrap();
+
+    vault
+        .register_game(RegisterGameRequest {
+            game_id: "dual-scope".into(),
+            display_name: "Dual Scope Game".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+    vault
+        .set_active_rule(
+            "dual-scope",
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: "dual-scope".into(),
+                source: RuleSource::EnginePlugin,
+                confidence: 90,
+                steam_id_format: None,
+                scopes: vec![
+                    ScopeRule::File(FileScopeRule {
+                        id: "game-save".into(),
+                        root: "<gameRoot>/save".into(),
+                        policy: FileScopePolicy::WholeSubtree,
+                        include: vec![],
+                        exclude: vec![],
+                        max_file_bytes: 64 * 1024 * 1024,
+                        max_file_count: 1000,
+                    }),
+                    ScopeRule::File(FileScopeRule {
+                        id: "appdata-profile".into(),
+                        root: "<winAppData>/Studio/DualScopeGame".into(),
+                        policy: FileScopePolicy::WholeSubtree,
+                        include: vec![],
+                        exclude: vec![],
+                        max_file_bytes: 64 * 1024 * 1024,
+                        max_file_count: 1000,
+                    }),
+                ],
+                notes: vec![],
+            },
+        )
+        .unwrap();
+
+    let snap_v1 = vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "dual-scope".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "pc-a".into(),
+            note: Some("baseline".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+
+    // 1. 模拟卸载重装纯净本体：<gameRoot>/save 被清空，但 AppData 里的 profile.dat 仍保留且内容与 snap_v1 完全一致
+    fs::remove_dir_all(game_dir.join("save")).unwrap();
+    let rep_clean = vault
+        .restore_snapshot_for_fresh_install("dual-scope", &snap_v1, "pc-a")
+        .unwrap();
+    assert!(
+        rep_clean.pre_restore_snapshot_id.is_empty(),
+        "residual unchanged scope is a strict subset of target and must not pollute timeline with partial pre_restore"
+    );
+    assert_eq!(
+        vault.list_snapshots("dual-scope", None, 20).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        fs::read(game_dir.join("save/slot1.sav")).unwrap(),
+        b"in-game-root-save-v1"
+    );
+
+    // 2. 若残余的 AppData 作用域存在本地未保存的新改动，则必须严格创建 pre_restore 保护快照，绝不静默覆盖
+    fs::remove_dir_all(game_dir.join("save")).unwrap();
+    fs::write(appdata_dir.join("profile.dat"), b"unsaved-local-edit").unwrap();
+    let rep_dirty = vault
+        .restore_snapshot_for_fresh_install("dual-scope", &snap_v1, "pc-a")
+        .unwrap();
+    assert!(
+        !rep_dirty.pre_restore_snapshot_id.is_empty(),
+        "unsaved local edits in remaining scope must trigger pre_restore safety snapshot"
+    );
+    assert_eq!(
+        vault.list_snapshots("dual-scope", None, 20).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        fs::read(appdata_dir.join("profile.dat")).unwrap(),
+        b"appdata-profile-v1"
+    );
+}

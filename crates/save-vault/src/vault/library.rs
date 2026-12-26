@@ -89,18 +89,40 @@ impl Vault {
         new_root: &Path,
         platform_source: &str,
     ) -> Result<GameRecord, VaultError> {
+        self.update_game_managed_install(game_id, new_root, None, platform_source)
+    }
+
+    pub fn update_game_managed_install(
+        &self,
+        game_id: &str,
+        new_root: &Path,
+        executable_rel: Option<&Path>,
+        platform_source: &str,
+    ) -> Result<GameRecord, VaultError> {
         let now = now_unix();
         {
             let conn = self.conn.lock().unwrap();
-            let affected = conn.execute(
-                "UPDATE games SET install_root = ?1, platform_source = ?2, updated_at = ?3 WHERE game_id = ?4",
-                params![
-                    new_root.to_string_lossy().as_ref(),
-                    platform_source,
-                    now,
-                    game_id
-                ],
-            )?;
+            let affected = match executable_rel.filter(|p| !p.as_os_str().is_empty()) {
+                Some(exe_rel) => conn.execute(
+                    "UPDATE games SET install_root = ?1, executable_rel = ?2, platform_source = ?3, updated_at = ?4 WHERE game_id = ?5",
+                    params![
+                        new_root.to_string_lossy().as_ref(),
+                        exe_rel.to_string_lossy().as_ref(),
+                        platform_source,
+                        now,
+                        game_id
+                    ],
+                )?,
+                None => conn.execute(
+                    "UPDATE games SET install_root = ?1, platform_source = ?2, updated_at = ?3 WHERE game_id = ?4",
+                    params![
+                        new_root.to_string_lossy().as_ref(),
+                        platform_source,
+                        now,
+                        game_id
+                    ],
+                )?,
+            };
             if affected == 0 {
                 return Err(VaultError::GameNotFound(game_id.to_string()));
             }

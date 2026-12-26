@@ -475,4 +475,117 @@ describe("Dual-Track Managed Standalone Library & Cloud Body Store", () => {
     });
     wrapper.unmount();
   });
+
+  it("refreshes both library list and active workbench immediately when retrying body install from notification center", async () => {
+    let reinstalled = false;
+    const defaultListGames = mockCtrl.handlers.library_list_games;
+    mockCtrl.handlers.library_list_games = (args) => {
+      const list = structuredClone(
+        defaultListGames(args) as Array<{
+          gameId: string;
+          platformSource: string;
+          localBodyPresent: boolean;
+        }>,
+      );
+      const target = list.find((g) => g.gameId === "indie_mystery");
+      if (target) {
+        target.platformSource = "managed_body";
+        target.localBodyPresent = reinstalled;
+      }
+      return list;
+    };
+    mockCtrl.handlers.vault_get_workbench = () => {
+      const wb = structuredClone(makeSampleWorkbench("indie_mystery"));
+      wb.game.platform_source = "managed_body";
+      wb.localBodyPresent = reinstalled;
+      return wb;
+    };
+    mockCtrl.handlers.body_ext_list_transfers = () => [
+      {
+        transferId: "tx-install-retry-1",
+        gameId: "indie_mystery",
+        gameName: "Indie Mystery",
+        remoteId: "remote-1",
+        kind: "body_install",
+        direction: "pull",
+        status: "interrupted",
+        phase: "downloading",
+        stage: "下载已中断，点击续传",
+        percent: 50,
+        doneBytes: 50 * 1024 * 1024,
+        totalBytes: 100 * 1024 * 1024,
+        speedBytesPerSec: 0,
+        doneFiles: 0,
+        totalFiles: 10,
+        versionId: "v-1",
+        archiveReady: false,
+        stagingBytes: 50 * 1024 * 1024,
+        uploadedParts: 0,
+        totalParts: 0,
+        errorMessage: null,
+        canCancel: false,
+        canRetry: true,
+        canDiscard: true,
+        createdAt: 1735005000,
+        updatedAt: 1735005100,
+      },
+    ];
+    mockCtrl.handlers.body_ext_retry_transfer = () => {
+      reinstalled = true;
+      return {
+        transferId: "tx-install-retry-1",
+        gameId: "indie_mystery",
+        gameName: "Indie Mystery",
+        remoteId: "remote-1",
+        kind: "body_install",
+        direction: "pull",
+        status: "completed",
+        phase: "done",
+        stage: "纯净本体安装完成（10 个文件）",
+        percent: 100,
+        doneBytes: 100 * 1024 * 1024,
+        totalBytes: 100 * 1024 * 1024,
+        speedBytesPerSec: 0,
+        doneFiles: 10,
+        totalFiles: 10,
+        versionId: "v-1",
+        archiveReady: true,
+        stagingBytes: 0,
+        uploadedParts: 0,
+        totalParts: 0,
+        errorMessage: null,
+        canCancel: false,
+        canRetry: false,
+        canDiscard: false,
+        createdAt: 1735005000,
+        updatedAt: 1735005200,
+      };
+    };
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("indie_mystery");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="rail-uninstalled-tag-indie_mystery"]').exists()).toBe(true);
+
+    // 停留在工作台原地，打开右上角通知中心点击续传安装
+    await wrapper.find('[data-testid="notification-center-btn"]').trigger("click");
+    await flushPromises();
+    await wrapper
+      .find('[data-testid="notif-task-tx-install-retry-1"] [data-testid="task-retry-btn"]')
+      .trigger("click");
+    await flushPromises();
+
+    // 侧栏未安装标记消失，且当前打开的工作台已即时重载为 localBodyPresent=true
+    expect(wrapper.find('[data-testid="rail-uninstalled-tag-indie_mystery"]').exists()).toBe(false);
+    expect(useLibraryStore(pinia).games.find((g) => g.gameId === "indie_mystery")?.localBodyPresent).toBe(true);
+    const wbCalls = mockCtrl.invocations.filter((i) => i.cmd === "vault_get_workbench");
+    expect(wbCalls.length).toBeGreaterThanOrEqual(2);
+    wrapper.unmount();
+  });
 });

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::error::VaultError;
 use crate::manifest::{
-    ManifestFileEntry, SnapshotKind, SnapshotManifest, MANIFEST_FORMAT_VERSION,
+    ManifestFileEntry, SnapshotKind, SnapshotManifest,
 };
 use crate::registry::RegistryTree;
 use gamesaver_rule_engine::{
@@ -72,8 +72,9 @@ impl Vault {
         self.restore_internal(game_id, snapshot_id, None, "restore", device_id, false)
     }
 
-    /// 供纯净本体新装/重装后的自动存档恢复调用：若刚安装完的工作区本身为空（0 文件且 0 注册表项），
-    /// 直接跳过创建毫无意义的 0 文件 `pre_restore` 快照，保持时间线干净。
+    /// 供纯净本体新装/重装后的自动存档恢复调用：若刚安装完的工作区为空，或仅残余与目标快照
+    /// 内容哈希完全一致的子集（如卸载删掉 `<gameRoot>/save` 后 `AppData`/注册表仍保留未改动项），
+    /// 直接跳过创建毫无意义的缺文件 `pre_restore` 快照，保持时间线干净；若检测到任何本地新改动仍严格保护。
     pub fn restore_snapshot_for_fresh_install(
         &self,
         game_id: &str,
@@ -91,7 +92,7 @@ impl Vault {
         switch_to_branch: Option<&str>,
         op_kind: &str,
         device_id: &str,
-        skip_pre_if_empty_workspace: bool,
+        skip_pre_if_subset_workspace: bool,
     ) -> Result<RestoreReport, VaultError> {
         let game = self.get_game(game_id)?;
         let rule = self.get_active_rule(game_id)?;
@@ -100,29 +101,17 @@ impl Vault {
             return Err(VaultError::SnapshotNotFound(target_snapshot_id.to_string()));
         }
 
-        // Step 2: 写前保护（切分支无改动复用 head；纯净本体空目录重装跳过 0 文件 pre_restore）
+        // Step 2: 写前保护（切分支无改动复用 head；纯净本体重装且工作区为目标快照无损子集时跳过冗余 pre_restore）
         let advance_old_branch = switch_to_branch.is_some();
-        let workspace_is_empty = skip_pre_if_empty_workspace
-            && self
-                .capture_workspace_into_cas(&game, &rule, false)
-                .map(|s| s.is_empty())
-                .unwrap_or(false);
-        let (pre_restore_id, pre_manifest) = if workspace_is_empty {
-            (
-                String::new(),
-                SnapshotManifest {
-                    format_version: MANIFEST_FORMAT_VERSION,
-                    game_id: game.game_id.clone(),
-                    parent_id: game.head_snapshot_id.clone(),
-                    second_parent_id: None,
-                    branch_name: game.active_branch.clone(),
-                    kind: SnapshotKind::PreRestore,
-                    device_id: device_id.to_string(),
-                    created_at: now_unix(),
-                    files: Vec::new(),
-                    registries: Vec::new(),
-                },
-            )
+        let subset_pre_manifest = if skip_pre_if_subset_workspace {
+            self.capture_workspace_into_cas(&game, &rule, false)
+                .ok()
+                .and_then(|s| s.build_subset_pre_manifest(&game, device_id, &target_manifest))
+        } else {
+            None
+        };
+        let (pre_restore_id, pre_manifest) = if let Some(pre_manifest) = subset_pre_manifest {
+            (String::new(), pre_manifest)
         } else {
             let skip_unchanged = advance_old_branch && game.head_snapshot_id.is_some();
             let id = match self.commit_snapshot_internal(

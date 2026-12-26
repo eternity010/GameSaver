@@ -18,11 +18,13 @@ import TransferProgressCard from "../../components/TransferProgressCard.vue";
 import { useLibraryStore } from "../../stores/library";
 import { useNotificationsStore, type TaskKind } from "../../stores/notifications";
 import { useToastStore } from "../../stores/toast";
+import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes } from "../../utils/format";
 
 const library = useLibraryStore();
 const notifications = useNotificationsStore();
 const toast = useToastStore();
+const vault = useVaultStore();
 const rootRef = ref<HTMLElement | null>(null);
 
 const hasAnyClearable = computed(
@@ -62,6 +64,9 @@ async function handleRetry(transferId: string) {
     if (res.kind === "body_install") {
       await library.loadGames();
       void library.loadCover(res.gameId, true);
+      if (vault.loadedGameId === res.gameId) {
+        void vault.loadWorkbench(res.gameId);
+      }
     }
     toast.push(`${res.gameName}：${res.stage}`, "success");
   } catch (err) {

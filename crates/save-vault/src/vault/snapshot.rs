@@ -12,6 +12,7 @@ use gamesaver_rule_engine::{
     CompiledFileScopeMatcher, FileScopePolicy, FileScopeRule, SaveRuleDocument, ScopeRule,
 };
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -417,8 +418,55 @@ pub(super) struct ScannedWorkspace {
 }
 
 impl ScannedWorkspace {
-    pub(super) fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.registries.is_empty()
+    /// 若当前磁盘工作区存在的每一项文件与注册表都与 `target` 中的条目内容哈希完全一致
+    /// （即磁盘没有任何额外文件或未保存的新修改，仅可能缺少目录内被卸载删掉的子集），
+    /// 返回仅包含这些现存项的 `SnapshotManifest`（复用 `target` 的 CAS 引用）以跳过冗余 `pre_restore` 快照。
+    pub(super) fn build_subset_pre_manifest(
+        &self,
+        game: &GameRecord,
+        device_id: &str,
+        target: &SnapshotManifest,
+    ) -> Option<SnapshotManifest> {
+        let target_files: HashMap<(&str, &str), &ManifestFileEntry> = target
+            .files
+            .iter()
+            .map(|f| ((f.scope_id.as_str(), f.rel_path.as_str()), f))
+            .collect();
+        let mut matched_files = Vec::with_capacity(self.files.len());
+        for f in &self.files {
+            let tf = target_files.get(&(f.scope_id.as_str(), f.rel_path.as_str()))?;
+            if tf.content_hash != f.content_hash {
+                return None;
+            }
+            matched_files.push((*tf).clone());
+        }
+
+        let target_regs: HashMap<&str, &ManifestRegistryEntry> = target
+            .registries
+            .iter()
+            .map(|r| (r.scope_id.as_str(), r))
+            .collect();
+        let mut matched_regs = Vec::with_capacity(self.registries.len());
+        for r in &self.registries {
+            let tr = target_regs.get(r.scope_id.as_str())?;
+            if tr.tree_hash != r.tree_hash {
+                return None;
+            }
+            matched_regs.push((*tr).clone());
+        }
+
+        Some(SnapshotManifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            game_id: game.game_id.clone(),
+            parent_id: game.head_snapshot_id.clone(),
+            second_parent_id: None,
+            branch_name: game.active_branch.clone(),
+            kind: SnapshotKind::PreRestore,
+            device_id: device_id.to_string(),
+            created_at: now_unix(),
+            files: matched_files,
+            registries: matched_regs,
+        })
     }
 }
 

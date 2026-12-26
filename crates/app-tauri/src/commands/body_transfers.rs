@@ -3,7 +3,7 @@ use crate::commands::catalog_sync::{sync_local_custom_covers_up, try_pull_remote
 use crate::commands::library::is_local_body_present;
 use crate::commands::managed_library::{require_managed_library_root, safe_managed_folder_name};
 use crate::error::AppErrorPayload;
-use crate::events::{emit_event, EVENT_SYNC_TRANSFER_PROGRESS};
+use crate::events::{emit_event, EVENT_SYNC_TRANSFER_PROGRESS, EVENT_VAULT_WORKSPACE_CHANGED};
 use crate::state::DesktopAppState;
 use gamesaver_body_archive_ext::{
     BodyArchiveError, BodyArchiveService, BodyTransferDirection, BodyTransferPhase,
@@ -399,9 +399,11 @@ async fn execute_staged_install_inner(
         })?;
         registered_in_library = true;
     } else {
-        let _ = state.vault.update_game_managed_location(
+        let exe_rel = PathBuf::from(&install.executable_rel);
+        let _ = state.vault.update_game_managed_install(
             &rec.game_id,
             &install.install_dir,
+            Some(exe_rel.as_path()),
             "managed_body",
         );
     }
@@ -464,6 +466,20 @@ async fn execute_staged_install_inner(
     }
     try_pull_remote_cover(state, storage.as_ref(), &rec.game_id, &rec.game_id).await;
     state.sync_daemon_watchlist();
+
+    if let Some(a) = app {
+        if let Ok(updated_game) = state.vault.get_game(&rec.game_id) {
+            emit_event(
+                a,
+                EVENT_VAULT_WORKSPACE_CHANGED,
+                serde_json::json!({
+                    "gameId": updated_game.game_id,
+                    "headSnapshotId": updated_game.head_snapshot_id.unwrap_or_default(),
+                    "activeBranch": updated_game.active_branch,
+                }),
+            );
+        }
+    }
 
     rec.status = BodyTransferStatus::Completed;
     rec.phase = BodyTransferPhase::Done;

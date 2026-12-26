@@ -130,6 +130,10 @@ async function handleCancelTransfer(transferId: string) {
 async function handleRetryTransfer(transferId: string) {
   try {
     const res = await notifications.retryTransfer(transferId);
+    if (res.kind === "body_install") {
+      await library.loadGames();
+      void library.loadCover(res.gameId, true);
+    }
     toast.push(`${res.gameName}：${res.stage}`, "success");
     await refreshStore();
   } catch (err) {

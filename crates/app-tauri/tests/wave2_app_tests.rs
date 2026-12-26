@@ -248,3 +248,170 @@ async fn uninstalled_managed_body_caches_cover_suppresses_empty_diff_blocks_empt
     );
     assert!(!wb_reinstalled.workspace_diff.unwrap().has_changes);
 }
+
+#[tokio::test]
+async fn reinstalling_dual_scope_body_with_renamed_exe_syncs_exe_rel_and_keeps_timeline_clean() {
+    use gamesaver_app_lib::commands::{
+        get_workbench_inner, install_remote_body_inner, package_game_inner,
+    };
+    use gamesaver_rule_engine::{
+        FileScopePolicy, FileScopeRule, RuleSource, SaveRuleDocument, ScopeRule,
+        RULE_SCHEMA_VERSION,
+    };
+    use gamesaver_save_vault::{CommitSnapshotRequest, SnapshotKind};
+
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("app-data");
+    let managed_root = tmp.path().join("ManagedLib");
+    let cloud_root = tmp.path().join("CloudRemote");
+    let extra_save_dir = tmp.path().join("ExternalProfileDir");
+    fs::create_dir_all(&managed_root).unwrap();
+    fs::create_dir_all(&cloud_root).unwrap();
+    fs::create_dir_all(&extra_save_dir).unwrap();
+
+    let state = DesktopAppState::initialize(app_data).unwrap();
+    state.settings.lock().unwrap().managed_library_root =
+        Some(managed_root.to_string_lossy().into_owned());
+    let remote_cfg = StoredRemoteConfig::OpenDal(OpenDalDriverConfig::Fs {
+        root: cloud_root.to_string_lossy().into_owned(),
+    });
+    state
+        .vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "cloud-1".into(),
+            name: "LocalCloud".into(),
+            driver: "fs".into(),
+            config_encrypted: state.seal_remote_config(&remote_cfg).unwrap(),
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+
+    // 1. 准备带双作用域（<gameRoot>/save + 外部配置目录）的托管单机游戏，上传 v1（Game_v1.exe）
+    let game_dir = managed_root.join("dual-reinstall-demo");
+    fs::create_dir_all(game_dir.join("save")).unwrap();
+    fs::write(game_dir.join("Game_v1.exe"), b"MZ-v1").unwrap();
+    fs::write(game_dir.join("save/slot0.sav"), b"slot-zero-progress").unwrap();
+    fs::write(extra_save_dir.join("global.cfg"), b"external-settings").unwrap();
+
+    state
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "dual-reinstall-demo".into(),
+            display_name: "Dual Reinstall Demo".into(),
+            install_root: game_dir.clone(),
+            executable_rel: "Game_v1.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+    state
+        .vault
+        .set_active_rule(
+            "dual-reinstall-demo",
+            SaveRuleDocument {
+                schema_version: RULE_SCHEMA_VERSION,
+                game_id: "dual-reinstall-demo".into(),
+                source: RuleSource::EnginePlugin,
+                confidence: 90,
+                steam_id_format: None,
+                scopes: vec![
+                    ScopeRule::File(FileScopeRule {
+                        id: "game-save".into(),
+                        root: "<gameRoot>/save".into(),
+                        policy: FileScopePolicy::WholeSubtree,
+                        include: vec![],
+                        exclude: vec![],
+                        max_file_bytes: 64 * 1024 * 1024,
+                        max_file_count: 1000,
+                    }),
+                    ScopeRule::File(FileScopeRule {
+                        id: "ext-cfg".into(),
+                        root: extra_save_dir.to_string_lossy().into_owned(),
+                        policy: FileScopePolicy::WholeSubtree,
+                        include: vec![],
+                        exclude: vec![],
+                        max_file_bytes: 64 * 1024 * 1024,
+                        max_file_count: 1000,
+                    }),
+                ],
+                notes: vec![],
+            },
+        )
+        .unwrap();
+    state
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: "dual-reinstall-demo".into(),
+            kind: SnapshotKind::Manual,
+            device_id: "dev-1".into(),
+            note: Some("dual-scope baseline".into()),
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap();
+
+    // 2. 另一台设备上传改名后的新版本体 v2（Game_v2.exe）
+    let state_b = DesktopAppState::initialize(tmp.path().join("app-data-b")).unwrap();
+    state_b
+        .vault
+        .upsert_sync_remote(&SyncRemoteRecord {
+            remote_id: "cloud-1".into(),
+            name: "LocalCloud".into(),
+            driver: "fs".into(),
+            config_encrypted: state_b.seal_remote_config(&remote_cfg).unwrap(),
+            e2e_enabled: false,
+            enabled: true,
+        })
+        .unwrap();
+    let v2_src = tmp.path().join("SrcV2");
+    fs::create_dir_all(&v2_src).unwrap();
+    fs::write(v2_src.join("Game_v2.exe"), b"MZ-v2-renamed").unwrap();
+    state_b
+        .vault
+        .register_game(RegisterGameRequest {
+            game_id: "dual-reinstall-demo".into(),
+            display_name: "Dual Reinstall Demo".into(),
+            install_root: v2_src,
+            executable_rel: "Game_v2.exe".into(),
+            platform_source: PlatformSource::ManagedBody,
+            platform_app_id: None,
+        })
+        .unwrap();
+    let v2_manifest = package_game_inner(&state_b, "cloud-1", "dual-reinstall-demo")
+        .await
+        .unwrap();
+
+    // 3. 本机卸载旧本体（保留外部配置目录），然后从云商店重装新版 v2
+    uninstall_managed_body_inner(&state, "dual-reinstall-demo").unwrap();
+    assert!(!game_dir.exists());
+
+    let installed = install_remote_body_inner(
+        &state,
+        "cloud-1",
+        "dual-reinstall-demo",
+        &v2_manifest.version_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(installed.saves_restored);
+    assert_eq!(
+        fs::read(game_dir.join("save/slot0.sav")).unwrap(),
+        b"slot-zero-progress"
+    );
+
+    // 4. executable_rel 必须自动同步为 Game_v2.exe，local_body_present=true，且时间线无冗余缺文件 pre_restore
+    let wb = get_workbench_inner(&state, "dual-reinstall-demo").unwrap();
+    assert_eq!(wb.game.executable_rel.to_string_lossy(), "Game_v2.exe");
+    assert!(
+        wb.local_body_present,
+        "reinstalling version with renamed executable must update executable_rel so local_body_present is true"
+    );
+    assert_eq!(
+        wb.snapshots.len(),
+        1,
+        "dual-scope reinstall with unchanged external scope must not create a partial pre_restore snapshot"
+    );
+    assert!(!wb.workspace_diff.unwrap().has_changes);
+}
