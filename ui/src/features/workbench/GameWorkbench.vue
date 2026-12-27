@@ -15,6 +15,7 @@ import RuleMappingTab from "./RuleMappingTab.vue";
 import RuleSuggestionSheet from "./RuleSuggestionSheet.vue";
 import SnapshotContentDrawer from "./SnapshotContentDrawer.vue";
 import SnapshotDiffDrawer from "./SnapshotDiffDrawer.vue";
+import UpdateBodyDialog from "./UpdateBodyDialog.vue";
 import WorkbenchBannerSlot from "./WorkbenchBannerSlot.vue";
 
 const library = useLibraryStore();
@@ -22,6 +23,7 @@ const vault = useVaultStore();
 const toast = useToastStore();
 
 const activeTab = ref<"timeline" | "rules" | "env">("timeline");
+const updateBodyOpen = ref(false);
 const ruleTabRef = ref<InstanceType<typeof RuleMappingTab> | null>(null);
 
 watch(
@@ -55,6 +57,7 @@ function handleExportFromHero() {
       <GameHero
         @export-ludusavi="handleExportFromHero"
         @open-env-tab="activeTab = 'env'"
+        @open-update-body="updateBodyOpen = true"
       />
 
       <WorkbenchBannerSlot @open-env-tab="activeTab = 'env'" />
@@ -91,11 +94,15 @@ function handleExportFromHero() {
           <RuleMappingTab ref="ruleTabRef" />
         </TabsContent>
         <TabsContent value="env">
-          <GameEnvTab />
+          <GameEnvTab @open-update-body="updateBodyOpen = true" />
         </TabsContent>
       </TabsRoot>
     </div>
 
+    <UpdateBodyDialog
+      v-model:open="updateBodyOpen"
+      @updated-open-env="activeTab = 'env'"
+    />
     <SnapshotContentDrawer />
     <SnapshotDiffDrawer />
     <RuleSuggestionSheet />

@@ -4,6 +4,10 @@ import type {
   AppSettings,
   BaiduOAuthToken,
   BodyTransferRecordView,
+  BodyUpdateApplyRequest,
+  BodyUpdateMode,
+  BodyUpdatePreview,
+  BodyUpdateReport,
   CaptureArmView,
   CapturedScreenFrame,
   CloudHydrateReport,
@@ -61,6 +65,18 @@ export const libraryMigrateToManaged = (gameId: string) =>
   invoke<GameRecord>("library_migrate_to_managed", { gameId });
 export const libraryUninstallManagedBody = (gameId: string) =>
   invoke<UninstallManagedBodyReport>("library_uninstall_managed_body", { gameId });
+export const libraryPreviewBodyUpdate = (
+  gameId: string,
+  sourcePath: string,
+  modeOverride?: BodyUpdateMode | null,
+) =>
+  invoke<BodyUpdatePreview>("library_preview_body_update", {
+    gameId,
+    sourcePath,
+    modeOverride: modeOverride ?? null,
+  });
+export const libraryApplyBodyUpdate = (gameId: string, request: BodyUpdateApplyRequest) =>
+  invoke<BodyUpdateReport>("library_apply_body_update", { gameId, request });
 export const libraryGetCover = (gameId: string) =>
   invoke<CoverAssetView | null>("library_get_cover", { gameId });
 export const librarySetCoverFile = (gameId: string, filePath: string) =>
@@ -241,8 +257,16 @@ export const settingsUpdate = (settings: AppSettings) =>
   invoke<AppSettings>("settings_update", { settings });
 
 // --- Optional Body Archive Extension ---
-export const bodyExtPackageGame = (remoteId: string, gameId: string) =>
-  invoke<RemoteBodyManifest>("body_ext_package_game", { remoteId, gameId });
+export const bodyExtPackageGame = (
+  remoteId: string,
+  gameId: string,
+  versionLabel?: string | null,
+) =>
+  invoke<RemoteBodyManifest>("body_ext_package_game", {
+    remoteId,
+    gameId,
+    versionLabel: versionLabel?.trim() || null,
+  });
 export const bodyExtListRemote = (remoteId: string, gameId: string) =>
   invoke<RemoteBodyManifest[]>("body_ext_list_remote", { remoteId, gameId });
 export const bodyExtGetCachedStore = (remoteId: string) =>

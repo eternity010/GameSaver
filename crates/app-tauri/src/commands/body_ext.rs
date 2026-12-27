@@ -86,7 +86,27 @@ pub async fn package_game_inner(
     remote_id: &str,
     game_id: &str,
 ) -> Result<RemoteBodyManifest, AppErrorPayload> {
-    package_game_with_app(None, state, remote_id, game_id).await
+    package_game_with_app(None, state, remote_id, game_id, None).await
+}
+
+pub async fn package_game_with_label_inner(
+    state: &DesktopAppState,
+    remote_id: &str,
+    game_id: &str,
+    version_label: Option<String>,
+) -> Result<RemoteBodyManifest, AppErrorPayload> {
+    package_game_with_app(None, state, remote_id, game_id, version_label).await
+}
+
+fn sanitize_version_label(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(64).collect())
+        }
+    })
 }
 
 async fn package_game_with_app(
@@ -94,6 +114,7 @@ async fn package_game_with_app(
     state: &DesktopAppState,
     remote_id: &str,
     game_id: &str,
+    version_label: Option<String>,
 ) -> Result<RemoteBodyManifest, AppErrorPayload> {
     let game = state.vault.get_game(game_id)?;
     let now = now_unix_sec();
@@ -116,6 +137,7 @@ async fn package_game_with_app(
         executable_rel: Some(game.executable_rel.to_string_lossy().into_owned()),
         target_dir: None,
         version_id: Some(uuid::Uuid::new_v4().to_string()),
+        version_label: sanitize_version_label(version_label),
         payload_dir: None,
         archive_path: None,
         archive_ready: false,
@@ -139,8 +161,9 @@ pub async fn body_ext_package_game(
     state: State<'_, DesktopAppState>,
     remote_id: String,
     game_id: String,
+    version_label: Option<String>,
 ) -> Result<RemoteBodyManifest, AppErrorPayload> {
-    package_game_with_app(Some(&app), &state, &remote_id, &game_id).await
+    package_game_with_app(Some(&app), &state, &remote_id, &game_id, version_label).await
 }
 
 #[tauri::command]
@@ -418,6 +441,7 @@ async fn install_remote_body_with_app(
         executable_rel: None,
         target_dir: custom_target,
         version_id: Some(version_id.to_string()),
+        version_label: None,
         payload_dir: None,
         archive_path: None,
         archive_ready: false,

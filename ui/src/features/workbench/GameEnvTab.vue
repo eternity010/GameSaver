@@ -27,6 +27,10 @@ import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes } from "../../utils/format";
 import GameCloudBodySection from "./GameCloudBodySection.vue";
 
+const emit = defineEmits<{
+  (e: "open-update-body"): void;
+}>();
+
 const library = useLibraryStore();
 const vault = useVaultStore();
 const settings = useSettingsStore();
@@ -171,6 +175,17 @@ async function handleUninstallManaged() {
           >
             <FolderInput :size="13" />
             {{ migrating ? "正在复制本体..." : "复制到统一托管库（保留原目录）" }}
+          </button>
+
+          <button
+            v-if="!isOfficialPlatform"
+            type="button"
+            data-testid="open-update-body-btn"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-brand/50 bg-brand/15 px-3.5 py-2 text-xs font-semibold text-blue-200 hover:bg-brand/25 cursor-pointer"
+            @click="emit('open-update-body')"
+          >
+            <FolderSync :size="13" />
+            更新本体 / 打补丁
           </button>
 
           <button

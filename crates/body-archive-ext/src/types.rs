@@ -64,6 +64,8 @@ pub struct RemoteBodyManifest {
     pub format_version: u32,
     pub game_id: String,
     pub version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_label: Option<String>,
     pub display_name: String,
     pub executable_rel: String,
     pub file_count: usize,
@@ -192,6 +194,8 @@ pub struct BodyTransferRecord {
     pub target_dir: Option<PathBuf>,
     #[serde(default)]
     pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_label: Option<String>,
     #[serde(default)]
     pub payload_dir: Option<PathBuf>,
     #[serde(default)]

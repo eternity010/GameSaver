@@ -523,6 +523,58 @@ function createDefaultHandlers(): Record<
         safetySnapshotId: "snap-pre-uninstall-1",
       };
     },
+    library_preview_body_update: (args) => {
+      const gameId = String(args?.gameId ?? "indie_mystery");
+      const sourcePath = String(args?.sourcePath ?? "E:\\Downloads\\NewVersion");
+      const mode = (args?.modeOverride as "full_replace" | "overlay_patch" | null) ?? "full_replace";
+      return {
+        gameId,
+        sourceInput: sourcePath,
+        resolvedSourceDir: sourcePath,
+        unwrappedNestedDir: false,
+        recommendedMode: "full_replace",
+        selectedMode: mode,
+        targetDir: `D:\\GameSaverLibrary\\${gameId}`,
+        localBodyPresent: true,
+        currentExecutableRel: "Game.exe",
+        detectedExecutableRel: "Game.exe",
+        executableChanged: false,
+        identityWarning: null,
+        sourceFileCount: 120,
+        sourceTotalBytes: 256 * 1024 * 1024,
+        skippedSaveFiles: 2,
+        overwriteFileCount: mode === "overlay_patch" ? 10 : 0,
+        addedFileCount: mode === "overlay_patch" ? 3 : 0,
+        newPortableSaveScopes: [],
+        requiredDiskBytes: 384 * 1024 * 1024,
+        diskSpaceOk: true,
+        diskSpaceError: null,
+        canApply: true,
+        blockingReason: null,
+      };
+    },
+    library_apply_body_update: (args) => {
+      const gameId = String(args?.gameId ?? "indie_mystery");
+      const req = (args?.request ?? {}) as {
+        mode?: "full_replace" | "overlay_patch";
+        newDisplayName?: string | null;
+      };
+      return {
+        gameId,
+        mode: req.mode ?? "full_replace",
+        targetDir: `D:\\GameSaverLibrary\\${gameId}`,
+        executableRel: "Game.exe",
+        displayName: req.newDisplayName?.trim() || "Indie Mystery",
+        copiedFiles: 120,
+        overwrittenFiles: req.mode === "overlay_patch" ? 10 : 0,
+        addedFiles: req.mode === "overlay_patch" ? 3 : 120,
+        skippedSaveFiles: 2,
+        totalBytesWritten: 256 * 1024 * 1024,
+        safetySnapshotId: "snap-pre-update-1",
+        savesRestored: (req.mode ?? "full_replace") === "full_replace",
+        mergedPortableScopes: [],
+      };
+    },
     library_get_cover: (args) =>
       args?.gameId === "hollow_knight"
         ? { dataUrl: "data:image/png;base64,iVBORw0KGgo=", source: "steam_cache" }
@@ -755,6 +807,7 @@ function createDefaultHandlers(): Record<
       format_version: 1,
       game_id: String(args?.gameId ?? "indie_mystery"),
       version_id: "v-1735005000",
+      version_label: (args?.versionLabel as string | null | undefined) ?? null,
       display_name: "Indie Mystery",
       executable_rel: "game.exe",
       file_count: 128,

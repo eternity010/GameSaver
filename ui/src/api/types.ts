@@ -490,6 +490,7 @@ export interface RemoteBodyManifest {
   format_version: number;
   game_id: string;
   version_id: string;
+  version_label?: string | null;
   display_name: string;
   executable_rel: string;
   file_count: number;
@@ -565,4 +566,67 @@ export interface BodyTransferRecordView {
 export interface DiscardTransferResult {
   transferId: string;
   reclaimedBytes: number;
+}
+
+export type BodyUpdateMode = "full_replace" | "overlay_patch";
+
+export interface BodyUpdatePreview {
+  gameId: string;
+  sourceInput: string;
+  resolvedSourceDir: string;
+  unwrappedNestedDir: boolean;
+  recommendedMode: BodyUpdateMode;
+  selectedMode: BodyUpdateMode;
+  targetDir: string;
+  localBodyPresent: boolean;
+  currentExecutableRel: string;
+  detectedExecutableRel: string | null;
+  executableChanged: boolean;
+  identityWarning: string | null;
+  sourceFileCount: number;
+  sourceTotalBytes: number;
+  skippedSaveFiles: number;
+  overwriteFileCount: number;
+  addedFileCount: number;
+  newPortableSaveScopes: string[];
+  requiredDiskBytes: number;
+  diskSpaceOk: boolean;
+  diskSpaceError: string | null;
+  canApply: boolean;
+  blockingReason: string | null;
+}
+
+export interface BodyUpdateApplyRequest {
+  sourcePath: string;
+  mode: BodyUpdateMode;
+  executableRelOverride?: string | null;
+  newDisplayName?: string | null;
+  confirmIdentityMismatch?: boolean;
+}
+
+export interface BodyUpdateReport {
+  gameId: string;
+  mode: BodyUpdateMode;
+  targetDir: string;
+  executableRel: string;
+  displayName: string;
+  copiedFiles: number;
+  overwrittenFiles: number;
+  addedFiles: number;
+  skippedSaveFiles: number;
+  totalBytesWritten: number;
+  safetySnapshotId: string | null;
+  savesRestored: boolean;
+  mergedPortableScopes: string[];
+}
+
+export interface BodyUpdateProgressEvent {
+  gameId: string;
+  phase: string;
+  stage: string;
+  doneFiles: number;
+  totalFiles: number;
+  doneBytes: number;
+  totalBytes: number;
+  percent: number;
 }

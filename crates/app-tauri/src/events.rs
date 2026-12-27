@@ -13,6 +13,7 @@ pub const EVENT_SYNC_COMPLETED: &str = "sync://completed";
 pub const EVENT_COVER_CAPTURE_READY: &str = "cover://capture-ready";
 pub const EVENT_COVER_CAPTURE_FAILED: &str = "cover://capture-failed";
 pub const EVENT_COVER_UPDATED: &str = "cover://updated";
+pub const EVENT_BODY_UPDATE_PROGRESS: &str = "library://body-update-progress";
 
 pub const ALL_EVENTS: &[&str] = &[
     EVENT_DAEMON_STATUS_CHANGED,
@@ -27,6 +28,7 @@ pub const ALL_EVENTS: &[&str] = &[
     EVENT_COVER_CAPTURE_READY,
     EVENT_COVER_CAPTURE_FAILED,
     EVENT_COVER_UPDATED,
+    EVENT_BODY_UPDATE_PROGRESS,
 ];
 
 pub fn emit_event<T: Serialize + Clone>(app: &AppHandle, event_name: &str, payload: T) {

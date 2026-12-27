@@ -5,7 +5,10 @@ mod store_index;
 pub mod types;
 mod upload;
 
-pub use staging::{atomic_swap_directory, check_disk_space, StagingStore};
+pub use staging::{
+    atomic_swap_directory, check_disk_space, remove_dir_all_readonly_safe, sibling_temp_path,
+    StagingStore,
+};
 pub use types::{
     BodyArchiveError, BodyInstallReport, BodyProgressFn, BodyTransferDirection, BodyTransferPhase,
     BodyTransferProgress, BodyTransferRecord, BodyTransferStatus, RecordUpdateFn,
@@ -101,6 +104,7 @@ impl BodyArchiveService {
             executable_rel: Some(executable_rel.to_string()),
             target_dir: None,
             version_id: Some(Uuid::new_v4().to_string()),
+            version_label: None,
             payload_dir: None,
             archive_path: None,
             archive_ready: false,
@@ -211,6 +215,7 @@ impl BodyArchiveService {
             executable_rel: None,
             target_dir: Some(target_dir.to_path_buf()),
             version_id: Some(version_id.to_string()),
+            version_label: None,
             payload_dir: None,
             archive_path: None,
             archive_ready: false,

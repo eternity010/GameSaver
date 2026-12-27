@@ -413,7 +413,7 @@ pub fn validate_safe_rel_path(raw: &str) -> Result<PathBuf, BodyArchiveError> {
     Ok(clean)
 }
 
-fn build_ci_globset(patterns: &[String]) -> Option<GlobSet> {
+pub fn build_ci_globset(patterns: &[String]) -> Option<GlobSet> {
     if patterns.is_empty() {
         return None;
     }

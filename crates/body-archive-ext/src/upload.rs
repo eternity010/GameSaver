@@ -263,6 +263,7 @@ impl BodyArchiveService {
             format_version: 1,
             game_id: rec.game_id.clone(),
             version_id: version_id.clone(),
+            version_label: rec.version_label.clone(),
             display_name: rec.game_name.clone(),
             executable_rel: executable_rel.replace('\\', "/"),
             file_count: rec.total_files,

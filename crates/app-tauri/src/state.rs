@@ -115,6 +115,10 @@ impl BodyTransferRuntime {
         }
     }
 
+    pub fn has_active_for_game(&self, game_id: &str) -> bool {
+        self.active_by_game.lock().unwrap().contains_key(game_id)
+    }
+
     pub fn acquire(&self, game_id: &str, transfer_id: &str) -> Result<CancelFlag, AppErrorPayload> {
         let mut by_game = self.active_by_game.lock().unwrap();
         if let Some(existing_tx) = by_game.get(game_id) {

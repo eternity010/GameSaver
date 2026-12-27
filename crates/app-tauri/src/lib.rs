@@ -51,6 +51,8 @@ pub fn run() {
             commands::library_update_install_root,
             commands::library_migrate_to_managed,
             commands::library_uninstall_managed_body,
+            commands::library_preview_body_update,
+            commands::library_apply_body_update,
             commands::library_get_cover,
             commands::library_set_cover_file,
             commands::library_set_cover_url,

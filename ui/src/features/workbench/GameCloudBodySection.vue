@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Loader2,
   RefreshCw,
+  Tag,
   Trash2,
   Upload,
 } from "lucide-vue-next";
@@ -38,6 +39,7 @@ const packaging = ref(false);
 const loadingVersions = ref(false);
 const fetchedVersions = ref<RemoteBodyManifest[] | null>(null);
 const customTargetDir = ref("");
+const uploadVersionLabel = ref("");
 const deletingVersionId = ref<string | null>(null);
 const confirmDeleteVersionId = ref<string | null>(null);
 
@@ -60,6 +62,7 @@ watch(
   () => {
     fetchedVersions.value = null;
     customTargetDir.value = "";
+    uploadVersionLabel.value = "";
     confirmDeleteVersionId.value = null;
   },
 );
@@ -84,11 +87,14 @@ async function handlePackageBody() {
   }
   const gameId = game.value.game_id;
   const remoteId = remote.value.remoteId;
+  const label = uploadVersionLabel.value.trim() || null;
   packaging.value = true;
   try {
-    const manifest = await bodyExtPackageGame(remoteId, gameId);
+    const manifest = await bodyExtPackageGame(remoteId, gameId, label);
+    uploadVersionLabel.value = "";
+    const tagText = manifest.version_label ? ` [${manifest.version_label}]` : "";
     toast.push(
-      `纯净本体已上传至云端（${manifest.file_count} 文件，归档 ${formatBytes(manifest.archive_bytes)}，已自动排除存档）`,
+      `纯净本体${tagText}已上传至云端（${manifest.file_count} 文件，归档 ${formatBytes(manifest.archive_bytes)}，已自动排除存档）`,
       "success",
     );
     await bodyStore.loadStore(remoteId, { forceRefresh: false }).catch(() => {});
@@ -195,7 +201,7 @@ async function handleDiscardTransfer(transferId: string) {
         </p>
       </div>
 
-      <div class="flex shrink-0 items-center gap-2">
+      <div class="flex flex-wrap shrink-0 items-center gap-2">
         <button
           v-if="remote"
           type="button"
@@ -207,6 +213,17 @@ async function handleDiscardTransfer(transferId: string) {
           <RefreshCw :size="12" :class="{ 'animate-spin': loadingVersions }" />
           刷新版本
         </button>
+
+        <input
+          v-if="vault.localBodyPresent && remote"
+          v-model="uploadVersionLabel"
+          data-testid="cloud-upload-version-label"
+          type="text"
+          maxlength="64"
+          :disabled="isUploadingBody"
+          placeholder="版本标签（可选，如 v1.2）"
+          class="w-44 rounded-lg border border-slate-700 bg-canvas px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-brand focus:outline-none"
+        />
 
         <button
           type="button"
@@ -243,7 +260,12 @@ async function handleDiscardTransfer(transferId: string) {
     <!-- 该游戏在云端的所有本体版本 -->
     <div v-if="versions.length" class="mt-4 space-y-2.5 border-t border-slate-800/80 pt-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="font-medium text-slate-300">云端可用版本（{{ versions.length }}）</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-medium text-slate-300">云端可用版本（{{ versions.length }}）</span>
+          <span v-if="versions.length > 1" class="text-[11px] text-slate-500">
+            含 {{ versions.length - 1 }} 个历史旧版，确认新版稳定后可按需删除释放网盘空间
+          </span>
+        </div>
         <div class="flex items-center gap-1.5">
           <input
             v-model="customTargetDir"
@@ -272,6 +294,14 @@ async function handleDiscardTransfer(transferId: string) {
         >
           <div class="min-w-0 space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
+              <span
+                v-if="ver.version_label"
+                :data-testid="`cloud-version-label-${ver.version_id}`"
+                class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2 py-0.5 text-[10px] font-semibold text-guard"
+              >
+                <Tag :size="10" />
+                {{ ver.version_label }}
+              </span>
               <span class="font-mono text-xs font-medium text-white">
                 {{ ver.version_id.slice(0, 14) }}
               </span>

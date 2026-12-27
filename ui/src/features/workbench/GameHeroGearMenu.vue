@@ -7,16 +7,25 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "reka-ui";
-import { CloudUpload, FileCode2, ImagePlus, Settings2, ShieldAlert } from "lucide-vue-next";
+import {
+  CloudUpload,
+  FileCode2,
+  FolderSync,
+  ImagePlus,
+  Settings2,
+  ShieldAlert,
+} from "lucide-vue-next";
 
 defineProps<{
   gameId: string;
+  canUpdateBody?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "edit-cover"): void;
   (e: "quick-sync"): void;
   (e: "export-ludusavi"): void;
+  (e: "update-body"): void;
   (e: "open-env-tab"): void;
 }>();
 </script>
@@ -62,6 +71,15 @@ const emit = defineEmits<{
           导出 Ludusavi YAML 规则
         </DropdownMenuItem>
         <DropdownMenuSeparator class="my-1 h-px bg-slate-700/80" />
+        <DropdownMenuItem
+          v-if="canUpdateBody"
+          data-testid="gear-update-body-item"
+          class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
+          @select="emit('update-body')"
+        >
+          <FolderSync :size="14" class="text-brand" />
+          更新本地本体 / 打补丁
+        </DropdownMenuItem>
         <DropdownMenuItem
           class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
           @select="emit('open-env-tab')"

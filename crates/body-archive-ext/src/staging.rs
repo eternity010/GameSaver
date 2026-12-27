@@ -185,6 +185,32 @@ pub fn remove_dir_and_measure(dir: &Path) -> u64 {
     bytes
 }
 
+/// 剥离目录内只读位后安全删除目录（避免 Windows 上只读游戏文件导致 `remove_dir_all` 报权限拒绝）
+pub fn remove_dir_all_readonly_safe(dir: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if let Ok(meta) = entry.metadata() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    perms.set_mode(perms.mode() | 0o200);
+                }
+                #[cfg(not(unix))]
+                {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                }
+                let _ = fs::set_permissions(entry.path(), perms);
+            }
+        }
+    }
+    fs::remove_dir_all(dir)
+}
+
 /// 原子目录切换：先将原有目标目录移至同盘临时备份，再将解压好的临时目录切入目标路径；失败自动回滚。
 pub fn atomic_swap_directory(extracted_dir: &Path, target_dir: &Path) -> Result<(), BodyArchiveError> {
     if let Some(parent) = target_dir.parent() {
@@ -202,7 +228,7 @@ pub fn atomic_swap_directory(extracted_dir: &Path, target_dir: &Path) -> Result<
         return Err(BodyArchiveError::Io(err));
     }
     if had_existing && backup_dir.exists() {
-        let _ = fs::remove_dir_all(&backup_dir);
+        let _ = remove_dir_all_readonly_safe(&backup_dir);
     }
     Ok(())
 }
