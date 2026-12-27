@@ -312,6 +312,36 @@ pub fn library_uninstall_managed_body(
     uninstall_managed_body_inner(&state, &game_id)
 }
 
+pub fn resolve_existing_install_dir_inner(
+    state: &DesktopAppState,
+    game_id: &str,
+) -> Result<PathBuf, AppErrorPayload> {
+    let game = state.vault.get_game(game_id)?;
+    if game.install_root.as_os_str().is_empty() || !game.install_root.is_dir() {
+        return Err(AppErrorPayload::validation(
+            "本地游戏目录不存在（可能已卸载云端归档或路径已移动）",
+        ));
+    }
+    Ok(game.install_root)
+}
+
+#[tauri::command]
+pub fn library_open_install_dir(
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+) -> Result<String, AppErrorPayload> {
+    let dir = resolve_existing_install_dir_inner(&state, &game_id)?;
+    #[cfg(target_os = "windows")]
+    let spawn_res = std::process::Command::new("explorer").arg(&dir).spawn();
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open").arg(&dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn_res = std::process::Command::new("xdg-open").arg(&dir).spawn();
+
+    spawn_res.map_err(|e| AppErrorPayload::internal(format!("打开游戏目录失败：{e}")))?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
 trait PathEqCi {
     fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
 }

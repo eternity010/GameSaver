@@ -36,6 +36,7 @@ pub struct BodyUpdatePreview {
     pub detected_executable_rel: Option<String>,
     pub executable_changed: bool,
     pub identity_warning: Option<String>,
+    pub patch_alignment_warning: Option<String>,
     pub source_file_count: usize,
     pub source_total_bytes: u64,
     pub skipped_save_files: usize,

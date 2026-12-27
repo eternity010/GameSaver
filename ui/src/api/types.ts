@@ -583,6 +583,7 @@ export interface BodyUpdatePreview {
   detectedExecutableRel: string | null;
   executableChanged: boolean;
   identityWarning: string | null;
+  patchAlignmentWarning: string | null;
   sourceFileCount: number;
   sourceTotalBytes: number;
   skippedSaveFiles: number;

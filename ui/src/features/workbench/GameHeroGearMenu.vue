@@ -10,6 +10,7 @@ import {
 import {
   CloudUpload,
   FileCode2,
+  FolderOpen,
   FolderSync,
   ImagePlus,
   Settings2,
@@ -18,6 +19,7 @@ import {
 
 defineProps<{
   gameId: string;
+  canOpenDir?: boolean;
   canUpdateBody?: boolean;
 }>();
 
@@ -25,6 +27,7 @@ const emit = defineEmits<{
   (e: "edit-cover"): void;
   (e: "quick-sync"): void;
   (e: "export-ludusavi"): void;
+  (e: "open-install-dir"): void;
   (e: "update-body"): void;
   (e: "open-env-tab"): void;
 }>();
@@ -71,6 +74,15 @@ const emit = defineEmits<{
           导出 Ludusavi YAML 规则
         </DropdownMenuItem>
         <DropdownMenuSeparator class="my-1 h-px bg-slate-700/80" />
+        <DropdownMenuItem
+          v-if="canOpenDir"
+          data-testid="gear-open-install-dir-item"
+          class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 outline-none hover:bg-slate-700/80"
+          @select="emit('open-install-dir')"
+        >
+          <FolderOpen :size="14" class="text-slate-300" />
+          打开游戏目录（浏览本地文件）
+        </DropdownMenuItem>
         <DropdownMenuItem
           v-if="canUpdateBody"
           data-testid="gear-update-body-item"

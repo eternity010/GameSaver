@@ -184,6 +184,40 @@ fn check_blocking_runtime_state(state: &DesktopAppState, game_id: &str) -> Optio
     None
 }
 
+fn measure_existing_body<F>(target_dir: &Path, is_excluded: F) -> (usize, u64)
+where
+    F: Fn(&str) -> bool,
+{
+    if !target_dir.is_dir() {
+        return (0, 0);
+    }
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in WalkDir::new(target_dir).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(target_dir) else {
+            continue;
+        };
+        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+        if is_excluded(&rel_slash.to_ascii_lowercase()) {
+            continue;
+        }
+        files += 1;
+        bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+    (files, bytes)
+}
+
+fn format_mb(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
 pub(super) fn build_update_plan(
     state: &DesktopAppState,
     game_id: &str,
@@ -227,12 +261,81 @@ pub(super) fn build_update_plan(
             .map(|d| d.executable_rel.to_string_lossy().replace('\\', "/"))
     };
 
-    let recommended_mode = if !local_body_present || detected_executable_rel.is_some() {
-        BodyUpdateMode::FullReplace
+    // 先扫描源目录（跳过受保护存档）并测量旧版基线，以便准确识别「含主 .exe 的小体积增量补丁」
+    let exclusions = VaultBodyExclusionProvider::new(state.vault.clone())
+        .protected_relative_exclusions(game_id)
+        .unwrap_or_default();
+    let exclude_set = build_ci_globset(&exclusions);
+
+    let mut files_to_copy = Vec::new();
+    let mut source_total_bytes = 0u64;
+    let mut skipped_save_files = 0usize;
+    let mut raw_overwrite_count = 0usize;
+    let mut raw_added_count = 0usize;
+
+    for entry in WalkDir::new(&resolved_source_dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&resolved_source_dir) else {
+            continue;
+        };
+        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+        if exclude_set
+            .as_ref()
+            .map(|g| g.is_match(rel_slash.to_ascii_lowercase()))
+            .unwrap_or(false)
+        {
+            skipped_save_files += 1;
+            continue;
+        }
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        source_total_bytes = source_total_bytes.saturating_add(size);
+        if local_body_present {
+            if target_dir.join(rel).is_file() {
+                raw_overwrite_count += 1;
+            } else {
+                raw_added_count += 1;
+            }
+        }
+        files_to_copy.push((entry.path().to_path_buf(), rel_slash, size));
+    }
+
+    let (existing_body_files, existing_body_bytes) = if local_body_present {
+        measure_existing_body(&target_dir, |rel_lower| {
+            exclude_set
+                .as_ref()
+                .map(|g| g.is_match(rel_lower))
+                .unwrap_or(false)
+        })
     } else {
+        (0, 0)
+    };
+    let suspected_partial_patch_with_exe = local_body_present
+        && detected_executable_rel.is_some()
+        && !files_to_copy.is_empty()
+        && ((existing_body_files >= 5
+            && files_to_copy.len().saturating_mul(3) <= existing_body_files)
+            || (existing_body_bytes >= 4 * 1024 * 1024
+                && source_total_bytes.saturating_mul(4) <= existing_body_bytes));
+
+    let recommended_mode = if !local_body_present {
+        BodyUpdateMode::FullReplace
+    } else if detected_executable_rel.is_none() || suspected_partial_patch_with_exe {
         BodyUpdateMode::OverlayPatch
+    } else {
+        BodyUpdateMode::FullReplace
     };
     let selected_mode = mode_override.unwrap_or(recommended_mode);
+    let (overwrite_file_count, added_file_count) = if selected_mode == BodyUpdateMode::OverlayPatch {
+        (raw_overwrite_count, raw_added_count)
+    } else {
+        (0, 0)
+    };
 
     let effective_exe_rel = if let Some(ov) = executable_rel_override
         .map(str::trim)
@@ -251,7 +354,7 @@ pub(super) fn build_update_plan(
     let executable_changed = !effective_exe_rel.is_empty()
         && !effective_exe_rel.eq_ignore_ascii_case(&current_exe_rel);
 
-    // 跨游戏防误覆写检测（仅在完整替换模式下核验引擎/启动器标识）
+    // 跨游戏 / 疑似带主程序的小体积补丁防误覆写检测（仅在完整替换模式下触发强确认）
     let mut identity_warning = None;
     if selected_mode == BodyUpdateMode::FullReplace && !effective_exe_rel.is_empty() {
         let old_stem = Path::new(&current_exe_rel)
@@ -281,7 +384,15 @@ pub(super) fn build_update_plan(
             pe_metadata: discovered.as_ref().and_then(|d| d.pe_metadata.as_ref()),
         });
         let strong_engine_id = !matches!(ident.basis, IdentityBasis::NormalizedTitle);
-        if strong_engine_id && ident.game_id != game.game_id && old_stem != new_stem {
+        if suspected_partial_patch_with_exe {
+            identity_warning = Some(format!(
+                "源目录仅含 {} 个文件（{}），远少于当前已安装本体（{} 个文件 / {}），疑似「带主程序的增量补丁包」；选择完整替换会清空旧版其余资源，建议改用「增量补丁覆盖」",
+                files_to_copy.len(),
+                format_mb(source_total_bytes),
+                existing_body_files,
+                format_mb(existing_body_bytes),
+            ));
+        } else if strong_engine_id && ident.game_id != game.game_id && old_stem != new_stem {
             identity_warning = Some(format!(
                 "源目录识别到的游戏标识为「{}」（启动程序 {}），与当前游戏（{}）不一致，请仔细核对避免选错游戏",
                 ident.basis_detail, effective_exe_rel, current_exe_rel
@@ -294,49 +405,17 @@ pub(super) fn build_update_plan(
         }
     }
 
-    // 扫描源目录并利用现有受保护存档排除规则跳过 <gameRoot> 内存档，防止新版自带存档污染玩家进度
-    let exclusions = VaultBodyExclusionProvider::new(state.vault.clone())
-        .protected_relative_exclusions(game_id)
-        .unwrap_or_default();
-    let exclude_set = build_ci_globset(&exclusions);
-
-    let mut files_to_copy = Vec::new();
-    let mut source_total_bytes = 0u64;
-    let mut skipped_save_files = 0usize;
-    let mut overwrite_file_count = 0usize;
-    let mut added_file_count = 0usize;
-
-    for entry in WalkDir::new(&resolved_source_dir)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
+    let patch_alignment_warning = if selected_mode == BodyUpdateMode::OverlayPatch
+        && overwrite_file_count == 0
+        && added_file_count > 0
     {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(&resolved_source_dir) else {
-            continue;
-        };
-        let rel_slash = rel.to_string_lossy().replace('\\', "/");
-        if exclude_set
-            .as_ref()
-            .map(|g| g.is_match(rel_slash.to_ascii_lowercase()))
-            .unwrap_or(false)
-        {
-            skipped_save_files += 1;
-            continue;
-        }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        source_total_bytes = source_total_bytes.saturating_add(size);
-        if selected_mode == BodyUpdateMode::OverlayPatch {
-            if target_dir.join(rel).is_file() {
-                overwrite_file_count += 1;
-            } else {
-                added_file_count += 1;
-            }
-        }
-        files_to_copy.push((entry.path().to_path_buf(), rel_slash, size));
-    }
+        Some(format!(
+            "补丁目录中的 {} 个文件与当前游戏目录均无同名重合（覆盖 0 个旧文件），请检查解压层级是否对齐或是否选错了目标游戏。",
+            added_file_count
+        ))
+    } else {
+        None
+    };
 
     let mut new_portable_save_scopes = Vec::new();
     if selected_mode == BodyUpdateMode::FullReplace {
@@ -406,6 +485,7 @@ pub(super) fn build_update_plan(
         detected_executable_rel,
         executable_changed,
         identity_warning,
+        patch_alignment_warning,
         source_file_count: files_to_copy.len(),
         source_total_bytes,
         skipped_save_files,

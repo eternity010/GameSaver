@@ -523,6 +523,10 @@ function createDefaultHandlers(): Record<
         safetySnapshotId: "snap-pre-uninstall-1",
       };
     },
+    library_open_install_dir: (args) => {
+      const gameId = String(args?.gameId ?? "indie_mystery");
+      return `D:\\GameSaverLibrary\\${gameId}`;
+    },
     library_preview_body_update: (args) => {
       const gameId = String(args?.gameId ?? "indie_mystery");
       const sourcePath = String(args?.sourcePath ?? "E:\\Downloads\\NewVersion");
@@ -540,6 +544,7 @@ function createDefaultHandlers(): Record<
         detectedExecutableRel: "Game.exe",
         executableChanged: false,
         identityWarning: null,
+        patchAlignmentWarning: null,
         sourceFileCount: 120,
         sourceTotalBytes: 256 * 1024 * 1024,
         skippedSaveFiles: 2,

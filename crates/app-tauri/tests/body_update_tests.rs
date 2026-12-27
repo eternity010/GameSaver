@@ -1,7 +1,7 @@
 use gamesaver_app_lib::commands::{
     apply_body_update_inner, package_game_with_label_inner, preview_body_update_inner,
-    register_games_inner, uninstall_managed_body_inner, BodyUpdateApplyRequest, BodyUpdateMode,
-    RegisterGameInput,
+    register_games_inner, resolve_existing_install_dir_inner, uninstall_managed_body_inner,
+    BodyUpdateApplyRequest, BodyUpdateMode, RegisterGameInput,
 };
 use gamesaver_app_lib::state::{DesktopAppState, StoredRemoteConfig};
 use gamesaver_rule_engine::{
@@ -359,4 +359,63 @@ async fn uninstalled_managed_game_updates_directly_and_cloud_upload_preserves_ve
     let steam_err =
         preview_body_update_inner(&state, "steam-367520", &src_v2.to_string_lossy(), None);
     assert!(steam_err.is_err());
+}
+
+#[test]
+fn detects_small_patch_with_exe_warns_on_zero_overwrite_and_validates_open_install_dir() {
+    let (tmp, state, gid) = setup_state_with_managed_rpgm();
+    let managed_dir = tmp.path().join("ManagedLib").join(&gid);
+
+    // 充实旧版文件数（共 9 个非存档本体文件）
+    for i in 1..=6 {
+        fs::write(managed_dir.join(format!("www/data/Asset{i}.json")), b"old-asset").unwrap();
+    }
+
+    // 1. 打开游戏目录预检：存在时返回托管路径
+    let resolved_dir = resolve_existing_install_dir_inner(&state, &gid).unwrap();
+    assert_eq!(resolved_dir, managed_dir);
+
+    // 2. 带主 .exe 的小体积补丁（仅 2 个文件 vs 旧版 9 个文件）应自动推荐 OverlayPatch，切完整替换必须亮告警
+    let exe_patch = tmp.path().join("Downloads/HotfixWithExe");
+    fs::create_dir_all(exe_patch.join("www/data")).unwrap();
+    fs::write(exe_patch.join("Game.exe"), b"MZ-HOTFIX-EXE").unwrap();
+    fs::write(exe_patch.join("www/data/Map001.json"), b"{\"v\":\"1.0.1\"}").unwrap();
+
+    let patch_rec = preview_body_update_inner(&state, &gid, &exe_patch.to_string_lossy(), None).unwrap();
+    assert_eq!(patch_rec.recommended_mode, BodyUpdateMode::OverlayPatch);
+    assert_eq!(patch_rec.overwrite_file_count, 2);
+    assert!(patch_rec.patch_alignment_warning.is_none());
+
+    let forced_full = preview_body_update_inner(
+        &state,
+        &gid,
+        &exe_patch.to_string_lossy(),
+        Some(BodyUpdateMode::FullReplace),
+    )
+    .unwrap();
+    assert!(
+        forced_full
+            .identity_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("增量补丁包"),
+        "forcing full_replace on a tiny exe-bearing patch must warn: {:?}",
+        forced_full.identity_warning
+    );
+
+    // 3. 目录层级没对齐的散装补丁（覆盖 0 个旧文件）应给出补丁层级错位提醒
+    let misaligned_patch = tmp.path().join("Downloads/LooseFilesPatch");
+    fs::create_dir_all(&misaligned_patch).unwrap();
+    fs::write(misaligned_patch.join("Map001.json"), b"{\"loose\":true}").unwrap();
+
+    let align_preview =
+        preview_body_update_inner(&state, &gid, &misaligned_patch.to_string_lossy(), None).unwrap();
+    assert_eq!(align_preview.recommended_mode, BodyUpdateMode::OverlayPatch);
+    assert_eq!(align_preview.overwrite_file_count, 0);
+    assert_eq!(align_preview.added_file_count, 1);
+    assert!(align_preview.patch_alignment_warning.is_some());
+
+    // 4. 卸载后打开游戏目录应返回明确校验错误
+    uninstall_managed_body_inner(&state, &gid).unwrap();
+    assert!(resolve_existing_install_dir_inner(&state, &gid).is_err());
 }

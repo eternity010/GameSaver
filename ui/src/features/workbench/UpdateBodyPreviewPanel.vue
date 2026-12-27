@@ -172,6 +172,16 @@ const emit = defineEmits<{
       </label>
     </div>
 
+    <!-- 补丁层级可能错位提示（覆盖 0 个旧文件） -->
+    <div
+      v-else-if="preview.patchAlignmentWarning"
+      data-testid="update-patch-alignment-warning"
+      class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-200"
+    >
+      <AlertTriangle :size="14" class="mt-0.5 shrink-0 text-amber-400" />
+      <span>{{ preview.patchAlignmentWarning }}</span>
+    </div>
+
     <div
       v-else
       class="flex items-center gap-1.5 text-[11px] text-guard"

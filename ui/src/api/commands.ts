@@ -65,6 +65,8 @@ export const libraryMigrateToManaged = (gameId: string) =>
   invoke<GameRecord>("library_migrate_to_managed", { gameId });
 export const libraryUninstallManagedBody = (gameId: string) =>
   invoke<UninstallManagedBodyReport>("library_uninstall_managed_body", { gameId });
+export const libraryOpenInstallDir = (gameId: string) =>
+  invoke<string>("library_open_install_dir", { gameId });
 export const libraryPreviewBodyUpdate = (
   gameId: string,
   sourcePath: string,

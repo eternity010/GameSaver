@@ -12,6 +12,7 @@ import {
 import {
   CloudDownload,
   FolderInput,
+  FolderOpen,
   FolderSync,
   HardDrive,
   Pencil,
@@ -29,6 +30,7 @@ import GameCloudBodySection from "./GameCloudBodySection.vue";
 
 const emit = defineEmits<{
   (e: "open-update-body"): void;
+  (e: "open-install-dir"): void;
 }>();
 
 const library = useLibraryStore();
@@ -165,6 +167,17 @@ async function handleUninstallManaged() {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="vault.localBodyPresent"
+            type="button"
+            data-testid="env-open-install-dir-btn"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-canvas px-3 py-2 text-xs font-medium text-slate-200 hover:bg-elevated cursor-pointer"
+            @click="emit('open-install-dir')"
+          >
+            <FolderOpen :size="13" />
+            打开游戏目录
+          </button>
+
           <button
             v-if="isLocalStandalone && vault.localBodyPresent"
             type="button"

@@ -2,6 +2,7 @@
 import { TabsContent, TabsList, TabsRoot, TabsTrigger } from "reka-ui";
 import { FolderCog, GitBranch, Loader2, Shield } from "lucide-vue-next";
 import { ref, watch } from "vue";
+import { libraryOpenInstallDir } from "../../api/commands";
 import { useLibraryStore } from "../../stores/library";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
@@ -44,6 +45,15 @@ function handleExportFromHero() {
   activeTab.value = "rules";
   setTimeout(() => ruleTabRef.value?.openExportYaml(), 0);
 }
+
+async function handleOpenInstallDir() {
+  if (!vault.game) return;
+  try {
+    await libraryOpenInstallDir(vault.game.game_id);
+  } catch (err) {
+    toast.push(`打开游戏目录失败：${extractErrorMessage(err)}`, "error");
+  }
+}
 </script>
 
 <template>
@@ -57,6 +67,7 @@ function handleExportFromHero() {
       <GameHero
         @export-ludusavi="handleExportFromHero"
         @open-env-tab="activeTab = 'env'"
+        @open-install-dir="handleOpenInstallDir"
         @open-update-body="updateBodyOpen = true"
       />
 
@@ -94,7 +105,10 @@ function handleExportFromHero() {
           <RuleMappingTab ref="ruleTabRef" />
         </TabsContent>
         <TabsContent value="env">
-          <GameEnvTab @open-update-body="updateBodyOpen = true" />
+          <GameEnvTab
+            @open-update-body="updateBodyOpen = true"
+            @open-install-dir="handleOpenInstallDir"
+          />
         </TabsContent>
       </TabsRoot>
     </div>

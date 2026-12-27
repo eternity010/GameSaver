@@ -19,6 +19,7 @@ import GameHeroGearMenu from "./GameHeroGearMenu.vue";
 const emit = defineEmits<{
   (e: "export-ludusavi"): void;
   (e: "open-env-tab"): void;
+  (e: "open-install-dir"): void;
   (e: "open-update-body"): void;
 }>();
 
@@ -379,10 +380,12 @@ async function handleQuickSync() {
 
       <GameHeroGearMenu
         :game-id="game.game_id"
+        :can-open-dir="vault.localBodyPresent"
         :can-update-body="!['steam', 'epic', 'gog'].includes(game.platform_source)"
         @edit-cover="library.openCoverPicker(game.game_id)"
         @quick-sync="handleQuickSync"
         @export-ludusavi="emit('export-ludusavi')"
+        @open-install-dir="emit('open-install-dir')"
         @update-body="emit('open-update-body')"
         @open-env-tab="emit('open-env-tab')"
       />

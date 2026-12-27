@@ -140,6 +140,10 @@ describe("Local Game Body Update Dialog & Cloud Version Label Linkage", () => {
           mode === "full_replace"
             ? "新版启动程序路径与旧版不同：SuzuRabyrinth.exe → SuzuRabyrinth_v12.exe"
             : null,
+        patchAlignmentWarning:
+          mode === "overlay_patch"
+            ? "补丁目录中的 6 个文件与当前游戏目录均无同名重合（覆盖 0 个旧文件）"
+            : null,
         sourceFileCount: mode === "overlay_patch" ? 18 : 260,
         sourceTotalBytes: mode === "overlay_patch" ? 24_000_000 : 520_000_000,
         skippedSaveFiles: 1,
@@ -190,6 +194,13 @@ describe("Local Game Body Update Dialog & Cloud Version Label Linkage", () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="cloud-version-label-v-1735006000"]').text()).toContain("v1.1 初版");
 
+    // 点击「打开游戏目录」调用后端打开本地文件夹
+    await wrapper.find('[data-testid="env-open-install-dir-btn"]').trigger("click");
+    await flushPromises();
+    expect(mockCtrl.invocations.find((i) => i.cmd === "library_open_install_dir")?.args).toEqual({
+      gameId: "suzurabyrinth-1bb8b224",
+    });
+
     // 打开「更新本体 / 打补丁」弹窗
     await wrapper.find('[data-testid="open-update-body-btn"]').trigger("click");
     await flushPromises();
@@ -209,7 +220,7 @@ describe("Local Game Body Update Dialog & Cloud Version Label Linkage", () => {
     const applyBtn = dialog!.querySelector<HTMLButtonElement>('[data-testid="update-apply-btn"]')!;
     expect(applyBtn.disabled).toBe(true);
 
-    // 切换一次补丁模式再切回完整替换，验证模式切换重新调用预检
+    // 切换一次补丁模式再切回完整替换，验证模式切换重新调用预检与补丁层级错位提醒
     dialog!.querySelector<HTMLButtonElement>('[data-testid="update-mode-overlay_patch"]')!.click();
     await flushPromises();
     expect(
@@ -217,6 +228,7 @@ describe("Local Game Body Update Dialog & Cloud Version Label Linkage", () => {
         (i) => i.cmd === "library_preview_body_update" && i.args?.modeOverride === "overlay_patch",
       ),
     ).toBe(true);
+    expect(dialog!.querySelector('[data-testid="update-patch-alignment-warning"]')).toBeTruthy();
     dialog!.querySelector<HTMLButtonElement>('[data-testid="update-mode-full_replace"]')!.click();
     await flushPromises();
 
