@@ -22,6 +22,6 @@ pub use registry::{
 pub use registry::WindowsRegistryBackend;
 pub use vault::{
     BranchInfo, CasImportPin, CommitSnapshotRequest, ConflictMergeRequest, GameRecord, GcReport,
-    RegisterGameRequest, RestoreReport, RetentionPolicy, RuleSuggestionRecord, ScrubReport,
-    SnapshotSummary, SyncRefRecord, SyncRemoteRecord, Vault, WorkspaceDiff,
+    InstalledBodyMeta, RegisterGameRequest, RestoreReport, RetentionPolicy, RuleSuggestionRecord,
+    ScrubReport, SnapshotSummary, SyncRefRecord, SyncRemoteRecord, Vault, WorkspaceDiff,
 };

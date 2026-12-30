@@ -1,4 +1,7 @@
-use super::{now_unix, row_to_game, rule_source_str, GameRecord, RegisterGameRequest, RuleSuggestionRecord, Vault};
+use super::{
+    now_unix, row_to_game, rule_source_str, GameRecord, InstalledBodyMeta, RegisterGameRequest,
+    RuleSuggestionRecord, Vault,
+};
 use crate::error::VaultError;
 use gamesaver_rule_engine::SaveRuleDocument;
 use rusqlite::{params, OptionalExtension};
@@ -92,6 +95,45 @@ impl Vault {
         let affected = conn.execute(
             "UPDATE games SET install_root = ?1, updated_at = ?2 WHERE game_id = ?3",
             params![new_root.to_string_lossy().as_ref(), now, game_id],
+        )?;
+        if affected == 0 {
+            return Err(VaultError::GameNotFound(game_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn get_installed_body_meta(
+        &self,
+        game_id: &str,
+    ) -> Result<Option<InstalledBodyMeta>, VaultError> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT body_module_json FROM games WHERE game_id = ?1",
+                params![game_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.and_then(|json| serde_json::from_str::<InstalledBodyMeta>(&json).ok()))
+    }
+
+    pub fn set_installed_body_meta(
+        &self,
+        game_id: &str,
+        meta: Option<&InstalledBodyMeta>,
+    ) -> Result<(), VaultError> {
+        let json_opt = match meta {
+            Some(m) => Some(
+                serde_json::to_string(m)
+                    .map_err(|e| VaultError::Io(std::io::Error::other(e.to_string())))?,
+            ),
+            None => None,
+        };
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE games SET body_module_json = ?1 WHERE game_id = ?2",
+            params![json_opt, game_id],
         )?;
         if affected == 0 {
             return Err(VaultError::GameNotFound(game_id.to_string()));

@@ -21,6 +21,11 @@ pub fn get_workbench_inner(
 ) -> Result<GameWorkbenchBundle, AppErrorPayload> {
     let game = state.vault.get_game(game_id)?;
     let local_body_present = is_local_body_present(&game);
+    let installed_body_meta = if local_body_present {
+        state.vault.get_installed_body_meta(game_id).ok().flatten()
+    } else {
+        None
+    };
     let active_rule = state.vault.get_active_rule(game_id).ok();
     let pending_suggestions = state.vault.list_rule_suggestions(Some(game_id), true)?;
     let branches = state.vault.list_branches(game_id)?;
@@ -54,6 +59,7 @@ pub fn get_workbench_inner(
     Ok(GameWorkbenchBundle {
         game,
         local_body_present,
+        installed_body_meta,
         active_rule,
         pending_suggestions,
         branches,

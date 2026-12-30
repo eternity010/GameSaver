@@ -228,6 +228,8 @@ pub async fn apply_body_update_inner(
         Some(&plan.final_executable_rel),
         "managed_body",
     )?;
+    // 本地更新后清除旧的云端版本锚点（若随后勾选了自动上传，上传完成会自动写入新 version_id）
+    let _ = state.vault.set_installed_body_meta(game_id, None);
     let mut final_display_name = updated_game.display_name;
     if let Some(new_name) = req
         .new_display_name

@@ -287,6 +287,7 @@ pub fn uninstall_managed_body_inner(
         fs::remove_dir_all(&game.install_root)
             .map_err(|e| AppErrorPayload::internal(format!("移除本地托管本体目录失败：{e}")))?;
     }
+    let _ = state.vault.set_installed_body_meta(game_id, None);
 
     Ok(UninstallManagedBodyReport {
         game_id: game_id.to_string(),

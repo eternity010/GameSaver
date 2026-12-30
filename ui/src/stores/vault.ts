@@ -20,6 +20,7 @@ import type {
   BranchInfo,
   BranchSyncSummary,
   GameRecord,
+  InstalledBodyMeta,
   RuleSuggestionRecord,
   SaveRuleDocument,
   ScopeRule,
@@ -36,6 +37,7 @@ export const useVaultStore = defineStore("vault", () => {
 
   const game = ref<GameRecord | null>(null);
   const localBodyPresent = ref(true);
+  const installedBodyMeta = ref<InstalledBodyMeta | null>(null);
   const activeRule = ref<SaveRuleDocument | null>(null);
   const pendingSuggestions = ref<RuleSuggestionRecord[]>([]);
   const branches = ref<BranchInfo[]>([]);
@@ -67,6 +69,7 @@ export const useVaultStore = defineStore("vault", () => {
       loadedGameId.value = gameId;
       game.value = bundle.game;
       localBodyPresent.value = bundle.localBodyPresent ?? true;
+      installedBodyMeta.value = bundle.installedBodyMeta ?? null;
       activeRule.value = bundle.activeRule;
       pendingSuggestions.value = bundle.pendingSuggestions;
       branches.value = bundle.branches;
@@ -78,6 +81,7 @@ export const useVaultStore = defineStore("vault", () => {
         loadedGameId.value = null;
         game.value = null;
         localBodyPresent.value = true;
+        installedBodyMeta.value = null;
         activeRule.value = null;
         pendingSuggestions.value = [];
         branches.value = [];
@@ -224,6 +228,7 @@ export const useVaultStore = defineStore("vault", () => {
     loading,
     game,
     localBodyPresent,
+    installedBodyMeta,
     activeRule,
     pendingSuggestions,
     branches,

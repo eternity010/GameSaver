@@ -239,9 +239,16 @@ export interface BranchSyncSummary {
   inSyncWithHead: boolean;
 }
 
+export interface InstalledBodyMeta {
+  versionId: string;
+  versionLabel?: string | null;
+  syncedAt: number;
+}
+
 export interface GameWorkbenchBundle {
   game: GameRecord;
   localBodyPresent?: boolean;
+  installedBodyMeta?: InstalledBodyMeta | null;
   activeRule: SaveRuleDocument | null;
   pendingSuggestions: RuleSuggestionRecord[];
   branches: BranchInfo[];
@@ -293,12 +300,20 @@ export interface ActiveSessionView {
   autosave_count: number;
 }
 
+export interface PreLaunchSyncSummary {
+  status: "skipped" | "up_to_date" | "local_ahead" | "pulled" | "conflict" | "offline_skipped" | string;
+  remoteName?: string | null;
+  fromDevice?: string | null;
+  message?: string | null;
+}
+
 export type LaunchOutcome =
   | {
       kind: "started";
       sessionId: string;
       pid: number;
       preLaunchSnapshot: string | null;
+      preLaunchSync?: PreLaunchSyncSummary | null;
     }
   | {
       kind: "blocked_by_cloud_conflict";
@@ -472,6 +487,7 @@ export interface AppSettings {
   hotSnapshotEnabled: boolean;
   hotSnapshotCooldownSec: number;
   autoSyncOnExit: boolean;
+  autoSyncBeforeLaunch: boolean;
   retentionPolicy: RetentionPolicy;
   bodyArchiveExtensionEnabled: boolean;
   managedLibraryRoot: string | null;

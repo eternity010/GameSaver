@@ -10,7 +10,7 @@ import { useBodyStore } from "../../stores/bodyStore";
 import { useLibraryStore } from "../../stores/library";
 import { useNotificationsStore } from "../../stores/notifications";
 import { useSessionStore } from "../../stores/session";
-import { formatSyncOutcome, useSyncStore } from "../../stores/sync";
+import { formatPreLaunchSyncToast, formatSyncOutcome, useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes } from "../../utils/format";
@@ -101,6 +101,8 @@ async function handleLaunch() {
       }
       return;
     }
+    const syncToast = formatPreLaunchSyncToast(res.preLaunchSync);
+    if (syncToast) toast.push(syncToast.text, syncToast.tone, 5000);
     await session.refresh();
     await vault.loadWorkbench(game.value.game_id);
   } catch (err) {
@@ -345,11 +347,13 @@ async function handleQuickSync() {
       >
         <Play :size="14" />
         {{
-          activeSession
-            ? activeSession.mode === "FullLearning"
-              ? "正在学习中"
-              : "运行守护中"
-            : "启动游戏"
+          launching
+            ? "同步云端并启动..."
+            : activeSession
+              ? activeSession.mode === "FullLearning"
+                ? "正在学习中"
+                : "运行守护中"
+              : "启动游戏"
         }}
       </button>
 

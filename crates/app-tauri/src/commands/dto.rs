@@ -1,8 +1,8 @@
 use crate::state::StoredRemoteConfig;
 use gamesaver_rule_engine::{IdentityBasis, PlatformSource, RecognitionOutcome, SaveRuleDocument};
 use gamesaver_save_vault::{
-    BranchInfo, GameRecord, GcReport, RuleSuggestionRecord, ScrubReport, SnapshotKind,
-    SnapshotSummary, WorkspaceDiff,
+    BranchInfo, GameRecord, GcReport, InstalledBodyMeta, RuleSuggestionRecord, ScrubReport,
+    SnapshotKind, SnapshotSummary, WorkspaceDiff,
 };
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +70,7 @@ pub struct BranchSyncSummary {
 pub struct GameWorkbenchBundle {
     pub game: GameRecord,
     pub local_body_present: bool,
+    pub installed_body_meta: Option<InstalledBodyMeta>,
     pub active_rule: Option<SaveRuleDocument>,
     pub pending_suggestions: Vec<RuleSuggestionRecord>,
     pub branches: Vec<BranchInfo>,

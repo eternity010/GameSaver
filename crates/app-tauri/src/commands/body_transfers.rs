@@ -10,7 +10,9 @@ use gamesaver_body_archive_ext::{
     BodyTransferRecord, BodyTransferStatus, RecordUpdateFn, RemoteBodyManifest,
 };
 use gamesaver_rule_engine::{PlatformSource, SaveRuleDocument};
-use gamesaver_save_vault::{CommitSnapshotRequest, RegisterGameRequest, SnapshotKind};
+use gamesaver_save_vault::{
+    CommitSnapshotRequest, InstalledBodyMeta, RegisterGameRequest, SnapshotKind,
+};
 use gamesaver_sync_engine::{SyncCoordinator, VaultBodyExclusionProvider};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -278,6 +280,14 @@ async fn execute_staged_upload_inner(
     );
     let _ = coord.publish_device_catalog().await;
     sync_local_custom_covers_up(state, storage.as_ref()).await;
+    let _ = state.vault.set_installed_body_meta(
+        &rec.game_id,
+        Some(&InstalledBodyMeta {
+            version_id: manifest.version_id.clone(),
+            version_label: manifest.version_label.clone(),
+            synced_at: manifest.created_at,
+        }),
+    );
 
     rec.status = BodyTransferStatus::Completed;
     rec.phase = BodyTransferPhase::Done;
@@ -465,6 +475,14 @@ async fn execute_staged_install_inner(
         }
     }
     try_pull_remote_cover(state, storage.as_ref(), &rec.game_id, &rec.game_id).await;
+    let _ = state.vault.set_installed_body_meta(
+        &rec.game_id,
+        Some(&InstalledBodyMeta {
+            version_id: manifest.version_id.clone(),
+            version_label: manifest.version_label.clone(),
+            synced_at: manifest.created_at,
+        }),
+    );
     state.sync_daemon_watchlist();
 
     if let Some(a) = app {

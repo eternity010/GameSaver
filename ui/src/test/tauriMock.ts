@@ -348,6 +348,7 @@ function createDefaultHandlers(): Record<
     hotSnapshotEnabled: true,
     hotSnapshotCooldownSec: 60,
     autoSyncOnExit: true,
+    autoSyncBeforeLaunch: true,
     retentionPolicy: {
       keep_versions_per_branch: 20,
       keep_autosaves_per_game: 2,

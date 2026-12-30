@@ -29,6 +29,8 @@ pub struct AppSettings {
     pub hot_snapshot_cooldown_sec: u64,
     #[serde(default = "default_true")]
     pub auto_sync_on_exit: bool,
+    #[serde(default = "default_true")]
+    pub auto_sync_before_launch: bool,
     pub retention_policy: RetentionPolicy,
     #[serde(default = "default_true")]
     pub body_archive_extension_enabled: bool,
@@ -48,6 +50,7 @@ impl Default for AppSettings {
             hot_snapshot_enabled: true,
             hot_snapshot_cooldown_sec: 60,
             auto_sync_on_exit: true,
+            auto_sync_before_launch: true,
             retention_policy: RetentionPolicy::default(),
             body_archive_extension_enabled: true,
             managed_library_root: None,

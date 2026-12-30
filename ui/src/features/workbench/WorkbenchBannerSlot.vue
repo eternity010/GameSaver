@@ -10,8 +10,9 @@ import {
   Loader2,
   Radio,
   Sparkles,
+  X,
 } from "lucide-vue-next";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import TransferProgressCard from "../../components/TransferProgressCard.vue";
 import { useInPlaceInstall } from "../../composables/useInPlaceInstall";
 import { useBodyStore } from "../../stores/bodyStore";
@@ -35,6 +36,14 @@ const toast = useToastStore();
 const { installing, locating, installCloudBody, locateLocalExecutable } = useInPlaceInstall();
 
 const busy = ref(false);
+const dismissedBodyUpdateVer = ref<string | null>(null);
+
+watch(
+  () => vault.game?.game_id,
+  () => {
+    dismissedBodyUpdateVer.value = null;
+  },
+);
 
 const conflictBranch = computed(
   () => vault.branches.find((b) => b.is_conflict) ?? null,
@@ -73,6 +82,20 @@ const hasWorkspaceDiff = computed(
 const changedRegistryCount = computed(
   () => vault.workspaceDiff?.diff.changed_registries.length ?? 0,
 );
+const availableCloudBodyUpdate = computed(() => {
+  if (!vault.game || !vault.localBodyPresent || vault.game.platform_source !== "managed_body") {
+    return null;
+  }
+  const latest = cloudBodyCard.value?.versions?.[0];
+  if (!latest || dismissedBodyUpdateVer.value === latest.version_id) return null;
+  const meta = vault.installedBodyMeta;
+  if (meta) {
+    return meta.versionId !== latest.version_id && latest.created_at > meta.syncedAt ? latest : null;
+  }
+  // 兼容升级前尚未写入 versionId 的既有安装：仅当云端版本明显晚于本机最近更新时间才提示，零误报
+  return latest.created_at > vault.game.updated_at + 60 ? latest : null;
+});
+
 const needsRuleGuidance = computed(
   () =>
     Boolean(
@@ -318,6 +341,45 @@ async function handleDiscardInstall(transferId: string) {
     >
       一键生成快照
     </button>
+  </div>
+
+  <div
+    v-else-if="availableCloudBodyUpdate && vault.game"
+    data-testid="banner-cloud-body-update"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand/40 bg-brand/10 px-4 py-3 text-xs"
+  >
+    <div class="flex items-center gap-2.5 text-blue-100">
+      <CloudDownload :size="16" class="shrink-0 text-brand" />
+      <span>
+        云端已有更新的纯净本体
+        <strong v-if="availableCloudBodyUpdate.version_label" class="text-white">
+          「{{ availableCloudBodyUpdate.version_label }}」
+        </strong>
+        （归档 {{ formatBytes(availableCloudBodyUpdate.archive_bytes) }}），覆盖升级会自动保护并还原存档。
+      </span>
+    </div>
+    <div class="flex items-center gap-1.5">
+      <button
+        type="button"
+        :disabled="installing"
+        data-testid="banner-upgrade-body-btn"
+        class="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-55 cursor-pointer"
+        @click="installCloudBody(vault.game.game_id, { versionId: availableCloudBodyUpdate.version_id })"
+      >
+        <Loader2 v-if="installing" :size="13" class="animate-spin" />
+        <CloudDownload v-else :size="14" />
+        {{ installing ? "正在准备升级..." : "一键覆盖升级本体" }}
+      </button>
+      <button
+        type="button"
+        data-testid="banner-dismiss-body-update-btn"
+        title="本次会话暂不提醒"
+        class="rounded-md p-1.5 text-blue-200/70 hover:bg-brand/20 hover:text-white cursor-pointer"
+        @click="dismissedBodyUpdateVer = availableCloudBodyUpdate.version_id"
+      >
+        <X :size="13" />
+      </button>
+    </div>
   </div>
 
   <div

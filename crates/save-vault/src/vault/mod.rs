@@ -29,6 +29,15 @@ pub struct RegisterGameRequest {
     pub platform_app_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledBodyMeta {
+    pub version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_label: Option<String>,
+    pub synced_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameRecord {
     pub game_id: String,

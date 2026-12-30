@@ -19,6 +19,7 @@ import type {
   ConflictComparisonView,
   ConflictResolutionChoice,
   DagRelation,
+  PreLaunchSyncSummary,
   RemoteCatalogItemView,
   RemoteConfigInput,
   RemoteHealthView,
@@ -109,6 +110,23 @@ export function formatDagRelation(
   return { text: `已完成云端状态检查`, tone: "info" };
 }
 
+export function formatPreLaunchSyncToast(
+  summary?: PreLaunchSyncSummary | null,
+): { text: string; tone: "success" | "info" | "warn" } | null {
+  if (!summary) return null;
+  if (summary.status === "pulled") {
+    const dev = summary.fromDevice ? `（来自 ${summary.fromDevice}）` : "";
+    return {
+      text: `启动前已自动同步云端最新存档${dev}，直接续玩最新进度`,
+      tone: "success",
+    };
+  }
+  if (summary.status === "offline_skipped" && summary.message) {
+    return { text: summary.message, tone: "warn" };
+  }
+  return null;
+}
+
 export interface ConflictModalTarget {
   remoteId: string;
   gameId: string;
@@ -134,6 +152,7 @@ export const useSyncStore = defineStore("sync", () => {
   const catalogPublishing = ref(false);
   let catalogGeneration = 0;
   let conflictLoadGen = 0;
+  const silentInspectGenByGame: Record<string, number> = {};
 
   watch(selectedRemoteId, () => {
     catalogGeneration += 1;
@@ -252,6 +271,20 @@ export const useSyncStore = defineStore("sync", () => {
     }
   }
 
+  async function silentInspectGame(remoteId: string, gameId: string, branch: string) {
+    if (syncingGameIds.value.has(gameId) || inspectingGameIds.value.has(gameId)) return null;
+    const gen = (silentInspectGenByGame[gameId] ?? 0) + 1;
+    silentInspectGenByGame[gameId] = gen;
+    try {
+      const rep = await syncInspectGame(remoteId, gameId, branch);
+      if (silentInspectGenByGame[gameId] !== gen) return null;
+      statusByGame.value = { ...statusByGame.value, [gameId]: rep };
+      return rep;
+    } catch {
+      return null;
+    }
+  }
+
   async function runSync(
     remoteId: string,
     gameId: string,
@@ -266,13 +299,23 @@ export const useSyncStore = defineStore("sync", () => {
       const report = await syncRunGame(remoteId, gameId, branch);
       const remoteName = remotes.value.find((r) => r.remoteId === remoteId)?.name ?? remoteId;
       const summary = formatSyncOutcome(report.outcome, remoteName);
-      setLastFeedback(
-        gameId,
-        summary.text,
-        summary.tone,
-        report.branch_name || branch,
-        resolveOutcomeHeadId(report.outcome, currentHeadId),
-      );
+      const resolvedHead = resolveOutcomeHeadId(report.outcome, currentHeadId);
+      setLastFeedback(gameId, summary.text, summary.tone, report.branch_name || branch, resolvedHead);
+      if (
+        report.outcome === "UpToDate" ||
+        (typeof report.outcome === "object" &&
+          ("Pushed" in report.outcome || "PulledFastForward" in report.outcome))
+      ) {
+        statusByGame.value = {
+          ...statusByGame.value,
+          [gameId]: {
+            game_id: gameId,
+            branch_name: report.branch_name || branch,
+            local_tip: resolvedHead,
+            relation: "UpToDate",
+          },
+        };
+      }
       return report;
     } finally {
       const done = new Set(syncingGameIds.value);
@@ -384,6 +427,7 @@ export const useSyncStore = defineStore("sync", () => {
     resetRemoteRepo,
     unlockE2e,
     inspectGame,
+    silentInspectGame,
     runSync,
     publishCatalog,
     loadRemoteCatalog,

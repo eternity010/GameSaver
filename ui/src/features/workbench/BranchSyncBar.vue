@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import {
+  AlertTriangle,
   CheckCircle2,
   Cloud,
+  CloudDownload,
   CloudOff,
   CloudUpload,
   Loader2,
   RefreshCw,
 } from "lucide-vue-next";
-import { computed } from "vue";
+import { computed, watch } from "vue";
 import { useLibraryStore } from "../../stores/library";
 import { formatDagRelation, formatSyncOutcome, useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
@@ -51,6 +53,45 @@ const currentRef = computed(() => {
   }
   return vault.syncRefs[0];
 });
+
+const liveStatus = computed(() => {
+  if (!game.value) return null;
+  const st = sync.statusByGame[game.value.game_id];
+  if (!st || st.branch_name !== game.value.active_branch) return null;
+  if ((st.local_tip ?? null) !== (game.value.head_snapshot_id ?? null)) return null;
+  return st.relation;
+});
+
+const liveBehindDevice = computed(() =>
+  liveStatus.value && typeof liveStatus.value === "object" && "Behind" in liveStatus.value
+    ? liveStatus.value.Behind.from_device
+    : null,
+);
+const liveDiverged = computed(
+  () => Boolean(liveStatus.value && typeof liveStatus.value === "object" && "Diverged" in liveStatus.value),
+);
+const liveAheadCount = computed(() =>
+  liveStatus.value && typeof liveStatus.value === "object" && "Ahead" in liveStatus.value
+    ? liveStatus.value.Ahead.missing_remote_snapshots.length
+    : 0,
+);
+
+// 进工作台时在后台静默检查云端状态，第一时间发现另一台电脑刚上传的新进度
+watch(
+  () =>
+    [
+      game.value?.game_id ?? "",
+      game.value?.active_branch ?? "",
+      primaryRemote.value?.remoteId ?? "",
+      Boolean(vault.activeRule),
+      Boolean(primaryRemote.value && (!primaryRemote.value.e2eEnabled || primaryRemote.value.e2eUnlocked)),
+    ] as const,
+  ([gid, branch, rid, hasRule, remoteReady]) => {
+    if (!gid || !branch || !rid || !hasRule || !remoteReady) return;
+    void sync.silentInspectGame(rid, gid, branch);
+  },
+  { immediate: true },
+);
 
 async function handleInspect() {
   if (!game.value) return;
@@ -118,7 +159,34 @@ async function handleSync() {
         </span>
 
         <span
-          v-else-if="currentRef?.inSyncWithHead"
+          v-else-if="liveDiverged"
+          data-testid="sync-status-badge"
+          class="inline-flex items-center gap-1 rounded-full bg-danger/15 px-2.5 py-0.5 text-[11px] font-medium text-danger"
+        >
+          <AlertTriangle :size="12" />
+          检测到双端分叉冲突
+        </span>
+
+        <span
+          v-else-if="liveBehindDevice"
+          data-testid="sync-status-badge"
+          class="inline-flex items-center gap-1 rounded-full bg-brand/20 px-2.5 py-0.5 text-[11px] font-semibold text-blue-200"
+        >
+          <CloudDownload :size="12" />
+          云端有新进度（来自 {{ liveBehindDevice }}）
+        </span>
+
+        <span
+          v-else-if="liveAheadCount > 0"
+          data-testid="sync-status-badge"
+          class="inline-flex items-center gap-1 rounded-full bg-warn/15 px-2.5 py-0.5 text-[11px] font-medium text-warn"
+        >
+          <CloudUpload :size="12" />
+          本地领先云端 {{ liveAheadCount }} 个快照
+        </span>
+
+        <span
+          v-else-if="liveStatus === 'UpToDate' || currentRef?.inSyncWithHead"
           data-testid="sync-status-badge"
           class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2.5 py-0.5 text-[11px] font-medium text-guard"
         >
@@ -184,8 +252,17 @@ async function handleSync() {
           @click="handleSync"
         >
           <Loader2 v-if="isSyncing" :size="13" class="animate-spin" />
+          <CloudDownload v-else-if="liveBehindDevice" :size="13" />
           <CloudUpload v-else :size="13" />
-          {{ isSyncing ? "正在同步..." : "同步当前分支" }}
+          {{
+            isSyncing
+              ? "正在同步..."
+              : liveDiverged
+                ? "同步并处理冲突"
+                : liveBehindDevice
+                  ? "拉取云端最新进度"
+                  : "同步当前分支"
+          }}
         </button>
       </div>
     </div>
