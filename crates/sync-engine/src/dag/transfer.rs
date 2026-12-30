@@ -27,11 +27,19 @@ impl SyncCoordinator {
         }
 
         let relation = self.compute_dag_relation(local_tip.as_deref(), &remote_refs)?;
+        let mut device_names = self.vault.list_device_names();
+        device_names.insert(self.device.device_id.clone(), self.device.device_name.clone());
+        for r in &remote_refs {
+            if !r.device_id.is_empty() && !r.device_name.is_empty() {
+                device_names.insert(r.device_id.clone(), r.device_name.clone());
+            }
+        }
         Ok(SyncStatusReport {
             game_id: game_id.to_string(),
             branch_name: branch_name.to_string(),
             local_tip,
             relation,
+            device_names,
         })
     }
 
@@ -353,6 +361,10 @@ impl SyncCoordinator {
                 out.push(parsed);
             }
         }
+        self.vault.record_device_names(
+            out.iter()
+                .map(|r| (r.device_id.as_str(), r.device_name.as_str())),
+        );
         Ok(out)
     }
 

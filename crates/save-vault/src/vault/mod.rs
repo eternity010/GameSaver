@@ -1,4 +1,5 @@
 mod branch_sync;
+mod devices;
 mod library;
 mod maintenance;
 mod restore;

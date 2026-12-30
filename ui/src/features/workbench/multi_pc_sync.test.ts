@@ -121,6 +121,9 @@ describe("Multi-PC Seamless Sync: Silent Inspect, Pre-Launch Sync & Cloud Body U
       wb.game.install_root = "E:\\GAMEsaver2games\\muriyarimakura2-970b2394";
       wb.game.executable_rel = "MuriYariMakura2.exe";
       wb.game.head_snapshot_id = "snap-local-1";
+      if (wb.branches[0]) {
+        wb.branches[0].tip_snapshot_id = "snap-local-1";
+      }
       wb.localBodyPresent = true;
       wb.installedBodyMeta = {
         versionId: "v-cloud-100",
@@ -211,6 +214,123 @@ describe("Multi-PC Seamless Sync: Silent Inspect, Pre-Launch Sync & Cloud Body U
     expect((settingsCall?.args?.settings as { autoSyncBeforeLaunch?: boolean })?.autoSyncBeforeLaunch).toBe(
       false,
     );
+
+    wrapper.unmount();
+  });
+
+  it("shows device origin badges, active head highlight, readable legacy notes, and one-click return to branch tip when rolled back", async () => {
+    mockCtrl.handlers.vault_get_workbench = () => {
+      const wb = structuredClone(makeSampleWorkbench("hollow_knight"));
+      wb.game.head_snapshot_id = "ed91fb64aaaaaaaa";
+      wb.branches = [
+        {
+          game_id: "hollow_knight",
+          branch_name: "main",
+          tip_snapshot_id: "8fe26ebebbbbbbbb",
+          is_conflict: false,
+          is_active: true,
+          updated_at: 1798634301,
+        },
+      ];
+      wb.snapshots = [
+        {
+          snapshot_id: "ed91fb64aaaaaaaa",
+          game_id: "hollow_knight",
+          parent_id: "23dee802cccccccc",
+          second_parent_id: null,
+          branch_name: "main",
+          kind: "pre_restore",
+          device_id: "dev-desktop",
+          note: "pre_restore before 8fe26ebe986e703c823877c106b3645e869fc76ad6314e143ac8c0e713f883dc",
+          file_count: 6,
+          registry_count: 0,
+          logical_bytes: 594903,
+          stored_bytes: 0,
+          pinned: false,
+          created_at: 1798634301,
+        },
+        {
+          snapshot_id: "8fe26ebebbbbbbbb",
+          game_id: "hollow_knight",
+          parent_id: "23dee802cccccccc",
+          second_parent_id: null,
+          branch_name: "main",
+          kind: "exit",
+          device_id: "dev-pc-b-9999",
+          note: "cloud_import",
+          file_count: 7,
+          registry_count: 0,
+          logical_bytes: 788638,
+          stored_bytes: 0,
+          pinned: false,
+          created_at: 1798634282,
+        },
+      ];
+      wb.syncRefs = [
+        {
+          remoteId: "remote-1",
+          remoteName: "baidu",
+          remoteDriver: "baidu",
+          remoteTipId: "8fe26ebebbbbbbbb",
+          lastSyncedAt: 1798634310,
+          inSyncWithHead: true,
+        },
+      ];
+      wb.deviceNames = {
+        "dev-desktop": "Desktop-PC",
+        "dev-pc-b-9999": "DESKTOP-B",
+      };
+      return wb;
+    };
+    mockCtrl.handlers.sync_inspect_game = () => ({
+      game_id: "hollow_knight",
+      branch_name: "main",
+      local_tip: "8fe26ebebbbbbbbb",
+      relation: "UpToDate",
+      device_names: {
+        "dev-pc-b-9999": "DESKTOP-B",
+      },
+    });
+
+    const pinia = createPinia();
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+
+    useLibraryStore(pinia).selectGame("hollow_knight");
+    await flushPromises();
+
+    // 1. 当前磁盘生效的 A 旧快照：带「当前生效」+「本机」徽标 + 格式化后的中文保护说明（不再露出 64 位长哈希）
+    const cardA = wrapper.find('[data-testid="snapshot-card-ed91fb64aaaaaaaa"]');
+    expect(cardA.find('[data-testid="active-head-pill-ed91fb64aaaaaaaa"]').text()).toBe("当前生效");
+    expect(cardA.find('[data-testid="device-origin-pill-ed91fb64aaaaaaaa"]').text()).toContain("本机");
+    expect(cardA.text()).toContain("恢复到 #8fe26ebe 前的保护快照");
+    expect(cardA.text()).not.toContain("pre_restore before");
+
+    // 2. B 的最新存档：带「分支最新」+「云端最新 (baidu)」+「来自 DESKTOP-B」徽标（不再露出 cloud_import）
+    const cardB = wrapper.find('[data-testid="snapshot-card-8fe26ebebbbbbbbb"]');
+    expect(cardB.find('[data-testid="branch-tip-pill-8fe26ebebbbbbbbb"]').text()).toBe("分支最新");
+    expect(cardB.find('[data-testid="cloud-synced-pill-8fe26ebebbbbbbbb"]').text()).toContain("云端最新 (baidu)");
+    expect(cardB.find('[data-testid="device-origin-pill-8fe26ebebbbbbbbb"]').text()).toContain("来自 DESKTOP-B");
+    expect(cardB.text()).not.toContain("cloud_import");
+
+    // 3. 顶部提示当前磁盘停留在历史快照，点击「切回分支最新」可一键触发恢复 B 最新档
+    const banner = wrapper.find('[data-testid="head-behind-tip-banner"]');
+    expect(banner.exists()).toBe(true);
+    expect(banner.text()).toContain("来自 DESKTOP-B");
+    await wrapper.find('[data-testid="restore-branch-tip-btn"]').trigger("click");
+    await flushPromises();
+    const confirmBtn = document.body.querySelector('[data-testid="vault-confirm-proceed-btn"]') as HTMLButtonElement | null;
+    expect(confirmBtn).not.toBeNull();
+    confirmBtn?.click();
+    await flushPromises();
+    expect(
+      mockCtrl.invocations.some(
+        (i) => i.cmd === "vault_restore_snapshot" && i.args?.snapshotId === "8fe26ebebbbbbbbb",
+      ),
+    ).toBe(true);
 
     wrapper.unmount();
   });

@@ -33,13 +33,20 @@ const isInspecting = computed(() =>
 const activeStage = computed(() =>
   game.value ? sync.activeStageByGame[game.value.game_id] ?? null : null,
 );
+const activeBranchTipId = computed(() => {
+  if (!game.value) return null;
+  const active = vault.branches.find((b) => b.branch_name === game.value?.active_branch);
+  return active?.tip_snapshot_id ?? game.value.head_snapshot_id ?? null;
+});
+
 const lastFeedback = computed(() => {
   if (!game.value) return null;
   const fb = sync.lastFeedbackByGame[game.value.game_id];
   if (!fb) return null;
   // 若本地已产生新快照或切换了分支，旧的同步反馈已过期，自动隐藏避免与顶部状态徽章矛盾
   if (fb.branchName !== game.value.active_branch) return null;
-  if (fb.headSnapshotId !== game.value.head_snapshot_id) return null;
+  if (fb.headSnapshotId !== activeBranchTipId.value) return null;
+  if (currentRef.value && !currentRef.value.inSyncWithHead) return null;
   return fb;
 });
 
@@ -58,7 +65,10 @@ const liveStatus = computed(() => {
   if (!game.value) return null;
   const st = sync.statusByGame[game.value.game_id];
   if (!st || st.branch_name !== game.value.active_branch) return null;
-  if ((st.local_tip ?? null) !== (game.value.head_snapshot_id ?? null)) return null;
+  if ((st.local_tip ?? null) !== activeBranchTipId.value) return null;
+  if (st.relation === "UpToDate" && currentRef.value && !currentRef.value.inSyncWithHead) {
+    return null;
+  }
   return st.relation;
 });
 
@@ -88,7 +98,17 @@ watch(
     ] as const,
   ([gid, branch, rid, hasRule, remoteReady]) => {
     if (!gid || !branch || !rid || !hasRule || !remoteReady) return;
-    void sync.silentInspectGame(rid, gid, branch);
+    void sync.silentInspectGame(rid, gid, branch).then((rep) => {
+      if (
+        rep &&
+        rep.relation === "UpToDate" &&
+        rep.local_tip &&
+        vault.loadedGameId === gid &&
+        currentRef.value?.remoteTipId !== rep.local_tip
+      ) {
+        vault.applySyncedRemoteTip(rid, rep.local_tip);
+      }
+    });
   },
   { immediate: true },
 );
@@ -106,6 +126,13 @@ async function handleInspect() {
       game.value.game_id,
       game.value.active_branch,
     );
+    if (
+      rep.relation === "UpToDate" &&
+      rep.local_tip &&
+      currentRef.value?.remoteTipId !== rep.local_tip
+    ) {
+      vault.applySyncedRemoteTip(primaryRemote.value.remoteId, rep.local_tip);
+    }
     const info = formatDagRelation(rep.relation, primaryRemote.value.name);
     toast.push(info.text, info.tone);
   } catch (err) {
@@ -125,7 +152,7 @@ async function handleSync() {
       primaryRemote.value.remoteId,
       game.value.game_id,
       game.value.active_branch,
-      game.value.head_snapshot_id,
+      activeBranchTipId.value,
     );
     const info = formatSyncOutcome(rep.outcome, primaryRemote.value.name);
     toast.push(info.text, info.tone, 5000);

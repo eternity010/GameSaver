@@ -14,6 +14,7 @@ use bytes::Bytes;
 use gamesaver_rule_engine::PlatformSource;
 use gamesaver_save_vault::{RestoreReport, SnapshotDiff, Vault};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -103,6 +104,8 @@ pub struct SyncStatusReport {
     pub branch_name: String,
     pub local_tip: Option<String>,
     pub relation: DagRelation,
+    #[serde(default)]
+    pub device_names: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

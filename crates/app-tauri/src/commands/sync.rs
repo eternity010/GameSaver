@@ -10,8 +10,8 @@ use crate::state::{ActiveRemoteClient, DesktopAppState};
 use gamesaver_save_vault::SyncRemoteRecord;
 use gamesaver_sync_engine::{
     init_or_open_remote_repo, ConflictComparisonView, ConflictResolutionChoice,
-    ConflictResolutionResult, KdfParams, RepoMetadata, SyncCoordinator, SyncExecutionOutcome,
-    SyncExecutionReport, SyncStageProgressFn, SyncStatusReport,
+    ConflictResolutionResult, DagRelation, KdfParams, RepoMetadata, SyncCoordinator,
+    SyncExecutionOutcome, SyncExecutionReport, SyncStageProgressFn, SyncStatusReport,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
@@ -203,13 +203,43 @@ pub async fn sync_inspect_game(
 ) -> Result<SyncStatusReport, AppErrorPayload> {
     let (storage, codec) = state.ensure_plain_remote_verified(&remote_id).await?;
     let coord = SyncCoordinator::new(
-        remote_id,
+        remote_id.clone(),
         state.vault.clone(),
-        storage,
+        storage.clone(),
         codec,
         state.device_identity(),
     );
-    Ok(coord.inspect_sync_status(&game_id, &branch).await?)
+    let report = coord.inspect_sync_status(&game_id, &branch).await?;
+    if matches!(report.relation, DagRelation::UpToDate) {
+        if let Some(tip) = report.local_tip.as_deref() {
+            let needs_heal = state
+                .vault
+                .list_sync_refs_for_game(&game_id, &branch)
+                .ok()
+                .and_then(|list| list.into_iter().find(|r| r.remote_id == remote_id))
+                .map(|r| r.remote_tip_id.as_deref() != Some(tip))
+                .unwrap_or(true);
+            if needs_heal {
+                let driver_name = storage.driver_name().to_string();
+                let e2e_enabled = state
+                    .vault
+                    .list_sync_remotes()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|r| r.remote_id == remote_id))
+                    .map(|r| r.e2e_enabled)
+                    .unwrap_or(false);
+                let _ = state.vault.upsert_sync_ref(
+                    &remote_id,
+                    &driver_name,
+                    e2e_enabled,
+                    &game_id,
+                    &branch,
+                    Some(tip),
+                );
+            }
+        }
+    }
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,13 +436,20 @@ pub async fn run_game_sync_inner(
         }
         SyncExecutionOutcome::UpToDate => {
             if let Ok(game) = state.vault.get_game(game_id) {
+                // 云端分支同步指针必须锚定在分支最新 tip，不能误写成用户手动回退后的 head_snapshot_id
+                let synced_tip = state
+                    .vault
+                    .get_branch_tip(game_id, branch)
+                    .ok()
+                    .flatten()
+                    .or(game.head_snapshot_id);
                 let _ = state.vault.upsert_sync_ref(
                     remote_id,
                     &driver_name,
                     e2e_enabled,
                     game_id,
                     branch,
-                    game.head_snapshot_id.as_deref(),
+                    synced_tip.as_deref(),
                 );
                 if let Some(a) = app {
                     emit_event(
@@ -421,7 +458,7 @@ pub async fn run_game_sync_inner(
                         serde_json::json!({
                             "gameId": game_id,
                             "remoteId": remote_id,
-                            "tipSnapshotId": game.head_snapshot_id,
+                            "tipSnapshotId": synced_tip,
                         }),
                     );
                     let app_bg = a.clone();

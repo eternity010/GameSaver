@@ -71,6 +71,8 @@ impl SyncCoordinator {
             let plain = self.codec.decode(&entry.path, &wire)?;
             let doc: RemoteCatalogDeviceDoc =
                 serde_json::from_slice(&plain).map_err(|e| SyncError::Codec(e.to_string()))?;
+            self.vault
+                .record_device_name(&doc.device_id, &doc.device_name);
             for g in doc.games {
                 let candidate = MergedRemoteCatalogGame {
                     has_rule: g.rule_yaml.is_some(),

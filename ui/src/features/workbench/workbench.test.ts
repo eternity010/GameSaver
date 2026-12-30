@@ -362,6 +362,9 @@ describe("GameWorkbench: Live Session, Timeline, Sync Status, Conflicts & L3 Rul
     currentBundle = {
       ...currentBundle,
       game: { ...currentBundle.game, head_snapshot_id: "snap-hk-auto-new" },
+      branches: currentBundle.branches.map((b) =>
+        b.branch_name === "main" ? { ...b, tip_snapshot_id: "snap-hk-auto-new" } : b,
+      ),
       syncRefs: currentBundle.syncRefs.map((r) => ({ ...r, inSyncWithHead: false })),
     };
     mockCtrl.emit(APP_EVENTS.SESSION_STARTED, {

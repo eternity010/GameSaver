@@ -1,7 +1,7 @@
 use gamesaver_app_lib::commands::{
     get_workbench_inner, install_remote_body_inner, package_game_with_label_inner,
-    register_games_inner, run_pre_launch_cloud_sync, uninstall_managed_body_inner,
-    RegisterGameInput,
+    register_games_inner, run_game_sync_inner, run_pre_launch_cloud_sync,
+    uninstall_managed_body_inner, RegisterGameInput,
 };
 use gamesaver_app_lib::state::{DesktopAppState, StoredRemoteConfig};
 use gamesaver_rule_engine::{
@@ -248,4 +248,143 @@ async fn installed_body_meta_tracks_upload_install_upgrade_and_clears_on_uninsta
     // PC B 卸载后 installed_body_meta 清空
     uninstall_managed_body_inner(&pc_b, gid).unwrap();
     assert!(pc_b.vault.get_installed_body_meta(gid).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn clean_pull_skips_duplicate_pre_restore_records_device_names_and_keeps_cloud_anchor_on_branch_tip() {
+    let tmp = TempDir::new().unwrap();
+    let cloud_root = tmp.path().join("CloudRepo");
+    fs::create_dir_all(&cloud_root).unwrap();
+
+    let pc_a = DesktopAppState::initialize(tmp.path().join("pc_a_data")).unwrap();
+    let pc_b = DesktopAppState::initialize(tmp.path().join("pc_b_data")).unwrap();
+    attach_shared_remote(&pc_a, &cloud_root, "LAPTOP-A");
+    attach_shared_remote(&pc_b, &cloud_root, "DESKTOP-B");
+
+    let gid = "timeline-clarity-rpg";
+    let dir_a = tmp.path().join("pc_a_game");
+    let dir_b = tmp.path().join("pc_b_game");
+    fs::create_dir_all(dir_a.join("save")).unwrap();
+    fs::create_dir_all(dir_b.join("save")).unwrap();
+    fs::write(dir_a.join("Game.exe"), b"MZ").unwrap();
+    fs::write(dir_b.join("Game.exe"), b"MZ").unwrap();
+    fs::write(dir_a.join("save/slot1.sav"), b"A_OLD_V1").unwrap();
+
+    for (st, dir) in [(&pc_a, &dir_a), (&pc_b, &dir_b)] {
+        register_games_inner(
+            st,
+            vec![RegisterGameInput {
+                game_id: gid.to_string(),
+                display_name: "Timeline Clarity RPG".to_string(),
+                install_root: dir.to_string_lossy().into_owned(),
+                executable_rel: "Game.exe".to_string(),
+                platform_source: PlatformSource::Local,
+                platform_app_id: None,
+                initial_rule: Some(make_save_rule(gid)),
+                import_to_managed_library: false,
+            }],
+        )
+        .unwrap();
+    }
+
+    // 1. PC A 提交 s1 并推云，PC B 拉取 s1 后继续游玩并提交 s2（新增 slot2.sav）后推云
+    let s1 = pc_a
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: gid.to_string(),
+            kind: SnapshotKind::Exit,
+            device_id: pc_a.device_identity().device_id,
+            note: None,
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+    run_game_sync_inner(None, &pc_a, "shared-cloud", gid, "main", false)
+        .await
+        .unwrap();
+    run_game_sync_inner(None, &pc_b, "shared-cloud", gid, "main", false)
+        .await
+        .unwrap();
+
+    fs::write(dir_b.join("save/slot2.sav"), b"B_NEW_SLOT2").unwrap();
+    let s2 = pc_b
+        .vault
+        .commit_snapshot(CommitSnapshotRequest {
+            game_id: gid.to_string(),
+            kind: SnapshotKind::Exit,
+            device_id: pc_b.device_identity().device_id,
+            note: None,
+            skip_if_unchanged: false,
+            pinned: false,
+        })
+        .unwrap()
+        .unwrap()
+        .snapshot_id;
+    run_game_sync_inner(None, &pc_b, "shared-cloud", gid, "main", false)
+        .await
+        .unwrap();
+
+    // 2. 回到 PC A（工作区干净匹配 s1）执行同步：应直接快进到 s2，绝不生成冗余 pre_restore 快照，且记录 DESKTOP-B 设备名
+    run_game_sync_inner(None, &pc_a, "shared-cloud", gid, "main", false)
+        .await
+        .unwrap();
+    let wb_after_pull = get_workbench_inner(&pc_a, gid).unwrap();
+    assert_eq!(
+        wb_after_pull.snapshots.len(),
+        2,
+        "clean fast-forward pull must not create a duplicate pre_restore snapshot: {:?}",
+        wb_after_pull
+            .snapshots
+            .iter()
+            .map(|s| (&s.snapshot_id[..8], &s.kind, &s.note))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        wb_after_pull
+            .snapshots
+            .iter()
+            .all(|s| s.kind != SnapshotKind::PreRestore),
+        "no redundant PreRestore snapshot should exist"
+    );
+    assert_eq!(wb_after_pull.game.head_snapshot_id.as_deref(), Some(s2.as_str()));
+    assert_eq!(
+        wb_after_pull
+            .device_names
+            .get(&pc_b.device_identity().device_id)
+            .map(String::as_str),
+        Some("DESKTOP-B")
+    );
+    assert_eq!(
+        wb_after_pull
+            .device_names
+            .get(&pc_a.device_identity().device_id)
+            .map(String::as_str),
+        Some("LAPTOP-A")
+    );
+
+    // 3. 若 PC A 手动回退到旧快照 s1（工作区干净匹配 s2），随后再次点击「同步当前分支」返回 UpToDate：
+    //    既不应生成冗余 pre_restore，也绝不可把 sync_refs.remote_tip_id 误改成 s1，云端最新锚点必须保持在分支最新 s2！
+    let rep = pc_a
+        .vault
+        .restore_snapshot_for_device(gid, &s1, &pc_a.device_identity().device_id)
+        .unwrap();
+    assert_eq!(rep.pre_restore_snapshot_id, s2);
+    run_game_sync_inner(None, &pc_a, "shared-cloud", gid, "main", false)
+        .await
+        .unwrap();
+
+    let wb_after_rollback = get_workbench_inner(&pc_a, gid).unwrap();
+    assert_eq!(wb_after_rollback.snapshots.len(), 2);
+    assert_eq!(
+        wb_after_rollback.game.head_snapshot_id.as_deref(),
+        Some(s1.as_str())
+    );
+    assert_eq!(
+        wb_after_rollback.sync_refs[0].remote_tip_id.as_deref(),
+        Some(s2.as_str()),
+        "UpToDate sync must keep cloud remote_tip_id anchored on branch tip s2, not rolled-back head s1"
+    );
+    assert!(wb_after_rollback.sync_refs[0].in_sync_with_head);
 }

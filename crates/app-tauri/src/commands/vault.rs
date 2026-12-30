@@ -38,13 +38,18 @@ pub fn get_workbench_inner(
     } else {
         None
     };
+    let active_branch_tip = branches
+        .iter()
+        .find(|b| b.branch_name == game.active_branch)
+        .map(|b| b.tip_snapshot_id.as_str());
+    let expected_sync_tip = active_branch_tip.or(game.head_snapshot_id.as_deref());
     let sync_refs = state
         .vault
         .list_sync_refs_for_game(game_id, &game.active_branch)?
         .into_iter()
         .map(|sr| {
-            let in_sync_with_head = game.head_snapshot_id.is_some()
-                && sr.remote_tip_id.as_deref() == game.head_snapshot_id.as_deref();
+            let in_sync_with_head = expected_sync_tip.is_some()
+                && sr.remote_tip_id.as_deref() == expected_sync_tip;
             BranchSyncSummary {
                 remote_id: sr.remote_id,
                 remote_name: sr.remote_name,
@@ -55,6 +60,11 @@ pub fn get_workbench_inner(
             }
         })
         .collect();
+    let mut device_names = state.vault.list_device_names();
+    let local_dev = state.device_identity();
+    if !local_dev.device_id.is_empty() && !local_dev.device_name.is_empty() {
+        device_names.insert(local_dev.device_id, local_dev.device_name);
+    }
 
     Ok(GameWorkbenchBundle {
         game,
@@ -66,6 +76,7 @@ pub fn get_workbench_inner(
         snapshots,
         workspace_diff,
         sync_refs,
+        device_names,
     })
 }
 

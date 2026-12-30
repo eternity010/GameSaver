@@ -101,7 +101,11 @@ impl Vault {
             return Err(VaultError::SnapshotNotFound(target_snapshot_id.to_string()));
         }
 
-        // Step 2: 写前保护（切分支无改动复用 head；纯净本体重装且工作区为目标快照无损子集时跳过冗余 pre_restore）
+        // Step 2: 写前保护
+        // - 若当前磁盘工作区相对 head_snapshot_id 没有任何未提交改动，直接复用 head_snapshot_id 作为回滚锚点，
+        //   避免云端快进拉取或无脏档恢复在时间线顶部制造内容重复且时间更晚的冗余 pre_restore 快照；
+        // - 纯净本体新装/重装且工作区为目标快照无损子集时同样跳过冗余 pre_restore；
+        // - 只要工作区存在任何本地未保存改动，仍严格创建 pre_restore 保护快照兜底，绝不静默丢档。
         let advance_old_branch = switch_to_branch.is_some();
         let subset_pre_manifest = if skip_pre_if_subset_workspace {
             self.capture_workspace_into_cas(&game, &rule, false)
@@ -113,13 +117,19 @@ impl Vault {
         let (pre_restore_id, pre_manifest) = if let Some(pre_manifest) = subset_pre_manifest {
             (String::new(), pre_manifest)
         } else {
-            let skip_unchanged = advance_old_branch && game.head_snapshot_id.is_some();
+            let skip_unchanged = game.head_snapshot_id.is_some();
+            let short_target = &target_snapshot_id[..target_snapshot_id.len().min(8)];
+            let pre_note = if advance_old_branch {
+                format!("切分支前保护快照（目标 #{short_target}）")
+            } else {
+                format!("恢复到 #{short_target} 前的保护快照")
+            };
             let id = match self.commit_snapshot_internal(
                 CommitSnapshotRequest {
                     game_id: game_id.to_string(),
                     kind: SnapshotKind::PreRestore,
                     device_id: device_id.to_string(),
-                    note: Some(format!("pre_{op_kind} before {target_snapshot_id}")),
+                    note: Some(pre_note),
                     skip_if_unchanged: skip_unchanged,
                     pinned: false,
                 },

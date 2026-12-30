@@ -215,6 +215,7 @@ impl DesktopAppState {
         let resolver: Arc<dyn PathResolver> = Arc::new(DefaultPathResolver::host());
         let engine = Arc::new(RecognitionEngine::with_defaults(resolver.clone())?);
         let vault = Arc::new(Vault::open(data_root.join("vault"), resolver.clone())?);
+        vault.record_device_name(&settings.device_id, &settings.device_name);
         let _ = vault.recover_incomplete_operations();
         let _ = vault.repair_pruned_dag_and_self_conflicts(&settings.device_id);
         migrate_legacy_unity_session_rules(&vault);
@@ -291,6 +292,8 @@ impl DesktopAppState {
             let mut guard = self.settings.lock().unwrap();
             *guard = updated.clone();
         }
+        self.vault
+            .record_device_name(&updated.device_id, &updated.device_name);
         if let Ok(mut orch) = self.orchestrator.lock() {
             orch.update_runtime_config(
                 HotSnapshotConfig {

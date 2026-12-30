@@ -1,5 +1,6 @@
 import { defineStore } from "pinia";
 import { ref, computed, watch } from "vue";
+import { useVaultStore } from "./vault";
 import {
   syncBindRemoteGame,
   syncDeleteRemote,
@@ -253,6 +254,9 @@ export const useSyncStore = defineStore("sync", () => {
     inspectingGameIds.value = s;
     try {
       const rep = await syncInspectGame(remoteId, gameId, branch);
+      if (rep.device_names) {
+        useVaultStore().mergeDeviceNames(rep.device_names);
+      }
       statusByGame.value = { ...statusByGame.value, [gameId]: rep };
       const remoteName = remotes.value.find((r) => r.remoteId === remoteId)?.name ?? remoteId;
       const summary = formatDagRelation(rep.relation, remoteName);
@@ -278,6 +282,9 @@ export const useSyncStore = defineStore("sync", () => {
     try {
       const rep = await syncInspectGame(remoteId, gameId, branch);
       if (silentInspectGenByGame[gameId] !== gen) return null;
+      if (rep.device_names) {
+        useVaultStore().mergeDeviceNames(rep.device_names);
+      }
       statusByGame.value = { ...statusByGame.value, [gameId]: rep };
       return rep;
     } catch {

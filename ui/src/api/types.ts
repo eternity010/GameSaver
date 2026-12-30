@@ -255,6 +255,7 @@ export interface GameWorkbenchBundle {
   snapshots: SnapshotSummary[];
   workspaceDiff: WorkspaceDiff | null;
   syncRefs: BranchSyncSummary[];
+  deviceNames?: Record<string, string>;
 }
 
 export interface RestoreReport {
@@ -401,6 +402,7 @@ export interface SyncStatusReport {
   branch_name: string;
   local_tip: string | null;
   relation: DagRelation;
+  device_names?: Record<string, string>;
 }
 
 export interface SyncExecutionReport {

@@ -44,6 +44,7 @@ export const useVaultStore = defineStore("vault", () => {
   const snapshots = ref<SnapshotSummary[]>([]);
   const workspaceDiff = ref<WorkspaceDiff | null>(null);
   const syncRefs = ref<BranchSyncSummary[]>([]);
+  const deviceNames = ref<Record<string, string>>({});
   const busyGameIds = ref<Set<string>>(new Set());
 
   const diffDrawerOpen = ref(false);
@@ -76,6 +77,9 @@ export const useVaultStore = defineStore("vault", () => {
       snapshots.value = bundle.snapshots;
       workspaceDiff.value = bundle.workspaceDiff;
       syncRefs.value = bundle.syncRefs ?? [];
+      if (bundle.deviceNames) {
+        deviceNames.value = { ...deviceNames.value, ...bundle.deviceNames };
+      }
     } catch (err) {
       if (gen === loadGeneration.value) {
         loadedGameId.value = null;
@@ -222,6 +226,28 @@ export const useVaultStore = defineStore("vault", () => {
     }
   }
 
+  function mergeDeviceNames(map?: Record<string, string> | null) {
+    if (!map) return;
+    const entries = Object.entries(map).filter(([k, v]) => k && v);
+    if (!entries.length) return;
+    deviceNames.value = { ...deviceNames.value, ...Object.fromEntries(entries) };
+  }
+
+  function applySyncedRemoteTip(remoteId: string, tipSnapshotId: string) {
+    if (!tipSnapshotId) return;
+    let changed = false;
+    const next = syncRefs.value.map((r) => {
+      if (r.remoteId === remoteId && r.remoteTipId !== tipSnapshotId) {
+        changed = true;
+        return { ...r, remoteTipId: tipSnapshotId, inSyncWithHead: true };
+      }
+      return r;
+    });
+    if (changed) {
+      syncRefs.value = next;
+    }
+  }
+
   return {
     loadedGameId,
     loadGeneration,
@@ -235,7 +261,10 @@ export const useVaultStore = defineStore("vault", () => {
     snapshots,
     workspaceDiff,
     syncRefs,
+    deviceNames,
     busyGameIds,
+    mergeDeviceNames,
+    applySyncedRemoteTip,
     diffDrawerOpen,
     diffResult,
     diffLabel,

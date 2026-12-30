@@ -5,6 +5,7 @@ use gamesaver_save_vault::{
     SnapshotKind, SnapshotSummary, WorkspaceDiff,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +78,8 @@ pub struct GameWorkbenchBundle {
     pub snapshots: Vec<SnapshotSummary>,
     pub workspace_diff: Option<WorkspaceDiff>,
     pub sync_refs: Vec<BranchSyncSummary>,
+    #[serde(default)]
+    pub device_names: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

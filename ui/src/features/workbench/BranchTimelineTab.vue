@@ -1,16 +1,28 @@
 <script setup lang="ts">
-import { CheckCircle2, ChevronDown, ChevronRight, FileDiff, FolderSearch, GitBranch, History, Pin, Plus, RotateCcw } from "lucide-vue-next";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  GitBranch,
+  History,
+  Plus,
+  RotateCcw,
+} from "lucide-vue-next";
 import { computed, ref } from "vue";
 import type { SnapshotSummary } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
+import { useSettingsStore } from "../../stores/settings";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatBytes, formatUnixTime } from "../../utils/format";
 import BranchSyncBar from "./BranchSyncBar.vue";
+import SnapshotCard from "./SnapshotCard.vue";
+import { resolveDeviceOrigin, snapshotKindLabel } from "./snapshotFormat";
 import TimelineConfirmDialog from "./TimelineConfirmDialog.vue";
 
 const library = useLibraryStore();
+const settings = useSettingsStore();
 const sync = useSyncStore();
 const vault = useVaultStore();
 const toast = useToastStore();
@@ -72,12 +84,35 @@ function toggleAutosaveGroup(key: string) {
   expandedAutosaveGroups.value = next;
 }
 
-function kindLabel(kind: SnapshotSummary["kind"]): string {
-  const map: Record<string, string> = {
-    exit: "退出快照", autosave: "局内热备", manual: "手动快照",
-    pre_launch: "启动前保护", pre_restore: "恢复前保护", cloud_import: "云端导入", conflict_merge: "冲突合并",
-  };
-  return map[kind] ?? kind;
+const activeBranchTipId = computed(() => {
+  if (!vault.game) return null;
+  return (
+    vault.branches.find((b) => b.branch_name === vault.game?.active_branch)?.tip_snapshot_id ??
+    null
+  );
+});
+
+const activeBranchTipSnapshot = computed(() => {
+  if (!activeBranchTipId.value) return null;
+  return vault.snapshots.find((s) => s.snapshot_id === activeBranchTipId.value) ?? null;
+});
+
+const isHeadBehindBranchTip = computed(
+  () =>
+    Boolean(
+      vault.game?.head_snapshot_id &&
+        activeBranchTipId.value &&
+        vault.game.head_snapshot_id !== activeBranchTipId.value,
+    ),
+);
+
+function formatDeviceTag(deviceId: string): string {
+  return resolveDeviceOrigin(
+    deviceId,
+    settings.settings.deviceId,
+    settings.settings.deviceName,
+    vault.deviceNames,
+  ).label;
 }
 
 async function handleCreateBranch() {
@@ -145,7 +180,7 @@ async function handleInspect(snap: SnapshotSummary) {
   try {
     await vault.openSnapshotDetail(
       snap.snapshot_id,
-      `${kindLabel(snap.kind)} #${snap.snapshot_id.slice(0, 8)} · ${snap.branch_name}`,
+      `${snapshotKindLabel(snap.kind)} #${snap.snapshot_id.slice(0, 8)} · ${snap.branch_name}`,
     );
   } catch (err) {
     toast.push(`读取快照内容失败：${extractErrorMessage(err)}`, "error");
@@ -240,14 +275,40 @@ async function handleDiff(snap: SnapshotSummary) {
 
     <!-- 时间线列表 -->
     <div class="rounded-xl border border-slate-800 bg-surface p-4">
-      <div class="mb-3 flex items-center justify-between">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h3 class="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
           <History :size="14" class="text-slate-400" />
           分支「{{ vault.game.active_branch }}」快照时间线 ({{ vault.snapshots.length }})
         </h3>
         <span class="text-[11px] text-slate-500">
-          任何恢复与切分支均自动先创建 pre_restore 安全快照
+          当前磁盘工作区存在未提交改动时，恢复或切分支会自动先创建保护快照
         </span>
+      </div>
+
+      <div
+        v-if="isHeadBehindBranchTip && activeBranchTipSnapshot"
+        data-testid="head-behind-tip-banner"
+        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3.5 py-2.5 text-xs text-amber-100"
+      >
+        <div class="flex items-center gap-2">
+          <AlertTriangle :size="14" class="shrink-0 text-warn" />
+          <span>
+            当前磁盘生效的是历史快照
+            <strong class="font-mono">#{{ vault.game.head_snapshot_id?.slice(0, 8) }}</strong>，
+            分支最新进度为
+            <strong class="font-mono">#{{ activeBranchTipSnapshot.snapshot_id.slice(0, 8) }}</strong>
+            （{{ formatDeviceTag(activeBranchTipSnapshot.device_id) }}）。
+          </span>
+        </div>
+        <button
+          type="button"
+          data-testid="restore-branch-tip-btn"
+          class="inline-flex items-center gap-1 rounded-md bg-warn px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer"
+          @click="requestConfirm({ kind: 'restore', snapshot: activeBranchTipSnapshot })"
+        >
+          <RotateCcw :size="11" />
+          切回分支最新
+        </button>
       </div>
 
       <div v-if="!timelineRows.length" class="py-10 text-center text-xs text-slate-500">
@@ -257,80 +318,19 @@ async function handleDiff(snap: SnapshotSummary) {
       <div v-else class="space-y-2">
         <template v-for="row in timelineRows" :key="row.key">
           <!-- 单条正式快照 -->
-          <div
+          <SnapshotCard
             v-if="row.kind === 'single' && row.snapshot"
-            class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-canvas px-4 py-3 text-xs"
-          >
-            <div class="min-w-0 space-y-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="rounded bg-elevated px-2 py-0.5 text-[11px] font-medium text-blue-300">
-                  {{ kindLabel(row.snapshot.kind) }}
-                </span>
-                <span v-if="row.snapshot.pinned" class="inline-flex items-center gap-0.5 text-warn">
-                  <Pin :size="11" />
-                  已固定
-                </span>
-                <span
-                  v-if="syncedRemoteTips.has(row.snapshot.snapshot_id)"
-                  :data-testid="`cloud-synced-pill-${row.snapshot.snapshot_id}`"
-                  class="inline-flex items-center gap-1 rounded-full bg-guard/15 px-2 py-0.5 text-[10px] font-medium text-guard"
-                >
-                  <CheckCircle2 :size="11" />
-                  云端最新 ({{ syncedRemoteTips.get(row.snapshot.snapshot_id) }})
-                </span>
-                <span class="font-medium text-white">
-                  {{ row.snapshot.note || formatUnixTime(row.snapshot.created_at) }}
-                </span>
-                <span class="font-mono text-[11px] text-slate-500">
-                  #{{ row.snapshot.snapshot_id.slice(0, 8) }}
-                </span>
-              </div>
-              <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
-                <span>{{ formatUnixTime(row.snapshot.created_at) }}</span>
-                <button
-                  type="button"
-                  class="text-slate-400 underline-offset-2 hover:text-live hover:underline cursor-pointer"
-                  @click="handleInspect(row.snapshot)"
-                >
-                  {{ row.snapshot.file_count }} 文件 · {{ row.snapshot.registry_count }} 注册表项
-                </button>
-                <span>
-                  逻辑 {{ formatBytes(row.snapshot.logical_bytes) }} → CAS 实占
-                  <strong class="text-slate-300">{{ formatBytes(row.snapshot.stored_bytes) }}</strong>
-                </span>
-              </div>
-            </div>
-
-            <div class="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                :data-testid="`inspect-snap-${row.snapshot.snapshot_id}`"
-                class="flex items-center gap-1 rounded-md border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-live/60 hover:text-white cursor-pointer"
-                @click="handleInspect(row.snapshot)"
-              >
-                <FolderSearch :size="12" />
-                内容
-              </button>
-              <button
-                type="button"
-                :data-testid="`diff-snap-${row.snapshot.snapshot_id}`"
-                class="flex items-center gap-1 rounded-md border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-slate-700 cursor-pointer"
-                @click="handleDiff(row.snapshot)"
-              >
-                <FileDiff :size="12" />
-                差异
-              </button>
-              <button
-                type="button"
-                :data-testid="`restore-snap-${row.snapshot.snapshot_id}`"
-                class="flex items-center gap-1 rounded-md border border-slate-700 bg-elevated px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-brand hover:text-white cursor-pointer"
-                @click="requestConfirm({ kind: 'restore', snapshot: row.snapshot })"
-              >
-                <RotateCcw :size="12" />
-                恢复
-              </button>
-            </div>
-          </div>
+            :snapshot="row.snapshot"
+            :is-active-head="vault.game.head_snapshot_id === row.snapshot.snapshot_id"
+            :is-branch-tip="activeBranchTipId === row.snapshot.snapshot_id"
+            :synced-remote-name="syncedRemoteTips.get(row.snapshot.snapshot_id) ?? null"
+            :local-device-id="settings.settings.deviceId || null"
+            :local-device-name="settings.settings.deviceName || null"
+            :known-device-names="vault.deviceNames"
+            @inspect="handleInspect"
+            @diff="handleDiff"
+            @restore="(s) => requestConfirm({ kind: 'restore', snapshot: s })"
+          />
 
           <!-- 可折叠局内热备 autosave 组 -->
           <div

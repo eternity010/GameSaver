@@ -12,15 +12,27 @@ import { GitBranch, GitMerge, Laptop, Monitor, X } from "lucide-vue-next";
 import { computed, ref } from "vue";
 import type { ConflictResolutionChoice } from "../../api/types";
 import { useLibraryStore } from "../../stores/library";
+import { useSettingsStore } from "../../stores/settings";
 import { useSyncStore } from "../../stores/sync";
 import { useToastStore } from "../../stores/toast";
 import { useVaultStore } from "../../stores/vault";
 import { extractErrorMessage, formatUnixTime } from "../../utils/format";
+import { resolveDeviceOrigin } from "./snapshotFormat";
 
 const library = useLibraryStore();
+const settings = useSettingsStore();
 const vault = useVaultStore();
 const sync = useSyncStore();
 const toast = useToastStore();
+
+function formatConflictDevice(deviceId: string): string {
+  return resolveDeviceOrigin(
+    deviceId,
+    settings.settings.deviceId,
+    settings.settings.deviceName,
+    vault.deviceNames,
+  ).label;
+}
 
 const splitBranchName = ref("alt-run");
 const resolving = ref(false);
@@ -92,7 +104,7 @@ async function resolveWith(choice: ConflictResolutionChoice) {
               </span>
             </div>
             <div class="text-[11px] text-slate-400">
-              设备：{{ comp.local_device_id }} · {{ formatUnixTime(comp.local_updated_at) }}
+              设备：{{ formatConflictDevice(comp.local_device_id) }} · {{ formatUnixTime(comp.local_updated_at) }}
             </div>
             <div class="rounded-lg border border-slate-800 bg-surface p-3 text-[11px]">
               <div class="text-guard">
@@ -131,7 +143,7 @@ async function resolveWith(choice: ConflictResolutionChoice) {
               </span>
             </div>
             <div class="text-[11px] text-slate-400">
-              设备：{{ comp.remote_device_id }} · {{ formatUnixTime(comp.remote_updated_at) }}
+              设备：{{ formatConflictDevice(comp.remote_device_id) }} · {{ formatUnixTime(comp.remote_updated_at) }}
             </div>
             <div class="rounded-lg border border-slate-800 bg-surface p-3 text-[11px]">
               <div class="text-guard">
